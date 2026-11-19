@@ -1,106 +1,168 @@
 #!/usr/bin/env python3
-# ════════════════════════════════════════════════════════════════════════════
-# REVENUE RECORDING MODULE (Project-Agnostic)
-# Works with any project directory or database path
-# Import and use: from revenue_recording import record_flash_arbitrage
-# ════════════════════════════════════════════════════════════════════════════
+"""Revenue recording for SQLite-backed DeFi projects (project-agnostic).
 
-import sqlite3
-import os
-from datetime import datetime
-from typing import Dict, Optional
+The module writes trade and withdrawal rows into the schema in
+``database/revenue_schema.sql``; database triggers maintain the
+``revenue_summary`` aggregate. It is stdlib-only so a bot host needs neither
+``requests`` nor ``web3`` to record revenue.
+
+Public API
+----------
+``record_flash_arbitrage(db_path, trade_data) -> bool``
+``record_withdrawal(db_path, withdrawal_data) -> bool``
+``get_database_path(project_root) -> Optional[str]``
+
+``db_path`` may be either a SQLite file or a project root containing
+``data/*.db``. Required fields are validated before the INSERT: a missing or
+non-finite value is refused rather than recorded as a zero, because a
+fabricated zero silently corrupts every downstream aggregate.
+
+CLI
+---
+``python3 -m revenue_system.revenue_recording trade --db <path> --json '<payload>'``
+``python3 -m revenue_system.revenue_recording withdrawal --db <path> --json @file.json``
+
+``--json -`` reads the payload from stdin. The process exits 0 only when the row
+was committed.
+"""
+from __future__ import annotations
+
+import argparse
+import json
 import logging
+import math
+import os
+import sqlite3
+import sys
+from typing import Dict, Optional
 
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s | %(levelname)-8s | %(message)s'
-)
 logger = logging.getLogger('RevenueRecording')
 
+_REQUIRED_TRADE_FIELDS = (
+    'project', 'chain', 'asset_borrowed', 'amount_borrowed', 'fee_paid',
+    'gross_profit', 'gas_cost', 'net_profit', 'tx_hash', 'contract_address',
+    'initiator',
+)
+_REQUIRED_WITHDRAWAL_FIELDS = (
+    'project', 'chain', 'token', 'amount', 'from_contract', 'to_address',
+    'tx_hash', 'gas_cost',
+)
+
+
+def configure_logging() -> None:
+    """Install the CLI logging format (stdout, INFO)."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s | %(levelname)-8s | %(message)s',
+        force=True,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────
-# HELPER: Find database file
+# HELPERS
 # ─────────────────────────────────────────────────────────────────────────
 
 def find_database(project_root: str) -> Optional[str]:
-    """
-    Find the first .db file in project/data/
-    
+    """Find the first ``.db`` file in ``<project_root>/data``.
+
     Args:
-        project_root: Root directory of project (can be absolute or relative)
-    
+        project_root: Project directory, absolute or ``~``-relative.
+
     Returns:
-        Path to .db file, or None if not found
+        Path to the database, or None when the directory or database is absent.
     """
-    
-    project_root = os.path.expanduser(project_root)
-    if not os.path.isdir(project_root):
-        logger.error(f"Project directory not found: {project_root}")
+    root = os.path.expanduser(project_root)
+    if not os.path.isdir(root):
+        logger.error("Project directory not found: %s", root)
         return None
-    
-    data_dir = os.path.join(project_root, "data")
+
+    data_dir = os.path.join(root, 'data')
     if not os.path.isdir(data_dir):
-        logger.error(f"Data directory not found: {data_dir}")
+        logger.error("Data directory not found: %s", data_dir)
         return None
-    
-    # Find first .db file
-    for filename in os.listdir(data_dir):
+
+    for filename in sorted(os.listdir(data_dir)):
         if filename.endswith('.db'):
             db_path = os.path.join(data_dir, filename)
-            logger.debug(f"Found database: {db_path}")
+            logger.debug("Found database: %s", db_path)
             return db_path
-    
-    logger.error(f"No .db files found in {data_dir}")
+
+    logger.error("No .db files found in %s", data_dir)
     return None
+
+
+def _resolve_db_path(db_path: str) -> Optional[str]:
+    """Resolve an explicit SQLite file or a project root to a database path.
+
+    An existing file is used as-is (the extension is not significant). A
+    directory, or a non-existent path, is treated as a project root and
+    resolved through :func:`find_database`.
+    """
+    expanded = os.path.expanduser(db_path)
+    if os.path.isfile(expanded):
+        return expanded
+    return find_database(expanded)
+
+
+def _require(payload: Dict, fields: tuple, kind: str) -> bool:
+    """Validate that every required key is present and non-empty."""
+    missing = [name for name in fields if payload.get(name) in (None, '')]
+    if missing:
+        logger.error("%s payload missing required field(s): %s", kind, ', '.join(missing))
+        return False
+    return True
+
+
+def _finite(value: object, field: str) -> Optional[float]:
+    """Convert to a finite float, or return None and log the rejected value."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        logger.error("Field %s is not numeric: %r", field, value)
+        return None
+    if not math.isfinite(number):
+        logger.error("Field %s is not finite: %r", field, value)
+        return None
+    return number
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # MAIN FUNCTIONS
 # ─────────────────────────────────────────────────────────────────────────
 
 def record_flash_arbitrage(db_path: str, trade_data: Dict) -> bool:
-    """
-    Record a flash loan arbitrage execution to the database
-    
+    """Record one successful flash-loan arbitrage execution.
+
     Args:
-        db_path: Path to SQLite database (can be absolute or relative, or project root)
-        trade_data: Dictionary with keys:
-            - project (str): Project name (e.g., 'Aureon', 'FlipFlow')
-            - chain (str): Chain name (e.g., 'arbitrum', 'ethereum')
-            - asset_borrowed (str): Token symbol (e.g., 'USDC')
-            - amount_borrowed (float): Amount in token units
-            - fee_paid (float): Aave fee paid
-            - gross_profit (float): Profit before gas
-            - gas_cost (float): Gas cost in USD
-            - net_profit (float): profit - gas_cost
-            - tx_hash (str): Transaction hash
-            - contract_address (str): Smart contract address
-            - initiator (str): Wallet that initiated
-            - intermediate_token (str, optional): Intermediate token in arbitrage
-            - buy_dex (str, optional): DEX for buy leg
-            - sell_dex (str, optional): DEX for sell leg
-    
+        db_path: SQLite file or project root (see module docstring).
+        trade_data: Mapping with required keys ``project``, ``chain``,
+            ``asset_borrowed``, ``amount_borrowed``, ``fee_paid``,
+            ``gross_profit``, ``gas_cost``, ``net_profit``, ``tx_hash``,
+            ``contract_address``, ``initiator``. Optional keys:
+            ``intermediate_token``, ``buy_dex``, ``sell_dex``.
+
     Returns:
-        True if successful, False otherwise
+        True when the row was committed; False for a missing database, a
+        missing/invalid field, or a SQLite error (already logged).
     """
-    
-    # Handle project root vs direct db path
-    if db_path.endswith('.db'):
-        actual_db_path = os.path.expanduser(db_path)
-    else:
-        actual_db_path = find_database(db_path)
-        if not actual_db_path:
-            return False
-    
-    if not os.path.isfile(actual_db_path):
-        logger.error(f"Database file not found: {actual_db_path}")
+    if not _require(trade_data, _REQUIRED_TRADE_FIELDS, 'trade'):
         return False
-    
+
+    amounts = {}
+    for field in ('amount_borrowed', 'fee_paid', 'gross_profit', 'gas_cost', 'net_profit'):
+        value = _finite(trade_data[field], field)
+        if value is None:
+            return False
+        amounts[field] = value
+
+    actual_db_path = _resolve_db_path(db_path)
+    if not actual_db_path:
+        return False
+
     conn = None
     try:
         conn = sqlite3.connect(actual_db_path)
-        c = conn.cursor()
-
-        c.execute("""
+        conn.execute("""
             INSERT INTO flash_trades
             (project, chain, asset_borrowed, amount_borrowed, fee_paid,
              intermediate_token, buy_dex, sell_dex,
@@ -108,175 +170,151 @@ def record_flash_arbitrage(db_path: str, trade_data: Dict) -> bool:
              contract_address, initiator_address, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success')
         """, (
-            trade_data.get('project', 'Unknown'),
-            trade_data.get('chain', 'unknown'),
-            trade_data.get('asset_borrowed', 'USDC'),
-            float(trade_data.get('amount_borrowed', 0)),
-            float(trade_data.get('fee_paid', 0)),
+            trade_data['project'],
+            trade_data['chain'],
+            trade_data['asset_borrowed'],
+            amounts['amount_borrowed'],
+            amounts['fee_paid'],
             trade_data.get('intermediate_token'),
             trade_data.get('buy_dex'),
             trade_data.get('sell_dex'),
-            float(trade_data.get('gross_profit', 0)),
-            float(trade_data.get('gas_cost', 0)),
-            float(trade_data.get('net_profit', 0)),
+            amounts['gross_profit'],
+            amounts['gas_cost'],
+            amounts['net_profit'],
             trade_data['tx_hash'],
             trade_data['contract_address'],
-            trade_data.get('initiator'),
+            trade_data['initiator'],
         ))
-
         conn.commit()
 
-        logger.info(f"✓ Recorded: {trade_data['tx_hash'][:10]}... | "
-                   f"Net: ${trade_data.get('net_profit', 0):.2f} | "
-                   f"Chain: {trade_data.get('chain')}")
+        logger.info(
+            "Recorded trade %s | net $%.2f | chain %s",
+            str(trade_data['tx_hash'])[:10], amounts['net_profit'], trade_data['chain'],
+        )
         return True
 
-    except sqlite3.IntegrityError as e:
-        # Most commonly a duplicate tx_hash (UNIQUE) — an already-recorded trade,
-        # not a schema problem. Log and move on.
-        logger.error(f"Trade not recorded (integrity): {e}")
+    except sqlite3.IntegrityError as exc:
+        # Most commonly a duplicate tx_hash (UNIQUE): an already-recorded trade,
+        # not a schema problem.
+        logger.error("Trade not recorded (integrity): %s", exc)
         return False
-    except sqlite3.OperationalError as e:
-        logger.error(f"Database error: {e}")
-        logger.error("Make sure database schema is initialized: run deploy_termux.sh")
-        return False
-    except KeyError as e:
-        logger.error(f"Missing required field: {e}")
-        return False
-    except Exception as e:
-        logger.error(f"Failed to record trade: {e}")
+    except sqlite3.OperationalError as exc:
+        logger.error("Database error: %s", exc)
+        logger.error("Initialize the schema first: run deploy_termux.sh")
         return False
     finally:
-        # Always close so an error path never leaks an open (locking) connection.
         if conn is not None:
             conn.close()
 
+
 def record_withdrawal(db_path: str, withdrawal_data: Dict) -> bool:
-    """
-    Record a profit withdrawal from contract to wallet
-    
+    """Record one successful profit withdrawal from contract to wallet.
+
     Args:
-        db_path: Path to SQLite database (can be absolute or relative, or project root)
-        withdrawal_data: Dictionary with keys:
-            - project (str): Project name
-            - chain (str): Chain name
-            - token (str): Token symbol (e.g., 'USDC')
-            - amount (float): Amount withdrawn
-            - from_contract (str): Contract address
-            - to_address (str): Destination wallet
-            - tx_hash (str): Withdrawal transaction hash
-            - gas_cost (float, optional): Gas cost for withdrawal
-    
+        db_path: SQLite file or project root (see module docstring).
+        withdrawal_data: Mapping with required keys ``project``, ``chain``,
+            ``token``, ``amount``, ``from_contract``, ``to_address``,
+            ``tx_hash``, ``gas_cost``.
+
     Returns:
-        True if successful, False otherwise
+        True when the row was committed; False for a missing database, a
+        missing/invalid field, or a SQLite error (already logged).
     """
-    
-    # Handle project root vs direct db path
-    if db_path.endswith('.db'):
-        actual_db_path = os.path.expanduser(db_path)
-    else:
-        actual_db_path = find_database(db_path)
-        if not actual_db_path:
-            return False
-    
-    if not os.path.isfile(actual_db_path):
-        logger.error(f"Database file not found: {actual_db_path}")
+    if not _require(withdrawal_data, _REQUIRED_WITHDRAWAL_FIELDS, 'withdrawal'):
         return False
-    
+
+    amount = _finite(withdrawal_data['amount'], 'amount')
+    gas_cost = _finite(withdrawal_data['gas_cost'], 'gas_cost')
+    if amount is None or gas_cost is None:
+        return False
+
+    actual_db_path = _resolve_db_path(db_path)
+    if not actual_db_path:
+        return False
+
     conn = None
     try:
         conn = sqlite3.connect(actual_db_path)
-        c = conn.cursor()
-
-        c.execute("""
+        conn.execute("""
             INSERT INTO withdrawals
             (project, chain, token, amount, from_contract, to_address, tx_hash, gas_cost, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'success')
         """, (
-            withdrawal_data.get('project', 'Unknown'),
-            withdrawal_data.get('chain', 'unknown'),
-            withdrawal_data.get('token', 'USDC'),
-            float(withdrawal_data.get('amount', 0)),
+            withdrawal_data['project'],
+            withdrawal_data['chain'],
+            withdrawal_data['token'],
+            amount,
             withdrawal_data['from_contract'],
             withdrawal_data['to_address'],
             withdrawal_data['tx_hash'],
-            float(withdrawal_data.get('gas_cost', 0))
+            gas_cost,
         ))
-
         conn.commit()
 
-        logger.info(f"✓ Recorded withdrawal: {withdrawal_data.get('amount', 0):.2f} "
-                   f"{withdrawal_data.get('token')} from {withdrawal_data.get('chain')}")
+        logger.info(
+            "Recorded withdrawal %.2f %s on %s",
+            amount, withdrawal_data['token'], withdrawal_data['chain'],
+        )
         return True
 
-    except sqlite3.IntegrityError as e:
-        logger.error(f"Withdrawal not recorded (integrity): {e}")
+    except sqlite3.IntegrityError as exc:
+        logger.error("Withdrawal not recorded (integrity): %s", exc)
         return False
-    except sqlite3.OperationalError as e:
-        logger.error(f"Database error: {e}")
-        return False
-    except KeyError as e:
-        logger.error(f"Missing required field: {e}")
-        return False
-    except Exception as e:
-        logger.error(f"Failed to record withdrawal: {e}")
+    except sqlite3.OperationalError as exc:
+        logger.error("Database error: %s", exc)
         return False
     finally:
         if conn is not None:
             conn.close()
 
+
 def get_database_path(project_root: str) -> Optional[str]:
-    """
-    Utility function to get the database path for a project
-    
-    Args:
-        project_root: Root directory of project
-    
-    Returns:
-        Absolute path to .db file
-    """
+    """Return the database path for a project root, or None when absent."""
     return find_database(project_root)
 
+
 # ─────────────────────────────────────────────────────────────────────────
-# USAGE EXAMPLES
+# CLI
 # ─────────────────────────────────────────────────────────────────────────
 
+def _read_payload(spec: str) -> Optional[Dict]:
+    """Read a JSON object from a literal, ``@file``, or ``-`` (stdin)."""
+    try:
+        if spec == '-':
+            raw = sys.stdin.read()
+        elif spec.startswith('@'):
+            with open(spec[1:], encoding='utf-8') as handle:
+                raw = handle.read()
+        else:
+            raw = spec
+        payload = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        logger.error("Could not read JSON payload: %s", exc)
+        return None
+    if not isinstance(payload, dict):
+        logger.error("JSON payload must be an object, got %s", type(payload).__name__)
+        return None
+    return payload
+
+
+def main(argv: Optional[list] = None) -> int:
+    """CLI entry point: record one trade or withdrawal."""
+    parser = argparse.ArgumentParser(description='Record revenue into a SQLite database')
+    parser.add_argument('kind', choices=('trade', 'withdrawal'))
+    parser.add_argument('--db', required=True,
+                        help='SQLite file or project root containing data/*.db')
+    parser.add_argument('--json', required=True,
+                        help="JSON object, @file, or - for stdin")
+    args = parser.parse_args(argv)
+
+    configure_logging()
+    payload = _read_payload(args.json)
+    if payload is None:
+        return 2
+    if args.kind == 'trade':
+        return 0 if record_flash_arbitrage(args.db, payload) else 1
+    return 0 if record_withdrawal(args.db, payload) else 1
+
+
 if __name__ == '__main__':
-    
-    # Example 1: Recording a trade (using project root)
-    trade = {
-        'project': 'Aureon',
-        'chain': 'arbitrum',
-        'asset_borrowed': 'USDC',
-        'amount_borrowed': 1000.0,
-        'fee_paid': 5.0,
-        'intermediate_token': 'ETH',
-        'buy_dex': 'uniswap_v3',
-        'sell_dex': 'uniswap_v3',
-        'gross_profit': 8.5,
-        'gas_cost': 0.50,
-        'net_profit': 8.0,
-        'tx_hash': '0x1234567890abcdef',
-        'contract_address': '0xAureonPayProcessor',
-        'initiator': '0xYourWallet'
-    }
-    
-    # Option A: Pass project root
-    record_flash_arbitrage('~/my_projects/aureon', trade)
-    
-    # Option B: Pass database path directly
-    record_flash_arbitrage('~/my_projects/aureon/data/aureon.db', trade)
-    
-    # Example 2: Recording a withdrawal
-    withdrawal = {
-        'project': 'Aureon',
-        'chain': 'arbitrum',
-        'token': 'USDC',
-        'amount': 125.50,
-        'from_contract': '0xAureonPayProcessor',
-        'to_address': '0xYourWallet',
-        'tx_hash': '0xwithdrawal_tx_hash',
-        'gas_cost': 1.25
-    }
-    
-    record_withdrawal('~/my_projects/aureon', withdrawal)
+    sys.exit(main())

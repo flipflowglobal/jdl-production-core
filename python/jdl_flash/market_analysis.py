@@ -63,7 +63,9 @@ class MarketAnalysis:
                 try:
                     stds.append(statistics.stdev(returns[i - window:i]))
                 except statistics.StatisticsError:
-                    pass
+                    # A constant window has zero degrees of freedom; it carries
+                    # no dispersion information, so it is skipped.
+                    continue
             if not stds:
                 return default
             sigma = stds[-1]

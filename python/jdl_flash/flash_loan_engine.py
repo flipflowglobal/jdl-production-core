@@ -25,7 +25,9 @@ from datetime   import datetime
 from pathlib    import Path
 from typing     import Dict, List, Optional, Tuple
 from dataclasses import dataclass
-from dotenv     import load_dotenv
+from jdl_flash.env_loader import load_runtime_env
+
+_log = logging.getLogger(__name__)
 
 try:
     import requests
@@ -66,7 +68,9 @@ try:
             try:
                 from web3.middleware import ExtraDataToPOAMiddleware
                 w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
-            except Exception: pass
+            except Exception as exc:
+                _log.debug("POA middleware unavailable (%s: %s); continuing without it",
+                           type(exc).__name__, exc)
     def _send_raw(w3, raw):
         try: return w3.eth.send_raw_transaction(raw)
         except AttributeError: return w3.eth.sendRawTransaction(raw)
@@ -87,13 +91,15 @@ except ImportError:
     def _chain_id(w): return 0
     def _balance(w, a): return 0
     def _is_connected(w): return False
-    def _inject_poa(w): pass
+    def _inject_poa(w3):
+        """No-op: POA middleware requires web3, which is not installed."""
+        return None
     def _send_raw(w, raw): return None
     def _est_gas(w, tx): return 1_200_000
     def _eth_call(w, tx, block='latest'): raise RuntimeError('web3 not installed')
     def _wait_receipt(w, tx_hash, timeout=180): return None
 
-load_dotenv(os.path.expanduser('~/jdl/.env'))
+RUNTIME_ENV_FILES = load_runtime_env()
 
 # Typed, validating readers for every numeric/boolean knob below. They never
 # raise: a malformed value (the real-world case that motivated them was
@@ -166,8 +172,11 @@ if not WALLET and PRIV_KEY and WEB3_OK:
     try:
         from eth_account import Account
         WALLET = Account.from_key(PRIV_KEY).address
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning(
+            "PRIVATE_KEY is set but no wallet address could be derived (%s: %s); "
+            "set WALLET_ADDRESS explicitly", type(exc).__name__, exc,
+        )
 
 RPC_USING_KEY = bool((_RPC_URL and 'YOUR_ALCHEMY' not in _RPC_URL and 'YOUR_KEY' not in _RPC_URL) or ALCH_ARB)
 
@@ -186,6 +195,11 @@ GELATO_RELAY     = 'https://relay.gelato.digital/relays/v2/call-with-sync-fee'
 MEV_SHARE_URL    = 'https://mev-share.flashbots.net'
 MIN_PROFIT_USD   = env_float('MIN_PROFIT_USD', default=0.50, minimum=0.0)
 MAX_LOAN_USD     = env_float('MAX_LOAN_USD', default=500_000.0, minimum=0.0)
+# Hard wall-clock budget for live quote-based loan sizing. Each candidate size
+# costs two QuoterV2 eth_calls, so without a bound a degraded RPC can stall an
+# execution cycle indefinitely; the optimizer returns its best evaluated size
+# when the budget expires.
+LOAN_OPTIMIZER_BUDGET_SEC = env_float('LOAN_OPTIMIZER_BUDGET_SEC', default=6.0, minimum=0.1)
 WITHDRAW_THRESH  = 1_000.0
 CYCLE_SEC        = 15
 
@@ -456,8 +470,9 @@ def chain_status(force: bool = False) -> dict:
                 if WALLET:
                     try:
                         out['balance_eth'] = _balance(w3, _w3_cs(WALLET)) / 1e18
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        out['balance_error'] = f"{type(exc).__name__}: {exc}"[:80]
+                        _log.debug("wallet balance read failed: %s", exc)
             else:
                 out['error'] = 'RPC not reachable'
         except Exception as e:
@@ -828,8 +843,9 @@ class PriceFeed:
                 raw  = (s0[0]/(2**96))**2 * 1e12
                 self._eth = self.kf.update(raw)
                 self.online = True
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("ETH/USDC slot0 read failed: %s: %s",
+                           type(exc).__name__, exc)
         return self._eth
 
     def gas_gwei(self) -> float:
@@ -838,7 +854,8 @@ class PriceFeed:
             try:
                 self._gas = _gas_p(self._w3)/1e9
                 self.online = True
-            except Exception: pass
+            except Exception as exc:
+                _log.debug("gas price read failed: %s: %s", type(exc).__name__, exc)
         return self._gas
 
     def gas_usd(self, gas_units=500_000) -> float:
@@ -1151,7 +1168,10 @@ class AdvancedEngine:
         opt = LoanOptimizer(liquidity_fn=lambda t: int(hi_usd * 1e6),
                             quote_fn=self._quote_fn)
         lo = int(lo_usd * 1e6); hi = int(hi_usd * 1e6)
-        res = opt.optimal_size(USDC_NATIVE, WETH_ARB_T, buy_fee, sell_fee, lo, hi, aave_bps=5)
+        res = opt.optimal_size(
+            USDC_NATIVE, WETH_ARB_T, buy_fee, sell_fee, lo, hi, aave_bps=5,
+            deadline=time.monotonic() + LOAN_OPTIMIZER_BUDGET_SEC,
+        )
         # Convert base units (6dp USDC) back to human USD for display.
         return {
             'size_usd': res['size'] / 1e6,
@@ -1505,8 +1525,11 @@ class FlashDaemon:
                 r = AdvancedEngine(self.feed).optimal_loan_size(REAL_LOAN_USD, MAX_LOAN_USD)
                 if r.get('size_usd', 0) > 0 and r.get('net_usd', 0) > 0:
                     return float(r['size_usd'])
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "live loan sizing failed (%s: %s); using REAL_LOAN_USD=%.2f",
+                type(exc).__name__, exc, REAL_LOAN_USD,
+            )
         return REAL_LOAN_USD
 
     async def cycle_run(self, verbose: bool = True):
@@ -1838,6 +1861,34 @@ def menu_revenue():
         print(f"  {C.DIM}No executions yet. Run the automation engine first.{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
+def _recent_spreads(limit: int = 60) -> List[float]:
+    """Real spread observations recorded in the opportunities table, oldest first.
+
+    Used by the algorithm dashboard so its OU parameters are fitted to actual
+    observed spreads instead of a synthetic sample. Rows written by the
+    Sepolia-only simulation live in the same table; the dashboard only runs on
+    the configured chain, so on mainnet every row came from the live quoter.
+    """
+    try:
+        rows = db_query(
+            "SELECT details FROM opportunities "
+            "WHERE details IS NOT NULL ORDER BY found_at DESC LIMIT ?",
+            (limit,),
+        )
+    except sqlite3.Error as exc:
+        _log.warning("could not read opportunity spreads: %s", exc)
+        return []
+    spreads: List[float] = []
+    for (details,) in reversed(rows):
+        try:
+            value = json.loads(details).get("spread")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            spreads.append(float(value))
+    return spreads
+
+
 def menu_algorithms():
     clear()
     print(f"\n{C.BOLD}{C.CYAN}  ─── ALGORITHM DASHBOARD ───{C.RESET}\n")
@@ -1856,10 +1907,16 @@ def menu_algorithms():
     print(f"    ω={g.omega:.1e}  α={g.alpha}  β={g.beta}")
     print(f"    1-step vol: {C.CYAN}{g.predict(1)*100:.4f}%{C.RESET}  high_vol: {C.RED if g.high_vol() else C.BGREEN}{g.high_vol()}{C.RESET}")
     print()
-    ou = OrnsteinUhlenbeck()
-    [ou.update(0.004 + random.gauss(0,0.001)) for _ in range(30)]
-    print(f"  {C.BOLD}Ornstein-Uhlenbeck{C.RESET}   θ={ou.theta:.4f}  μ={ou.mu:.6f}")
-    print(f"    half-life: {C.CYAN}{ou.half_life():.1f}s{C.RESET}   rev_prob: {C.CYAN}{ou.reversion_prob(0.005,60)*100:.1f}%{C.RESET} (60s)")
+    spreads = _recent_spreads()
+    if len(spreads) >= 20:
+        ou = OrnsteinUhlenbeck()
+        for spread in spreads:
+            ou.update(spread)
+        print(f"  {C.BOLD}Ornstein-Uhlenbeck{C.RESET}   θ={ou.theta:.4f}  μ={ou.mu:.6f}  n={len(spreads)}")
+        print(f"    half-life: {C.CYAN}{ou.half_life():.1f}s{C.RESET}   rev_prob: {C.CYAN}{ou.reversion_prob(0.005,60)*100:.1f}%{C.RESET} (60s)")
+    else:
+        print(f"  {C.BOLD}Ornstein-Uhlenbeck{C.RESET}   {C.YELLOW}insufficient observations "
+              f"({len(spreads)}/{20}) — no parameters estimated{C.RESET}")
     print()
     k = KellyCriterion()
     print(f"  {C.BOLD}Kelly Criterion{C.RESET}")
@@ -2445,7 +2502,7 @@ def _run():
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        pass
+        print("\nStopped by operator.")
 
 if __name__ == '__main__':
     _run()

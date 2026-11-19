@@ -38,6 +38,8 @@ _PACKAGED_TESTS = [
     "test_gelato_relay.py",
     "test_revenue_reconciliation.py",
     "test_env_autowire.py",
+    "test_env_loader.py",
+    "test_prediction.py",
     "test_platform_detect.py",
     "test_integrate.py",
     "test_cli.py",

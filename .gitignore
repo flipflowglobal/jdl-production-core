@@ -30,3 +30,6 @@ contracts/artifacts/
 
 # Secrets
 .env.production
+
+# Process output captured by nohup
+nohup.out

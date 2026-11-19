@@ -8,13 +8,16 @@
 // It does NOT hold private keys or broadcast by default: reads are open, and the
 // /scan endpoint is pure compute. Execution stays with the Python engine / Gelato
 // relay path unless you explicitly wire a signer (see EXECUTION below).
+import { ENV_FILES } from './env-bootstrap.js';
+import { isPlaceholder } from './env.js';
 import express from 'express';
 import { scan, hotpathAvailable, HOTPATH_BIN } from './hotpath.js';
 import { makeProvider, chainHealth, contractState } from './chain.js';
 
 const PORT = Number(process.env.PORT || 8787);
 const RPC_URL = process.env.RPC_URL || process.env.ARB_RPC_URL || 'https://arb1.arbitrum.io/rpc';
-const CONTRACT = process.env.FLASH_CONTRACT_ADDRESS || '';
+const CONTRACT_RAW = process.env.FLASH_CONTRACT_ADDRESS || '';
+const CONTRACT = isPlaceholder(CONTRACT_RAW) ? '' : CONTRACT_RAW;
 const CHAIN_ID = Number(process.env.CHAIN_ID || 42161);
 
 const app = express();
@@ -95,7 +98,7 @@ app.post('/scan', async (req, res) => {
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop());
 if (isMain) {
   app.listen(PORT, () => {
-    console.log(`JDL server on :${PORT}  rpc=${RPC_URL}  hotpath=${hotpathAvailable()}  contract=${CONTRACT || '(none)'}`);
+    console.log(`JDL server on :${PORT}  rpc=${RPC_URL}  hotpath=${hotpathAvailable()}  contract=${CONTRACT || '(none)'}  env=${ENV_FILES.length} file(s)`);
   });
 }
 

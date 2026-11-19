@@ -7,12 +7,19 @@ require("@nomicfoundation/hardhat-ethers");        // hre.ethers (deploy scripts
 require("@nomicfoundation/hardhat-chai-matchers"); // revertedWithCustomError in test/
 require("@nomicfoundation/hardhat-network-helpers");
 
-const PRIVATE_KEY = process.env.PRIVATE_KEY || "0000000000000000000000000000000000000000000000000000000000000000";
-const ARB_RPC_URL = process.env.ARB_RPC_URL || "https://arb1.arbitrum.io/rpc";
+const { loadRuntimeEnv, isPlaceholder } = require("./load-env");
+const ENV_FILES = loadRuntimeEnv();
+
+const PRIVATE_KEY = !isPlaceholder(process.env.PRIVATE_KEY) ? process.env.PRIVATE_KEY : "";
+const RPC_CANDIDATES = [process.env.ARB_RPC_URL, process.env.RPC_URL];
+const ARB_RPC_URL = RPC_CANDIDATES.find((url) => url && !isPlaceholder(url))
+  || "https://arb1.arbitrum.io/rpc";
+const ACCOUNTS = PRIVATE_KEY ? [PRIVATE_KEY] : [];
 
 // Optional pinned fork block for reproducible mainnet-fork tests.
 // Override with FORK_BLOCK=<n>; falls back to latest when unset.
-const FORK_BLOCK = process.env.FORK_BLOCK ? parseInt(process.env.FORK_BLOCK, 10) : undefined;
+const forkBlock = process.env.FORK_BLOCK ? parseInt(process.env.FORK_BLOCK, 10) : NaN;
+const FORK_BLOCK = Number.isInteger(forkBlock) && forkBlock > 0 ? forkBlock : undefined;
 
 module.exports = {
   solidity: {
@@ -33,27 +40,27 @@ module.exports = {
     },
     ethereum: {
       url: process.env.ETH_RPC_URL || "",
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
     },
     arbitrum: {
       url: ARB_RPC_URL,
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
     },
     polygon: {
       url: process.env.POLYGON_RPC_URL || "",
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
     },
     bsc: {
       url: process.env.BSC_RPC_URL || "",
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
     },
     optimism: {
       url: process.env.OPTIMISM_RPC_URL || "",
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
     },
     avalanche: {
       url: process.env.AVALANCHE_RPC_URL || "",
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
     },
   },
 };

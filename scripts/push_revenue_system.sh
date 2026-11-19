@@ -171,14 +171,17 @@ This project integrates the shared revenue tracking and RPC monitoring system.
 from revenue_system.revenue_recording import record_flash_arbitrage
 
 record_flash_arbitrage('.', {
-    'chain': 'arbitrum',
+    'project': PROJECT_NAME,
+    'chain': CHAIN,
     'asset_borrowed': 'USDC',
-    'amount_borrowed': 1000.0,
-    'fee_paid': 5.0,
-    'gross_profit': 8.5,
-    'gas_cost': 0.50,
-    'net_profit': 8.0,
-    'tx_hash': '0x...',
+    'amount_borrowed': loan_amount,
+    'fee_paid': aave_fee,
+    'gross_profit': gross_profit,
+    'gas_cost': gas_cost_usd,
+    'net_profit': net_profit,
+    'tx_hash': receipt['transactionHash'].hex(),
+    'contract_address': receiver_address,
+    'initiator': account.address,
 })
 ```
 

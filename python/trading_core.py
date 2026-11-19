@@ -12,7 +12,6 @@ import json
 import os
 import sys
 import time
-import random
 import hashlib
 import sqlite3
 import logging
@@ -24,12 +23,12 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, asdict, field
 from enum import Enum
-from dotenv import load_dotenv
+from jdl_flash.env_loader import load_runtime_env
 
-# Robust .env loading for Termux/Linux
-load_dotenv(os.path.expanduser('~/jdl/.env'))
-load_dotenv(os.path.expanduser('~/.jdl/.env'))
-load_dotenv('.env')
+# Canonical order: JDL_ENV_FILE, then ~/jdl/.env, then <repo>/.env — see
+# jdl_flash/env_loader.py. Never cwd-relative, so invocation directory cannot
+# change the configuration a process runs with.
+load_runtime_env()
 
 # ─────────────────────────────────────────────
 #  TERMINAL COLORS
@@ -179,8 +178,14 @@ class EMAWeights:
                   datetime.now().isoformat(),
                   self._weights[pair], 1 if found else 0,
                   datetime.now().isoformat()))
-        except Exception:
-            pass
+        except Exception as exc:
+            # The in-memory weight is still updated; losing the persistence write
+            # only costs history across restarts, so the scan continues — but the
+            # failure is reported instead of being hidden.
+            logging.getLogger(__name__).warning(
+                "pair_performance write failed for %s: %s: %s",
+                pair, type(exc).__name__, exc,
+            )
         return self._weights[pair]
 
     def get(self, pair: str) -> float:
@@ -469,17 +474,17 @@ class PriceOracle:
                 _price_cache = prices
                 _cache_time  = now
                 return prices
-        except Exception:
-            pass
-        return _price_cache if _price_cache else {
-            "ETH": 2200.0, "BNB": 600.0, "POL": 0.43,
-            "SOL": 90.0,   "USDC": 1.0,  "USDT": 1.0,
-            "ARB": 0.10,   "OP":  0.13,  "GMX": 20.0,
-        }
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "CoinGecko price fetch failed: %s: %s", type(exc).__name__, exc
+            )
+        # Never invent a price. Callers must handle an empty/partial mapping.
+        return _price_cache
 
     @classmethod
-    def get_price(cls, token: str) -> float:
-        return cls.fetch_live_prices().get(token, 1.0)
+    def get_price(cls, token: str) -> Optional[float]:
+        """Live USD price for `token`, or None when no real price is available."""
+        return cls.fetch_live_prices().get(token)
 
 # ─────────────────────────────────────────────
 #  ARB SCANNER — Uniswap V3, Camelot, SushiSwap
@@ -641,7 +646,18 @@ class ArbitrageScanner:
             token_diff  = best_sell[1] - best_buy[1]
             prices      = PriceOracle.fetch_live_prices()
             token_sym   = token_a.replace("W", "")
-            token_price = prices.get(token_sym, 1.0)
+            token_price = prices.get(token_sym)
+            if token_price is None:
+                # Stablecoin legs are valued at par; every other token without
+                # a live price is unvaluable, so the edge is not reported.
+                if token_sym in ("USDC", "USDT", "DAI"):
+                    token_price = 1.0
+                else:
+                    logging.getLogger(__name__).warning(
+                        "no live USD price for %s — skipping %s/%s",
+                        token_sym, token_a, token_b,
+                    )
+                    return None
 
             if token_a in ["USDC", "USDT", "DAI"]:
                 token_decimals = 6
@@ -670,19 +686,36 @@ class ArbitrageScanner:
                     "source":     "cross_dex_live",
                     "executable": True,
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "scan failed for %s/%s: %s: %s",
+                token_a, token_b, type(exc).__name__, exc,
+            )
         return None
 
     async def scan_pair(self, token_a: str, token_b: str) -> Optional[Dict]:
-        """Async wrapper — thread pool, 8s timeout."""
+        """Async wrapper — thread pool, 8s timeout.
+
+        Returns None when the pair produced no qualifying opportunity OR when the
+        scan failed. Failures are logged so a dead RPC is distinguishable from a
+        genuinely flat market in the operator log.
+        """
         loop = asyncio.get_running_loop()
         try:
             return await asyncio.wait_for(
                 loop.run_in_executor(None, self._scan_pair_sync, token_a, token_b),
                 timeout=8.0
             )
-        except (asyncio.TimeoutError, Exception):
+        except asyncio.TimeoutError:
+            logging.getLogger(__name__).warning(
+                "scan timed out after 8s for %s/%s", token_a, token_b
+            )
+            return None
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "scan raised for %s/%s: %s: %s",
+                token_a, token_b, type(exc).__name__, exc,
+            )
             return None
 
     async def scan_all(self) -> List[Dict]:
@@ -772,7 +805,7 @@ class FlashLoanEngine:
         return unique[:10]
 
 # ─────────────────────────────────────────────
-#  YIELD & AIRDROP HUNTER
+#  LIVE YIELD HUNTER (DefiLlama)
 # ─────────────────────────────────────────────
 @dataclass
 class YieldOpportunity:
@@ -786,33 +819,44 @@ class YieldOpportunity:
     reward_tokens: List[str]
     notes: str = ""
 
-LIVE_YIELDS = [
-    YieldOpportunity("LayerZero",  "multi",    "Testnet Tasks",  0.0,   0.0, "airdrop", 0.0,  ["ZRO"],       "Complete bridging tasks"),
-    YieldOpportunity("ZKsync Era", "zksync",   "Era Airdrop",    0.0,   0.0, "airdrop", 0.0,  ["ZK"],        "Bridge + swap activity"),
-    YieldOpportunity("Linea",      "linea",    "Voyage NFT",     0.0,   0.0, "airdrop", 0.0,  ["LINEA"],     "Use ecosystem dApps"),
-    YieldOpportunity("Scroll",     "scroll",   "Canvas NFT",     0.0,   0.0, "airdrop", 0.0,  ["SCR"],       "Deploy or use contracts"),
-    YieldOpportunity("Hyperliquid","hyper",    "Trade Rewards",  0.0,   0.0, "airdrop", 0.0,  ["HYPE"],      "Trade perps on testnet"),
-    YieldOpportunity("Monad",      "monad",    "Testnet Alpha",  0.0,   0.0, "testnet", 0.0,  ["MON"],       "Early testnet participant"),
-    YieldOpportunity("Aave v3",    "polygon",  "MATIC Lending", 12.4, 1200, "lend",     1.0,  ["MATIC"],     "Supply MATIC earn interest"),
-    YieldOpportunity("Curve",      "arbitrum", "tricrypto2",    18.7,  890, "lp",        5.0,  ["CRV","ARB"], "Auto-compound rewards"),
-    YieldOpportunity("Pendle",     "arbitrum", "eETH PT-26Dec", 24.1,  340, "stake",    1.0,  ["PENDLE"],    "Fixed yield strategy"),
-    YieldOpportunity("Beefy",      "bsc",      "BNB-BUSD",      31.5,  450, "lp",        2.0,  ["BIFI"],      "Auto-compounding vault"),
-    YieldOpportunity("Eigenlayer", "ethereum", "Restaking",      8.2, 8500, "stake",    0.01, ["EIGEN"],     "LST restaking points"),
-]
-
 class YieldHunter:
+    """Live yield pools from DefiLlama's public /pools endpoint.
+
+    The values are the endpoint's own APY/TVL figures for the current response —
+    no fixed table and no random perturbation. If the endpoint is unavailable the
+    scan returns an empty list; it never invents a pool.
+    """
+
     async def scan(self) -> List[YieldOpportunity]:
-        result = []
-        for y in LIVE_YIELDS:
-            y_copy = YieldOpportunity(
-                protocol=y.protocol, chain=y.chain, pool=y.pool,
-                apy=round(y.apy * random.uniform(0.95, 1.05), 2),
-                tvl_m=y.tvl_m, type=y.type,
-                min_deposit_usd=y.min_deposit_usd,
-                reward_tokens=y.reward_tokens, notes=y.notes,
+        def _fetch() -> List[YieldOpportunity]:
+            pools = OpportunityScanner._fetch_top_pools(
+                min_apy=0.0, min_tvl_m=1.0, limit=50
             )
-            result.append(y_copy)
-        return sorted(result, key=lambda x: (x.min_deposit_usd, -x.apy))
+            result: List[YieldOpportunity] = []
+            for p in pools:
+                apy = p.get("apy")
+                tvl = p.get("tvlUsd")
+                if apy is None or tvl is None:
+                    continue
+                result.append(YieldOpportunity(
+                    protocol=str(p.get("project") or "unknown"),
+                    chain=str(p.get("chain") or ""),
+                    pool=str(p.get("symbol") or p.get("pool") or ""),
+                    apy=float(apy),
+                    tvl_m=float(tvl) / 1_000_000.0,
+                    type=str(p.get("exposure") or p.get("category") or "pool"),
+                    min_deposit_usd=0.0,
+                    reward_tokens=[str(p.get("symbol") or "")],
+                    notes=(
+                        f"TVL ${float(tvl) / 1_000_000.0:,.1f}M · "
+                        f"IL risk {p.get('ilRisk', 'unknown')} · "
+                        f"stablecoin={bool(p.get('stablecoin'))}"
+                    ),
+                ))
+            return sorted(result, key=lambda x: -x.apy)
+
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _fetch)
 
 # ─────────────────────────────────────────────
 #  FAUCET AUTOMATION
@@ -938,12 +982,21 @@ class AutomationScheduler:
         return opps
 
     async def run_yield_cycle(self):
-        self._log("🌾 Scanning yield & airdrop opportunities...", C.MAGENTA)
-        yields    = await self.yield_hunter.scan()
-        zero_cost = [y for y in yields if y.min_deposit_usd == 0.0]
-        self._log(f"   {len(zero_cost)} zero-cost airdrops/testnets active", C.BMAGENTA)
-        for y in zero_cost[:3]:
-            self._log(f"   ↳ {y.protocol} [{y.chain}] → {','.join(y.reward_tokens)} — {y.notes}", C.MAGENTA)
+        self._log("🌾 Scanning live yield pools (DefiLlama)...", C.MAGENTA)
+        yields = await self.yield_hunter.scan()
+        if not yields:
+            self._log("   No live yield pools returned this cycle", C.DIM)
+            return yields
+        top = yields[0]
+        self._log(
+            f"   {len(yields)} live pools · best {top.protocol} "
+            f"[{top.chain}] {top.apy:.1f}% APY", C.BMAGENTA,
+        )
+        for y in yields[:3]:
+            self._log(
+                f"   ↳ {y.protocol} [{y.chain}] {y.pool} — {y.apy:.1f}% "
+                f"({y.notes})", C.MAGENTA,
+            )
         return yields
 
     async def run_faucet_cycle(self):
@@ -1020,7 +1073,7 @@ def print_menu():
   {C.CYAN}[1]{C.RESET} Start Automation Engine
   {C.CYAN}[2]{C.RESET} Wallet Manager
   {C.CYAN}[3]{C.RESET} Scan Arbitrage Now
-  {C.CYAN}[4]{C.RESET} View Yield & Airdrops
+  {C.CYAN}[4]{C.RESET} View Live Yield Pools
   {C.CYAN}[5]{C.RESET} Faucet Scheduler
   {C.CYAN}[6]{C.RESET} Revenue Log
   {C.CYAN}[7]{C.RESET} Flash Loan Opportunities
@@ -1079,24 +1132,24 @@ async def menu_arbitrage():
 
 async def menu_yields():
     clear()
-    print(f"\n{C.BOLD}{C.CYAN}  ─── YIELD & AIRDROP HUNTER ───{C.RESET}\n")
+    print(f"\n{C.BOLD}{C.CYAN}  ─── LIVE YIELD POOLS (DefiLlama) ───{C.RESET}\n")
     yields = await YieldHunter().scan()
-    zero   = [y for y in yields if y.min_deposit_usd == 0]
-    paid   = [y for y in yields if y.min_deposit_usd > 0]
-    print(f"  {C.BGREEN}● ZERO-COST OPPORTUNITIES ({len(zero)}){C.RESET}")
-    print(f"  {'Protocol':<16} {'Chain':<10} {'Type':<10} {'Reward':<16} Notes")
-    print(f"  {'─'*16} {'─'*10} {'─'*10} {'─'*16} {'─'*30}")
-    for y in zero:
-        rewards = ",".join(y.reward_tokens)
-        print(f"  {C.BWHITE}{y.protocol:<16}{C.RESET} {C.DIM}{y.chain:<10}{C.RESET} "
-              f"{C.CYAN}{y.type:<10}{C.RESET} {C.BYELLOW}{rewards:<16}{C.RESET} {C.DIM}{y.notes}{C.RESET}")
-    print(f"\n  {C.BYELLOW}● YIELD FARMING ({len(paid)}){C.RESET}")
-    print(f"  {'Protocol':<16} {'Pool':<20} {'APY':>8} {'Min $':>8} {'Type':<8}")
-    print(f"  {'─'*16} {'─'*20} {'─'*8} {'─'*8} {'─'*8}")
-    for y in paid:
-        print(f"  {C.BWHITE}{y.protocol:<16}{C.RESET} {y.pool:<20} "
-              f"{C.BGREEN}{y.apy:>7.1f}%{C.RESET} {C.DIM}${y.min_deposit_usd:>7.0f}{C.RESET} "
-              f"{C.CYAN}{y.type:<8}{C.RESET}")
+    if not yields:
+        print(f"  {C.YELLOW}No live pool data available — DefiLlama unreachable "
+              f"or returned no rows.{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER...{C.RESET}")
+        return
+    print(f"  {len(yields)} pools, ranked by APY")
+    print(f"  {'Protocol':<18} {'Chain':<10} {'Pool':<14} {'APY':>8} "
+          f"{'TVL $M':>9} {'IL risk':<8}")
+    print(f"  {'─'*18} {'─'*10} {'─'*14} {'─'*8} {'─'*9} {'─'*8}")
+    for y in yields:
+        print(f"  {C.BWHITE}{y.protocol[:18]:<18}{C.RESET} "
+              f"{C.DIM}{y.chain[:10]:<10}{C.RESET} "
+              f"{C.CYAN}{y.pool[:14]:<14}{C.RESET} "
+              f"{C.BGREEN}{y.apy:>7.1f}%{C.RESET} "
+              f"{C.DIM}{y.tvl_m:>8.1f}{C.RESET} "
+              f"{C.DIM}{y.notes.split('IL risk ')[-1].split(' ·')[0]:<8}{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER...{C.RESET}")
 
 async def menu_faucets():
@@ -1230,11 +1283,10 @@ class OpportunityScanner:
     """
     Full cross-category opportunity scanner.
 
-    Scans 4 categories simultaneously:
+    Scans 3 categories simultaneously:
     1. Live DEX arbitrage spreads (Uniswap/Camelot/Sushi on Arbitrum)
     2. Flash loan routes (Aave V3 — borrow → arb → repay)
     3. Yield farming APY (DeFi Llama — top pools across all chains)
-    4. Airdrop opportunities (zero-cost + high expected value)
 
     Scoring:
     - Each opportunity scored 0-100
@@ -1245,7 +1297,6 @@ class OpportunityScanner:
     Algorithms:
     - Z-score filtering: removes statistically normal spreads
     - EMA weight: surfaces historically profitable pairs first
-    - Monte Carlo: estimates airdrop expected value
     - Sharpe ratio: risk-adjusted yield ranking
     """
 
@@ -1278,7 +1329,10 @@ class OpportunityScanner:
             ]
             filtered.sort(key=lambda x: -(x.get("apy") or 0))
             return filtered[:limit]
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "DefiLlama pool fetch failed: %s: %s", type(exc).__name__, exc
+            )
             return []
 
     # ── Price fetch ────────────────────────────────────
@@ -1293,16 +1347,18 @@ class OpportunityScanner:
             with urllib.request.urlopen(req, timeout=10) as r:
                 data = json.loads(r.read())
             return {
-                "ETH":  data.get("ethereum",      {}).get("usd", 2200),
-                "BTC":  data.get("bitcoin",        {}).get("usd", 60000),
-                "ARB":  data.get("arbitrum",       {}).get("usd", 1.0),
-                "OP":   data.get("optimism",       {}).get("usd", 1.5),
-                "POL":  data.get("matic-network",  {}).get("usd", 0.5),
-                "ETH_24h": data.get("ethereum",    {}).get("usd_24h_change", 0),
+                "ETH":  data.get("ethereum",      {}).get("usd"),
+                "BTC":  data.get("bitcoin",        {}).get("usd"),
+                "ARB":  data.get("arbitrum",       {}).get("usd"),
+                "OP":   data.get("optimism",       {}).get("usd"),
+                "POL":  data.get("matic-network",  {}).get("usd"),
+                "ETH_24h": data.get("ethereum",    {}).get("usd_24h_change"),
             }
-        except Exception:
-            return {"ETH": 2200, "BTC": 60000, "ARB": 1.0,
-                    "OP": 1.5, "POL": 0.5, "ETH_24h": 0}
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "CoinGecko market fetch failed: %s: %s", type(exc).__name__, exc
+            )
+            return {}
 
     # ── Sharpe ratio for yield scoring ─────────────────
     @staticmethod
@@ -1335,13 +1391,6 @@ class OpportunityScanner:
         return min(100, s)
 
     @staticmethod
-    def _score_airdrop(est_value: float, effort: str) -> int:
-        s = min(50, int(est_value / 20))
-        if effort == "zero":   s += 50
-        elif effort == "low":  s += 30
-        elif effort == "mid":  s += 15
-        return min(100, s)
-
     # ── Color by score ─────────────────────────────────
     @staticmethod
     def _color(score: int) -> str:
@@ -1361,7 +1410,6 @@ class OpportunityScanner:
             "arb":     [],
             "flash":   [],
             "yield":   [],
-            "airdrop": [],
             "prices":  {},
         }
 
@@ -1379,8 +1427,10 @@ class OpportunityScanner:
                     abs(r.get("z_score", 0)))
                 results["arb"].append({**r, "score": score})
             results["arb"].sort(key=lambda x: -x["score"])
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "DEX arbitrage scan failed: %s: %s", type(exc).__name__, exc
+            )
 
         # 2. Flash Loan opportunities from arb results
         try:
@@ -1398,8 +1448,11 @@ class OpportunityScanner:
                     "score":     score,
                 })
             results["flash"].sort(key=lambda x: -x["score"])
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "flash-loan opportunity scan failed: %s: %s",
+                type(exc).__name__, exc,
+            )
 
         # 3. Yield farming
         try:
@@ -1425,47 +1478,10 @@ class OpportunityScanner:
                     "score":     score,
                 })
             results["yield"].sort(key=lambda x: -x["score"])
-        except Exception:
-            pass
-
-        # 4. Airdrop opportunities
-        AIRDROPS = [
-            {"name":"Monad",       "type":"Testnet",  "reward":"MON",
-             "est_min":500,  "est_max":5000,  "effort":"zero",
-             "action":"Join Discord + testnet", "url":"https://monad.xyz"},
-            {"name":"Hyperliquid", "type":"Trading",  "reward":"HYPE",
-             "est_min":100,  "est_max":800,   "effort":"low",
-             "action":"Trade perps on testnet","url":"https://app.hyperliquid.xyz"},
-            {"name":"LayerZero",   "type":"Bridge",   "reward":"ZRO",
-             "est_min":200,  "est_max":2000,  "effort":"low",
-             "action":"Bridge via Stargate",  "url":"https://stargate.finance"},
-            {"name":"ZKsync Era",  "type":"DeFi",     "reward":"ZK",
-             "est_min":100,  "est_max":1500,  "effort":"mid",
-             "action":"Swap on SyncSwap",     "url":"https://syncswap.xyz"},
-            {"name":"Scroll",      "type":"DeFi",     "reward":"SCR",
-             "est_min":100,  "est_max":1000,  "effort":"mid",
-             "action":"Use Scroll ecosystem", "url":"https://scroll.io"},
-            {"name":"Berachain",   "type":"Testnet",  "reward":"BERA",
-             "est_min":200,  "est_max":3000,  "effort":"zero",
-             "action":"Testnet + honey jar",  "url":"https://bartio.faucet.berachain.com"},
-            {"name":"Galxe",       "type":"Quests",   "reward":"Multi",
-             "est_min":10,   "est_max":500,   "effort":"zero",
-             "action":"Complete free quests", "url":"https://galxe.com"},
-            {"name":"Layer3",      "type":"Quests",   "reward":"Multi",
-             "est_min":5,    "est_max":200,   "effort":"zero",
-             "action":"Complete tasks",       "url":"https://layer3.xyz"},
-            {"name":"MegaETH",     "type":"Testnet",  "reward":"METH",
-             "est_min":300,  "est_max":4000,  "effort":"zero",
-             "action":"Early testnet access", "url":"https://megaeth.com"},
-            {"name":"Initia",      "type":"Testnet",  "reward":"INIT",
-             "est_min":200,  "est_max":2500,  "effort":"zero",
-             "action":"Complete Odyssey tasks","url":"https://initia.xyz"},
-        ]
-        for a in AIRDROPS:
-            est_mid = (a["est_min"] + a["est_max"]) / 2
-            score   = self._score_airdrop(est_mid, a["effort"])
-            results["airdrop"].append({**a, "est_mid": est_mid, "score": score})
-        results["airdrop"].sort(key=lambda x: -x["score"])
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "yield pool scan failed: %s: %s", type(exc).__name__, exc
+            )
 
         return results
 
@@ -1475,19 +1491,25 @@ async def menu_opportunities():
     print(f"\n{C.BOLD}{C.BGREEN}  ╔══════════════════════════════════════════════════════╗{C.RESET}")
     print(f"{C.BOLD}{C.BGREEN}  ║   ⚡ POSSIBLE OPPORTUNITIES SCANNER                 ║{C.RESET}")
     print(f"{C.BOLD}{C.BGREEN}  ╚══════════════════════════════════════════════════════╝{C.RESET}")
-    print(f"  {C.DIM}Scanning DEX spreads | Flash loans | Yields | Airdrops...{C.RESET}\n")
+    print(f"  {C.DIM}Scanning DEX spreads | Flash loans | Live yields...{C.RESET}\n")
 
     scanner = OpportunityScanner()
     results = await scanner.scan()
     prices  = results["prices"]
 
-    eth  = prices.get("ETH", 2200)
-    chg  = prices.get("ETH_24h", 0)
-    chg_c = C.BGREEN if chg >= 0 else C.RED
-    print(f"  {C.BOLD}Live Prices:{C.RESET}  "
-          f"ETH ${eth:,.0f} ({chg_c}{chg:+.1f}%{C.RESET})  "
-          f"BTC ${prices.get('BTC',0):,.0f}  "
-          f"ARB ${prices.get('ARB',0):.3f}\n")
+    eth  = prices.get("ETH")
+    chg  = prices.get("ETH_24h")
+    if eth is None:
+        print(f"  {C.BOLD}Live Prices:{C.RESET}  {C.YELLOW}unavailable — real price feed returned no data{C.RESET}\n")
+    else:
+        chg_c = C.BGREEN if (chg or 0) >= 0 else C.RED
+        btc = prices.get("BTC")
+        arb = prices.get("ARB")
+        btc_s = f"  BTC ${btc:,.0f}" if btc is not None else "  BTC n/a"
+        arb_s = f"  ARB ${arb:.3f}" if arb is not None else "  ARB n/a"
+        print(f"  {C.BOLD}Live Prices:{C.RESET}  "
+              f"ETH ${eth:,.0f} ({chg_c}{(chg or 0):+.1f}%{C.RESET})"
+              f"{btc_s}{arb_s}\n")
 
     # ── SECTION 1: DEX Arbitrage ───────────────────────────────────
     arbs = results["arb"]
@@ -1566,30 +1588,8 @@ async def menu_opportunities():
         print(f"  {C.DIM}  Could not reach DeFi Llama — check network.{C.RESET}")
     print()
 
-    # ── SECTION 4: Airdrops ────────────────────────────────────────
-    airdrops = results["airdrop"]
-    print(f"  {C.BOLD}{C.BMAGENTA}── [4] AIRDROP OPPORTUNITIES ({len(airdrops)} tracked) ─────────{C.RESET}")
-    print(f"  {'Score':<7} {'Project':<14} {'Type':<10} {'Reward':<8} "
-          f"{'Est Min':>8} {'Est Max':>8} {'Effort':<8} {'Status'}")
-    print(f"  {'─'*7} {'─'*14} {'─'*10} {'─'*8} {'─'*8} {'─'*8} {'─'*8} {'─'*9}")
-    for a in airdrops:
-        sc    = a["score"]
-        col   = OpportunityScanner._color(sc)
-        lbl   = OpportunityScanner._label(sc)
-        eff_c = (C.BGREEN if a["effort"] == "zero"
-                 else C.BYELLOW if a["effort"] == "low"
-                 else C.WHITE)
-        print(f"  {col}{sc:>3}/100{C.RESET}  "
-              f"{C.BWHITE}{a['name']:<14}{C.RESET}"
-              f"{C.DIM}{a['type']:<10}{C.RESET}"
-              f"{C.BYELLOW}{a['reward']:<8}{C.RESET}"
-              f"${a['est_min']:>7,} "
-              f"${a['est_max']:>7,} "
-              f"{eff_c}{a['effort']:<8}{C.RESET}"
-              f"{col}{lbl}{C.RESET}")
-
-    # ── SECTION 5: Summary & best actions ─────────────────────────
-    print(f"\n  {C.BOLD}{C.BCYAN}── [5] TOP ACTIONS RIGHT NOW ──────────────────────────{C.RESET}")
+    # ── SECTION 4: Summary & best actions ─────────────────────────
+    print(f"\n  {C.BOLD}{C.BCYAN}── [4] TOP ACTIONS RIGHT NOW ──────────────────────────{C.RESET}")
 
     all_opps = []
     for r in arbs[:3]:
@@ -1598,8 +1598,6 @@ async def menu_opportunities():
         all_opps.append(("FLASH",   f["score"], f"{f['token']} via {f['protocol']} → +${f['profit']:.2f}", "Run: python3 flash_executor.py --scan --ga"))
     for y in yields[:3]:
         all_opps.append(("YIELD",   y["score"], f"{y['protocol']} {y['pool']} → {y['apy']:.1f}% APY",      y["url"]))
-    for a in airdrops[:3]:
-        all_opps.append(("AIRDROP", a["score"], f"{a['name']} → ${a['est_min']:,}-${a['est_max']:,}",       a["url"]))
 
     all_opps.sort(key=lambda x: -x[1])
     top = all_opps[:8]
@@ -1613,7 +1611,6 @@ async def menu_opportunities():
                 "ARB":     C.BCYAN,
                 "FLASH":   C.BYELLOW,
                 "YIELD":   C.BBLUE,
-                "AIRDROP": C.BMAGENTA,
             }
             tc = type_colors.get(typ, C.WHITE)
             print(f"  {C.BOLD}{i:<3}{C.RESET}"
@@ -1624,18 +1621,6 @@ async def menu_opportunities():
     else:
         print(f"  {C.DIM}  No high-scoring opportunities found this scan.{C.RESET}")
         print(f"  {C.DIM}  Tip: Run during market volatility for best results.{C.RESET}")
-
-    # ── SECTION 6: Airdrop action steps ───────────────────────────
-    print(f"\n  {C.BOLD}{C.BMAGENTA}── [6] ZERO-COST AIRDROP QUICK ACTIONS ────────────────{C.RESET}")
-    zero_cost = [a for a in airdrops if a["effort"] == "zero"]
-    for a in zero_cost[:5]:
-        sc  = a["score"]
-        col = OpportunityScanner._color(sc)
-        print(f"  {col}●{C.RESET} {C.BWHITE}{a['name']:<12}{C.RESET} "
-              f"{C.BYELLOW}{a['reward']:<6}{C.RESET} "
-              f"est ${a['est_min']:,}-${a['est_max']:,}  "
-              f"{C.DIM}{a['action']}{C.RESET}")
-        print(f"    {C.CYAN}{a['url']}{C.RESET}")
 
     print(f"\n  {C.DIM}Score legend: {C.BGREEN}≥70 ACT NOW{C.RESET}  "
           f"{C.BYELLOW}40-69 MONITOR{C.RESET}  "
@@ -1686,4 +1671,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        pass
+        print(f"\n{C.BYELLOW}Stopped by operator.{C.RESET}")

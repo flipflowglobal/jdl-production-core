@@ -8,6 +8,7 @@ liquidity using injected callables for all external data access.
 __all__ = ["LoanOptimizer"]
 
 import math
+import time
 
 
 class LoanOptimizer:
@@ -23,6 +24,11 @@ class LoanOptimizer:
                            amount_in_baseunits: int, fee: int) -> int | None
             Returns on-chain quote for a swap leg, or None if unavailable.
     """
+
+    # A ternary step removes one third of the interval, so 96 iterations can
+    # narrow any uint256-sized range below 3 base units. The loop also stops on
+    # the interval width, so this is a safety bound, not the normal exit.
+    _MAX_ITERATIONS = 96
 
     def __init__(self, liquidity_fn, quote_fn):
         self._liquidity_fn = liquidity_fn
@@ -63,6 +69,7 @@ class LoanOptimizer:
         lo: int,
         hi: int,
         aave_bps: int = 5,
+        deadline: float | None = None,
     ) -> dict:
         """Find the loan size in [lo, hi] that maximises net profit via ternary search.
 
@@ -72,6 +79,13 @@ class LoanOptimizer:
         Both legs use quote_fn. If either leg returns None the size is infeasible
         and treated as net = -infinity for search purposes.
 
+        Each quote is an RPC round-trip, so the search is bounded twice: by the
+        interval width (normal exit) and by an optional monotonic deadline. When
+        the deadline expires the best size evaluated so far is returned — never a
+        fabricated "optimum" — and the caller can decide whether it is good
+        enough for the current cycle. Results are memoised per size, so the final
+        candidate scan does not repeat RPC calls.
+
         Args:
             token_in: Input token identifier.
             token_out: Intermediate token identifier.
@@ -80,28 +94,33 @@ class LoanOptimizer:
             lo: Lower bound for loan size search (base units).
             hi: Upper bound for loan size search (base units).
             aave_bps: Flash-loan premium in basis points (default 5 = 0.05%).
+            deadline: Optional ``time.monotonic()`` value after which no new
+                quote is issued.
 
         Returns:
             Dict with keys 'size' (int), 'net' (int), 'gross' (int).
             net may be <= 0; reported truthfully.
         """
         _INFEASIBLE = -(2 ** 63)
+        cache: dict[int, int] = {}
 
         def net_at(size: int) -> int:
+            size = int(size)
+            if size in cache:
+                return cache[size]
+            value = _INFEASIBLE
             try:
-                size = int(size)
-                if size <= 0:
-                    return _INFEASIBLE
-                mid = self._quote_fn(token_in, token_out, size, buy_fee)
-                if mid is None:
-                    return _INFEASIBLE
-                out = self._quote_fn(token_out, token_in, int(mid), sell_fee)
-                if out is None:
-                    return _INFEASIBLE
-                premium = math.ceil(size * aave_bps / 10_000)
-                return int(out) - size - premium
+                if size > 0:
+                    mid = self._quote_fn(token_in, token_out, size, buy_fee)
+                    if mid is not None:
+                        out = self._quote_fn(token_out, token_in, int(mid), sell_fee)
+                        if out is not None:
+                            premium = math.ceil(size * aave_bps / 10_000)
+                            value = int(out) - size - premium
             except Exception:
-                return _INFEASIBLE
+                value = _INFEASIBLE
+            cache[size] = value
+            return value
 
         try:
             lo = int(lo)
@@ -109,26 +128,29 @@ class LoanOptimizer:
             if lo > hi or hi <= 0:
                 return {"size": 0, "net": 0, "gross": 0}
 
-            # Ternary search (unimodal assumption over loan size)
-            _ITERATIONS = 200
+            best_size = 0
+            best_net = _INFEASIBLE
             left, right = lo, hi
-            for _ in range(_ITERATIONS):
+            for _ in range(self._MAX_ITERATIONS):
                 if right - left < 3:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
                     break
                 m1 = left + (right - left) // 3
                 m2 = right - (right - left) // 3
-                if net_at(m1) < net_at(m2):
+                n1, n2 = net_at(m1), net_at(m2)
+                for candidate, net in ((m1, n1), (m2, n2)):
+                    if net > best_net:
+                        best_size, best_net = candidate, net
+                if n1 < n2:
                     left = m1
                 else:
                     right = m2
 
-            best_size = left
-            best_net = _INFEASIBLE
             for candidate in range(left, min(right + 1, left + 4)):
-                n = net_at(candidate)
-                if n > best_net:
-                    best_net = n
-                    best_size = candidate
+                net = net_at(candidate)
+                if net > best_net:
+                    best_size, best_net = candidate, net
 
             if best_net == _INFEASIBLE:
                 return {"size": 0, "net": 0, "gross": 0}

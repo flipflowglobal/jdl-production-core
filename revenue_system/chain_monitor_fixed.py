@@ -6,17 +6,40 @@
 # ════════════════════════════════════════════════════════════════════════════
 
 import json
+import os
 import sqlite3
 import logging
 import sys
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Dict, Optional, List, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 import traceback
 from threading import Thread, Event
 import requests
+
+# Optional .env loading for standalone deployments. The canonical engine config
+# wins; an explicitly exported environment always wins over both. If
+# python-dotenv is not installed the module still runs on exported variables.
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - exercised only on minimal installs
+    load_dotenv = None
+else:
+    _env_file = os.environ.get("JDL_ENV_FILE") or str(Path.home() / "jdl" / ".env")
+    if Path(_env_file).is_file():
+        load_dotenv(_env_file, override=False, interpolate=False)
+
+
+def _env_first(*names: str, default: str = "") -> str:
+    """First non-empty environment value among `names`, else `default`."""
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return default
 
 # ─────────────────────────────────────────────────────────────────────────
 # CONFIGURATION & SETUP
@@ -35,65 +58,92 @@ class ChainConfig:
     name: str
     rpc_url: str
     rpc_backup: Optional[str] = None
-    block_time_seconds: int = 12
+    block_time_seconds: float = 12.0
     expected_block_interval: int = 100  # Check if RPC is lagging
     timeout_seconds: int = 10
 
+# Primary and backup endpoints are environment-overridable so the same package
+# works on a laptop, a Termux device and a server without editing source. The
+# defaults are public endpoints that need no API key; an operator-supplied
+# provider URL always wins. The previous getblock.io backups were removed —
+# they require a key and returned 401/403 for every unauthenticated caller.
 CHAINS = {
     'ethereum': ChainConfig(
         name='ethereum',
-        rpc_url='https://eth.llamarpc.com',
-        rpc_backup='https://eth.getblock.io/mainnet/',
-        block_time_seconds=12,
+        rpc_url=_env_first('ETH_RPC_URL', 'ETHEREUM_RPC_URL',
+                           default='https://ethereum-rpc.publicnode.com'),
+        rpc_backup=_env_first('ETH_RPC_BACKUP', default='https://cloudflare-eth.com'),
+        block_time_seconds=12.0,
         expected_block_interval=100
     ),
     'arbitrum': ChainConfig(
         name='arbitrum',
-        rpc_url='https://arb1.arbitrum.io/rpc',
-        rpc_backup='https://arbitrum.getblock.io/mainnet/',
+        rpc_url=_env_first('ARB_RPC_URL', 'ARBITRUM_RPC_URL', 'RPC_URL',
+                           default='https://arb1.arbitrum.io/rpc'),
+        rpc_backup=_env_first('ARB_RPC_BACKUP', default='https://1rpc.io/arb'),
         block_time_seconds=0.25,
         expected_block_interval=400
     ),
     'optimism': ChainConfig(
         name='optimism',
-        rpc_url='https://mainnet.optimism.io',
-        rpc_backup='https://optimism.getblock.io/mainnet/',
-        block_time_seconds=2,
+        rpc_url=_env_first('OPTIMISM_RPC_URL', 'OP_RPC_URL',
+                           default='https://mainnet.optimism.io'),
+        rpc_backup=_env_first('OPTIMISM_RPC_BACKUP', 'OP_RPC_BACKUP',
+                              default='https://optimism-rpc.publicnode.com'),
+        block_time_seconds=2.0,
         expected_block_interval=50
     ),
     'base': ChainConfig(
         name='base',
-        rpc_url='https://mainnet.base.org',
-        rpc_backup='https://base.getblock.io/mainnet/',
-        block_time_seconds=2,
+        rpc_url=_env_first('BASE_RPC_URL', default='https://mainnet.base.org'),
+        rpc_backup=_env_first('BASE_RPC_BACKUP', default='https://base-rpc.publicnode.com'),
+        block_time_seconds=2.0,
         expected_block_interval=50
     ),
     'polygon': ChainConfig(
         name='polygon',
-        rpc_url='https://polygon-rpc.com',
-        rpc_backup='https://polygon.getblock.io/mainnet/',
-        block_time_seconds=2,
+        rpc_url=_env_first('POLYGON_RPC_URL', default='https://polygon-bor-rpc.publicnode.com'),
+        rpc_backup=_env_first('POLYGON_RPC_BACKUP', default='https://1rpc.io/matic'),
+        block_time_seconds=2.0,
         expected_block_interval=256
     ),
     'bsc': ChainConfig(
         name='bsc',
-        rpc_url='https://bsc-dataseed.bnbchain.org',
-        rpc_backup='https://bsc.getblock.io/mainnet/',
-        block_time_seconds=3,
+        rpc_url=_env_first('BSC_RPC_URL', 'BNB_RPC_URL',
+                           default='https://bsc-dataseed.bnbchain.org'),
+        rpc_backup=_env_first('BSC_RPC_BACKUP', default='https://bsc-rpc.publicnode.com'),
+        block_time_seconds=3.0,
         expected_block_interval=20
     )
 }
 
-# Setup logging
-logging.basicConfig(
-    level=logging.DEBUG,
-    format='%(asctime)s | %(name)-15s | %(levelname)-8s | %(message)s',
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler('chain_monitor.log')
-    ]
-)
+# Logging is configured by the executable entry point, never at import time.
+# A library import must not install a root handler or create a log file in the
+# caller's working directory.
 logger = logging.getLogger('ChainMonitor')
+
+
+def configure_logging(log_path: Optional[str] = None) -> None:
+    """Install stdout + file handlers for CLI use.
+
+    Args:
+        log_path: Destination file. When None, ``CHAIN_MONITOR_LOG`` is used if
+            set, otherwise ``<cwd>/chain_monitor.log`` for backwards
+            compatibility. The entry point passes a path next to the database so
+            daemons started from another directory still write a predictable
+            log.
+    """
+    target = log_path or os.environ.get('CHAIN_MONITOR_LOG') or 'chain_monitor.log'
+    handler = logging.FileHandler(target)
+    handler.setFormatter(
+        logging.Formatter('%(asctime)s | %(name)-15s | %(levelname)-8s | %(message)s')
+    )
+    stream = logging.StreamHandler(sys.stdout)
+    stream.setFormatter(
+        logging.Formatter('%(asctime)s | %(name)-15s | %(levelname)-8s | %(message)s')
+    )
+    logging.basicConfig(level=logging.DEBUG, handlers=[stream, handler], force=True)
+    logger.info("Logging to %s", Path(target).resolve())
 
 # ─────────────────────────────────────────────────────────────────────────
 # HEALTH CHECK ENGINE
@@ -308,28 +358,44 @@ class ChainHealthChecker:
             logger.error(f"[{chain}] Failed to parse block number: {block_number}")
             block_number = None
         
-        # Estimate block age (last 100 blocks typically older than 1 second per block)
+        # Block age from the block's own timestamp. The previous estimate
+        # (block_number * block_time / 1000) measured time since genesis, not the
+        # age of the chain head, so it grew without bound and was always wrong.
         block_age_seconds = None
-        if block_number:
-            estimated_blocks_since_genesis = block_number
-            block_age_seconds = estimated_blocks_since_genesis * (cfg.block_time_seconds / 1000)
-        
+        if block_number is not None:
+            block_rpc = cfg.rpc_backup if rpc_used == 'backup' else None
+            block, block_err = self._rpc_call(
+                chain, 'eth_getBlockByNumber', ['latest', False], rpc_url=block_rpc
+            )
+            if block_err:
+                logger.warning(f"[{chain}] Could not read latest block timestamp: {block_err}")
+            elif isinstance(block, dict) and block.get('timestamp'):
+                try:
+                    block_ts = int(block['timestamp'], 16)
+                except (TypeError, ValueError) as exc:
+                    logger.warning(f"[{chain}] Malformed block timestamp {block.get('timestamp')!r}: {exc}")
+                else:
+                    block_age_seconds = max(0.0, time.time() - block_ts)
+
         # Get gas price
         gas_price_result, gas_err = self._rpc_call(chain, 'eth_gasPrice')
         gas_price = None
         if gas_price_result and not gas_err:
             try:
-                gas_price_wei = int(gas_price_result, 16) if isinstance(gas_price_result, str) else gas_price_result
+                gas_price_wei = int(gas_price_result, 16) if isinstance(gas_price_result, str) else int(gas_price_result)
                 gas_price = gas_price_wei / 1e9  # Convert to Gwei
-            except (ValueError, TypeError):
-                pass
-        
+            except (ValueError, TypeError) as exc:
+                logger.warning(
+                    f"[{chain}] Could not parse gas price {gas_price_result!r}: {exc}"
+                )
+                gas_err = f"unparseable gas price: {gas_price_result!r}"
+
         # Determine status
         status = ChainStatus.HEALTHY
         if gas_err or gas_price is None:
             status = ChainStatus.DEGRADED
             logger.warning(f"[{chain}] Gas price check failed: {gas_err}")
-        
+
         result = HealthCheckResult(
             chain=chain,
             timestamp=datetime.now(),
@@ -340,8 +406,11 @@ class ChainHealthChecker:
             error_msg=gas_err,
             rpc_used=rpc_used
         )
-        
-        logger.info(f"[{chain}] ✅ HEALTHY | Block: {block_number} | Gas: {gas_price:.2f} Gwei | RPC: {rpc_used}")
+
+        gas_display = f"{gas_price:.2f} Gwei" if gas_price is not None else "n/a"
+        logger.info(
+            f"[{chain}] ✅ HEALTHY | Block: {block_number} | Gas: {gas_display} | RPC: {rpc_used}"
+        )
         
         self._save_result(result)
         return result
@@ -486,7 +555,12 @@ if __name__ == '__main__':
     parser.add_argument('--chains', nargs='+', help='Specific chains to check (default: all)')
     
     args = parser.parse_args()
-    
+
+    # Anchor the log beside the database, not in whatever directory the operator
+    # launched from. CHAIN_MONITOR_LOG overrides it.
+    db_dir = Path(args.db_path).expanduser().resolve().parent
+    configure_logging(os.environ.get('CHAIN_MONITOR_LOG') or str(db_dir / 'chain_monitor.log'))
+
     if args.daemon:
         main_daemon(args.db_path, args.interval)
     else:
