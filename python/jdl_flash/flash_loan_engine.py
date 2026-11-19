@@ -144,6 +144,15 @@ def _gas_shortfall_wei(
 
     return needed - bal_wei if bal_wei < needed else 0
 
+
+def _raw_tx(signed) -> bytes:
+    """eth_account's SignedTransaction: web3 v6 exposes .raw_transaction, v5
+    exposes .rawTransaction. The one place this attribute-compat shim lives —
+    every broadcast path (engine, deploy_receiver.py, deploy_mock_router.py,
+    test_testnet_flashloan.py) imports this instead of re-deriving it, so a
+    future web3 major version renaming it again needs exactly one fix."""
+    return getattr(signed, 'raw_transaction', None) or getattr(signed, 'rawTransaction', None)
+
 load_dotenv(os.path.expanduser('~/jdl/.env'))
 
 # Typed, validating readers for every numeric/boolean knob below. They never
@@ -1294,7 +1303,7 @@ class FlashbotsPEG:
                 'nonce': nonce, 'chainId': CHAIN_ID, 'value': 0
             }
             signed  = acc.sign_transaction(tx)
-            raw_tx  = getattr(signed, 'raw_transaction', None) or getattr(signed, 'rawTransaction', None)
+            raw_tx  = _raw_tx(signed)
             raw     = raw_tx.hex() if raw_tx else '0x'
             fb_acc  = Account.from_key(FB_SECRET) if FB_SECRET else acc
             target  = _blk(w3) + 1
@@ -1447,7 +1456,7 @@ class NexusExecutor:
                 )
                 return None
             signed = acc.sign_transaction(tx)
-            raw    = getattr(signed, 'raw_transaction', None) or getattr(signed, 'rawTransaction', None)
+            raw    = _raw_tx(signed)
             h      = _send_raw(w3, raw)
             return h.hex() if hasattr(h, 'hex') else (str(h) if h else None)
         except Exception as e:

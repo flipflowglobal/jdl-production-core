@@ -1,27 +1,35 @@
-// Local, no-fork sanity check for the Sepolia-testnet mock stack
-// (MockAavePool + MockV3Router) before spending real effort deploying and
-// seeding it live on Arbitrum Sepolia. Proves the receiver's real
-// borrow -> swap -> swap -> repay path can actually SUCCEED (not just safely
-// revert, which is what the mainnet-fork test proves) when a genuine price
-// gap exists between the two swap legs — exactly the shape of transaction
-// the Sepolia deployment is meant to let you broadcast for real.
+// Local sanity check for the Sepolia-testnet mock stack (MockAavePool +
+// MockV3Router) before spending real effort deploying and seeding it live on
+// Arbitrum Sepolia. Proves the receiver's real borrow -> swap -> swap ->
+// repay path can actually SUCCEED (not just safely revert, which is what the
+// mainnet-fork test proves) when a genuine price gap exists between the two
+// swap legs — exactly the shape of transaction the Sepolia deployment is
+// meant to let you broadcast for real.
+//
+// Explicitly resets the Hardhat Network to a plain, unforked chain before
+// deploying anything — not merely relying on hardhat.config.js leaving the
+// `hardhat` network unforked by default (ARB_RPC_URL unset). That way this
+// suite is self-guaranteeing: genuinely offline and fund-free even if it runs
+// after test/fork-flash.test.js in the same `npx hardhat test` process with
+// ARB_RPC_URL set (combined run), or if the shared config ever changes.
 //
 // Run: npx hardhat test test/testnet-mock-flash.test.js
 const { expect } = require("chai");
-const { ethers } = require("hardhat");
+const { ethers, network } = require("hardhat");
 
 const SWAPSTEP = "tuple(uint8,address,address,address,uint24,uint256,uint8,uint8,bytes32)[]";
 function encodeSteps(steps) {
   return ethers.AbiCoder.defaultAbiCoder().encode([SWAPSTEP], [steps]);
 }
 
-describe("NexusFlashReceiver — Sepolia mock-stack dry run (no fork, no real funds)", function () {
+describe("NexusFlashReceiver — Sepolia mock-stack dry run (self-resets to an unforked chain, no real funds)", function () {
   let owner, receiver, router, pool, usdc, weth;
 
   const USDC_1 = 1_000_000n; // 1 USDC, 6dp
   const WETH_1 = 10n ** 18n; // 1 WETH, 18dp
 
   before(async function () {
+    await network.provider.request({ method: "hardhat_reset", params: [{}] });
     [owner] = await ethers.getSigners();
 
     const ERC20 = await ethers.getContractFactory("MockERC20");

@@ -21,6 +21,7 @@ import json
 import sys
 
 from jdl_flash import flash_loan_engine as e
+from jdl_flash.config import env_int
 
 USDC_UNDERLYING = "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"  # 6dp
 WETH_UNDERLYING = "0x1dF462e2712496373A347f8ad10802a5E95f053D"  # 18dp
@@ -29,7 +30,12 @@ WETH_UNDERLYING = "0x1dF462e2712496373A347f8ad10802a5E95f053D"  # 18dp
 # fee=500 pool (~3,000 USDC/WETH), sell it back on the fee=3000 pool
 # (~3,300 USDC/WETH). Loan size kept well under the seeded pool depth so the
 # constant-product price impact stays predictable.
-LOAN_USDC = int(e._env('TESTNET_LOAN_USDC', default=str(10_000 * 10**6)))  # 10,000 USDC default
+#
+# env_int (not raw int()) so a malformed TESTNET_LOAN_USDC falls back to the
+# documented default and records a config issue instead of crashing the
+# script's import — the same fail-closed contract every other numeric .env
+# value in this codebase gets via config.py.
+LOAN_USDC = env_int('TESTNET_LOAN_USDC', default=10_000 * 10**6, minimum=0)  # 10,000 USDC default
 
 _RECEIVER_ABI = json.loads('['
     '{"inputs":[{"type":"address"},{"type":"uint256"},{"type":"bytes"}],'
@@ -44,29 +50,39 @@ _RECEIVER_ABI = json.loads('['
     '"name":"ArbitrageExecuted","type":"event"}'
     ']')
 
-
-def _raw(signed):
-    return getattr(signed, "raw_transaction", None) or signed.rawTransaction
+_ZERO_ADDR = "0x0000000000000000000000000000000000000000"
 
 
-def _wait(w3, txh):
-    fn = getattr(w3.eth, "wait_for_transaction_receipt", None) or w3.eth.waitForTransactionReceipt
-    return fn(txh, timeout=240)
+def _encode_steps(usdc, weth):
+    """ArbitrageLib.SwapStep[] ABI-encoded as the standalone `bytes` blob
+    initiateFlashLoan's `params` argument expects (the contract's own doc
+    comment: "params ABI-encoded SwapStep[] array").
 
+    Hand-rolled byte-for-byte identical to a correct eth_abi.encode(), the same
+    way flash_loan_engine.py's build_initiate_calldata() already does it —
+    never via eth_abi.encode() directly, because eth-abi 2.x (pinned by the
+    still-documented web3 5.31.4 fallback line in requirements_flash.txt) is
+    broken for tuple-array types on Python 3.11+/parsimonious 0.11. This
+    module's own helpers (_abi_w_uint/_abi_w_addr/_abi_w_b32) exist specifically
+    so nothing in this codebase ever hits that grammar.
 
-def _encode_steps(w3, usdc, weth):
-    """ArbitrageLib.SwapStep[] tuple: (protocol, poolOrRouter, tokenIn, tokenOut,
-    fee, minOut, ?, ?, salt). protocol=0 is Uniswap-style exactInputSingle,
-    routed through the receiver's immutable UNISWAP_V3_ROUTER (your deployed
-    MockV3Router on this chain) — poolOrRouter is unused for protocol=0, same
-    shape the mainnet fork test (contracts/test/fork-flash.test.js) uses."""
-    from eth_abi import encode as abi_encode
-    step_type = "(uint8,address,address,address,uint24,uint256,uint8,uint8,bytes32)[]"
+    protocol=0 is Uniswap-style exactInputSingle, routed through the receiver's
+    immutable UNISWAP_V3_ROUTER (your deployed MockV3Router on this chain) —
+    poolOrRouter is unused for protocol=0, same shape fork-flash.test.js and
+    build_swap_steps()/build_initiate_calldata() use for the real engine."""
     steps = [
-        (0, "0x0000000000000000000000000000000000000000", usdc, weth, 500, 0, 0, 0, b"\x00" * 32),
-        (0, "0x0000000000000000000000000000000000000000", weth, usdc, 3000, 0, 0, 0, b"\x00" * 32),
+        (0, _ZERO_ADDR, usdc, weth, 500, 0, 0, 0, b"\x00" * 32),   # buy WETH cheap
+        (0, _ZERO_ADDR, weth, usdc, 3000, 0, 0, 0, b"\x00" * 32),  # sell WETH rich
     ]
-    return "0x" + abi_encode([step_type], [steps]).hex()
+
+    def _enc_step(s):
+        protocol, pool, token_in, token_out, fee, min_out, call_in, call_out, salt = s
+        return (e._abi_w_uint(protocol) + e._abi_w_addr(pool) + e._abi_w_addr(token_in)
+                + e._abi_w_addr(token_out) + e._abi_w_uint(fee) + e._abi_w_uint(min_out)
+                + e._abi_w_uint(call_in) + e._abi_w_uint(call_out) + e._abi_w_b32(salt))
+
+    enc_steps = e._abi_w_uint(0x20) + e._abi_w_uint(len(steps)) + b"".join(_enc_step(s) for s in steps)
+    return "0x" + enc_steps.hex()
 
 
 def main():
@@ -98,7 +114,7 @@ def main():
     print(f"Receiver : {receiver_addr}")
     print(f"Loan     : {LOAN_USDC/1e6:,.2f} USDC")
 
-    steps = _encode_steps(w3, usdc_addr, weth_addr)
+    steps = _encode_steps(usdc_addr, weth_addr)
 
     tx = {
         "from": acct.address, "to": receiver_addr,
@@ -122,12 +138,12 @@ def main():
         print("Aborted — nothing sent."); return
 
     signed = acct.sign_transaction(tx)
-    txh = e._send_raw(w3, _raw(signed))
+    txh = e._send_raw(w3, e._raw_tx(signed))
     txh_hex = txh.hex() if hasattr(txh, "hex") else str(txh)
     print(f"\ntx hash  : {txh_hex}")
     print(f"explorer : https://sepolia.arbiscan.io/tx/{txh_hex}")
     print("Waiting for confirmation…")
-    rcpt = _wait(w3, txh)
+    rcpt = e._wait_receipt(w3, txh, timeout=240)
     status = rcpt["status"] if isinstance(rcpt, dict) else rcpt.status
     if not status:
         print("✗ Transaction reverted on-chain (funds safe — flash loans are atomic)."); sys.exit(1)

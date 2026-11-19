@@ -30,6 +30,7 @@ import sys
 from pathlib import Path
 
 from jdl_flash import flash_loan_engine as e
+from jdl_flash.config import env_int
 
 ARTIFACT = Path(__file__).parent / "artifacts" / "MockV3Router.json"
 
@@ -51,19 +52,14 @@ _ERC20_ABI = json.loads(
 # Seed amounts (raw base units): 3,000,000 USDC / 1,000 WETH at fee=500 (~3,000
 # USDC/WETH), 1,000 WETH / 3,300,000 USDC at fee=3000 (~3,300 USDC/WETH). Scale
 # these down via env vars below if the faucet gives you less than this.
-SEED_USDC_500  = int(e._env('MOCK_SEED_USDC_500', default=str(3_000_000 * 10**6)))
-SEED_WETH_500  = int(e._env('MOCK_SEED_WETH_500', default=str(1_000 * 10**18)))
-SEED_WETH_3000 = int(e._env('MOCK_SEED_WETH_3000', default=str(1_000 * 10**18)))
-SEED_USDC_3000 = int(e._env('MOCK_SEED_USDC_3000', default=str(3_300_000 * 10**6)))
-
-
-def _raw(signed):
-    return getattr(signed, "raw_transaction", None) or signed.rawTransaction
-
-
-def _wait(w3, txh):
-    fn = getattr(w3.eth, "wait_for_transaction_receipt", None) or w3.eth.waitForTransactionReceipt
-    return fn(txh, timeout=240)
+# env_int (not raw int()) so a malformed override falls back to the documented
+# default and records a config issue instead of crashing the script's import —
+# the same fail-closed contract every other numeric .env value in this codebase
+# gets via config.py.
+SEED_USDC_500  = env_int('MOCK_SEED_USDC_500',  default=3_000_000 * 10**6, minimum=0)
+SEED_WETH_500  = env_int('MOCK_SEED_WETH_500',  default=1_000 * 10**18,    minimum=0)
+SEED_WETH_3000 = env_int('MOCK_SEED_WETH_3000', default=1_000 * 10**18,    minimum=0)
+SEED_USDC_3000 = env_int('MOCK_SEED_USDC_3000', default=3_300_000 * 10**6, minimum=0)
 
 
 def _encode(w3, acct, chain, fn):
@@ -81,8 +77,8 @@ def _send(w3, acct, chain, to, data, value=0):
     }
     tx["gas"] = int(e._est_gas(w3, tx) * 1.3)
     signed = acct.sign_transaction(tx)
-    txh = e._send_raw(w3, _raw(signed))
-    rcpt = _wait(w3, txh)
+    txh = e._send_raw(w3, e._raw_tx(signed))
+    rcpt = e._wait_receipt(w3, txh, timeout=240)
     status = rcpt["status"] if isinstance(rcpt, dict) else rcpt.status
     txh_hex = txh.hex() if hasattr(txh, "hex") else str(txh)
     return status, txh_hex
@@ -143,10 +139,10 @@ def main():
         print("Aborted — nothing sent."); return
 
     signed = acct.sign_transaction(tx)
-    txh = e._send_raw(w3, _raw(signed))
+    txh = e._send_raw(w3, e._raw_tx(signed))
     print(f"tx hash  : {txh.hex() if hasattr(txh, 'hex') else txh}")
     print("Waiting for confirmation…")
-    rcpt = _wait(w3, txh)
+    rcpt = e._wait_receipt(w3, txh, timeout=240)
     router_addr = rcpt["contractAddress"] if isinstance(rcpt, dict) else rcpt.contractAddress
     status = rcpt["status"] if isinstance(rcpt, dict) else rcpt.status
     if not status:

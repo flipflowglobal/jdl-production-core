@@ -36,7 +36,13 @@ if (RAW_PRIVATE_KEY && !PRIVATE_KEY) {
 }
 const SIGNER_ACCOUNTS = PRIVATE_KEY ? [PRIVATE_KEY] : [];
 
-const ARB_RPC_URL = process.env.ARB_RPC_URL || "https://arb1.arbitrum.io/rpc";
+// Deliberately NOT defaulted to a public endpoint: the `hardhat` network below
+// only forks when this is explicitly set, so a bare `npx hardhat test`/`compile`/
+// `node` never silently reaches a live RPC. `arbitrum` (real deploys) still
+// falls back to the public node since that network is only ever touched via an
+// explicit `--network arbitrum`, already opt-in by construction.
+const ARB_RPC_URL = process.env.ARB_RPC_URL;
+const ARB_RPC_URL_OR_PUBLIC = ARB_RPC_URL || "https://arb1.arbitrum.io/rpc";
 
 // Optional pinned fork block for reproducible mainnet-fork tests.
 // Override with FORK_BLOCK=<n>; falls back to latest when unset.
@@ -51,20 +57,25 @@ module.exports = {
     },
   },
   networks: {
-    // Forked Arbitrum One for crypto-moving dry-run tests (no real funds).
+    // Forks Arbitrum One for crypto-moving dry-run tests (no real funds) ONLY
+    // when ARB_RPC_URL is explicitly set (`npm run test:fork` / scripts/run-all-tests.sh's
+    // own documented contract: "ARB_RPC_URL if set, also runs the ... fork tests").
+    // Without it this is a plain, offline, unforked local chain — required for
+    // test/testnet-mock-flash.test.js's own no-fork guarantee to actually hold
+    // when run standalone, and so `npx hardhat compile`/`test`/`node` never
+    // depends on network access by default.
     hardhat: {
       chainId: 42161,
-      forking: {
-        url: ARB_RPC_URL,
-        ...(FORK_BLOCK ? { blockNumber: FORK_BLOCK } : {}),
-      },
+      ...(ARB_RPC_URL
+        ? { forking: { url: ARB_RPC_URL, ...(FORK_BLOCK ? { blockNumber: FORK_BLOCK } : {}) } }
+        : {}),
     },
     ethereum: {
       url: process.env.ETH_RPC_URL || "",
       accounts: SIGNER_ACCOUNTS,
     },
     arbitrum: {
-      url: ARB_RPC_URL,
+      url: ARB_RPC_URL_OR_PUBLIC,
       accounts: SIGNER_ACCOUNTS,
     },
     polygon: {

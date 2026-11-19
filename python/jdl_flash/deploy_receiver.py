@@ -34,16 +34,6 @@ SEPOLIA_AAVE_V3_POOL = "0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff"
 ARTIFACT = Path(__file__).parent / "artifacts" / "NexusFlashReceiver.json"
 
 
-def _raw(signed):
-    """web3 v6 exposes .raw_transaction, v5 exposes .rawTransaction."""
-    return getattr(signed, "raw_transaction", None) or signed.rawTransaction
-
-
-def _wait(w3, txh):
-    fn = getattr(w3.eth, "wait_for_transaction_receipt", None) or w3.eth.waitForTransactionReceipt
-    return fn(txh, timeout=240)
-
-
 def main():
     print("─── Deploy NexusFlashReceiver ───\n")
     if not e.WEB3_OK:
@@ -119,11 +109,11 @@ def main():
         print("Aborted — nothing sent."); return
 
     signed = acct.sign_transaction(tx)
-    txh = e._send_raw(w3, _raw(signed))
+    txh = e._send_raw(w3, e._raw_tx(signed))
     txh_hex = txh.hex() if hasattr(txh, "hex") else str(txh)
     print(f"\ntx hash  : {txh_hex}")
     print("Waiting for confirmation (up to 4 min)…")
-    rcpt = _wait(w3, txh)
+    rcpt = e._wait_receipt(w3, txh, timeout=240)
     addr = rcpt["contractAddress"] if isinstance(rcpt, dict) else rcpt.contractAddress
     status = rcpt["status"] if isinstance(rcpt, dict) else rcpt.status
     if not status:
