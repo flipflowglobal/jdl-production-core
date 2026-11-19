@@ -144,7 +144,30 @@ def _gas_shortfall_wei(
 
     return needed - bal_wei if bal_wei < needed else 0
 
-load_dotenv(os.path.expanduser('~/jdl/.env'))
+# Load .env from repo/cwd first, then common user locations (so repo .env is wired in)
+load_dotenv('.env', override=False)
+load_dotenv(os.path.join(os.getcwd(), '.env'), override=False)
+load_dotenv(os.path.expanduser('~/.jdl/.env'), override=False)
+load_dotenv(os.path.expanduser('~/jdl/.env'), override=False)
+
+# Debug logging: set LOG_LEVEL/DEBUG to enable verbose output for this engine
+# only. Root stays INFO so third-party libraries (web3/urllib3/requests/asyncio)
+# don't flood the dashboard with HTTP request traces.
+_debug = os.getenv('DEBUG', '').strip().lower() in ('1', 'true', 'yes', 'on')
+_log_level = os.getenv('LOG_LEVEL', '').upper() or ('DEBUG' if _debug else 'INFO')
+_root_level = logging.WARNING if _log_level in ('WARNING', 'ERROR', 'CRITICAL') else logging.INFO
+logging.basicConfig(
+    level=_root_level,
+    format='%(asctime)s %(levelname)s [%(name)s] %(message)s',
+    stream=sys.stdout,
+    force=True,
+)
+for _noisy in ('web3', 'urllib3', 'requests', 'asyncio', 'eth_account'):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+logger = logging.getLogger('jdl_flash.engine')
+logger.setLevel(getattr(logging, _log_level, logging.INFO))
+if _log_level == 'DEBUG':
+    logger.debug('Debug logging enabled (LOG_LEVEL/DEBUG).')
 
 # Typed, validating readers for every numeric/boolean knob below. They never
 # raise: a malformed value (the real-world case that motivated them was
@@ -242,6 +265,8 @@ CYCLE_SEC        = 15
 
 # Live execution gate: when off, the engine builds real calldata but never broadcasts.
 LIVE_EXEC = env_bool('LIVE_EXECUTION', 'LIVE_EXEC', 'LIVE_MODE', default=False)
+# Paper trading: run on real market data/quotes but do NOT broadcast; record hypothetical PnL as PAPER_*.
+PAPER_TRADING = env_bool('PAPER_TRADING', 'PAPER_TRADE', default=False)
 # Native-ETH gas floor for the broadcasting wallet, in ETH. Checked immediately
 # before every broadcast: an underfunded wallet fails the transaction inside
 # eth_sendRawTransaction with "insufficient funds", which is indistinguishable
@@ -883,6 +908,17 @@ class RevenueTracker:
             f'FROM executions WHERE {_REAL_REVENUE_CLAUSE} ORDER BY ts DESC LIMIT ?', (limit,)
         )
     @staticmethod
+    def paper_total() -> float:
+        """Net USD of PAPER (simulated) trades using real quotes/estimates."""
+        row = db_query("SELECT COALESCE(SUM(net_usd),0) FROM executions WHERE strategy LIKE 'PAPER%' AND success=1")
+        return float(row[0][0]) if row else 0.0
+
+    @staticmethod
+    def paper_count() -> int:
+        row = db_query("SELECT COUNT(*) FROM executions WHERE strategy LIKE 'PAPER%' AND success=1")
+        return int(row[0][0]) if row else 0
+
+    @staticmethod
     def count() -> int:
         """Number of real successful executions — the same rows `total()` sums."""
         row = db_query(f'SELECT COUNT(*) FROM executions WHERE {_REAL_REVENUE_CLAUSE}')
@@ -1036,6 +1072,9 @@ class OpportunityScanner:
         self._scan_n   = 0
 
     def scan(self) -> Optional[Opportunity]:
+        # This scanner fabricates/simulates opportunities (model-based). Never allow on mainnet.
+        if not ALLOW_SIM:
+            return None
         eth = self.feed.eth_price()
         self.fourier.add(eth)
         self._scan_n += 1
@@ -1631,10 +1670,21 @@ class FlashDaemon:
             if verbose:
                 print(f"  {C.DIM}[{ts}] #{self.cycle:04d} scanning — no edge detected  eth=${eth_p:,.0f}  gas={gas_g:.3f}gwei{C.RESET}")
             return
+        # Advanced risk filter: scale min profit by volatility (GARCH sigma)
+        try:
+            vol_est = float(getattr(self.scanner.garch, 'sigma2', 0.0) ** 0.5)
+        except Exception:
+            vol_est = 0.0
+        dyn_min_profit = MIN_PROFIT_USD * (1.0 + min(3.0, vol_est * 50.0))  # vol-adjusted
+        if opp.profit_usd < dyn_min_profit:
+            if verbose:
+                print(f"  {C.DIM}[{ts}] #{self.cycle:04d} edge below vol-adjusted min "
+                      f"(${opp.profit_usd:.3f} < ${dyn_min_profit:.3f}, vol={vol_est*100:.2f}%){C.RESET}")
+            return
         print(f"  {C.BGREEN}[{ts}]{C.RESET} {C.BOLD}EDGE FOUND{C.RESET}"
               f"  profit={C.BYELLOW}${opp.profit_usd:.3f}{C.RESET}"
               f"  loan={C.BCYAN}${opp.loan_usd:,.0f}{C.RESET}"
-              f"  vol={opp.vol*100:.2f}%"
+              f"  vol={opp.vol*100:.2f}% (garch={vol_est*100:.2f}%)"
               f"  kelly={opp.kelly_frac*100:.1f}%"
               f"  src={C.DIM}{opp.source}{C.RESET}")
         arm      = self.bandit.choose()
@@ -1722,39 +1772,53 @@ class FlashDaemon:
             else:
                 mode = 'SCAN'                                # no contract — observe real edge only
 
-            # Revenue is recorded ONLY for real on-chain executions. SIM/DRY/SCAN
-            # are never written as revenue on mainnet (real-data-only). Sepolia
-            # (ALLOW_SIM) may record testnet results for end-to-end testing.
-            record = ((mode == 'LIVE' and tx_hash)
-                      or (ALLOW_SIM and mode not in ('FAILED', 'BLOCKED', 'SKIPPED')))
-            if record:
-                net = RevenueTracker.log(
-                    opp.type, strategy, opp.asset,
+            # Revenue recording
+            if PAPER_TRADING:
+                # Paper mode: record hypothetical PnL from real quotes/estimates (no funds).
+                net_paper = float(opp.profit_usd) - float(gas_usd)
+                RevenueTracker.log(
+                    f"PAPER_{opp.type}", 'PAPER', opp.asset,
                     opp.loan_usd, opp.profit_usd, gas_usd,
-                    tx_hash or 'sepolia_testnet', 1 if tx_hash else 0)
-                reward = net if tx_hash else -gas_usd
+                    'paper', 1)
+                reward = net_paper
                 self.bandit.update(arm, reward)
-                ns = self.qlearn.encode(self.scanner.garch.high_vol(), net>5.0, hg)
+                ns = self.qlearn.encode(self.scanner.garch.high_vol(), net_paper > 5.0, hg)
                 self.qlearn.update(reward, ns)
-                total = RevenueTracker.total(); pct = min(total/WITHDRAW_THRESH*100,100)
-                bar = int(pct/5); pbar = f"[{'#'*bar}{'.'*(20-bar)}]"
-                print(f"  {C.BGREEN}  ✓ {mode}{C.RESET}  hash={C.DIM}{(tx_hash or 'testnet')[:18]}...{C.RESET}  net={C.BYELLOW}${net:.3f}{C.RESET}")
-                print(f"  {C.CYAN}  revenue {pbar} ${total:,.2f}/${WITHDRAW_THRESH:,.0f} ({pct:.1f}%){C.RESET}")
-            elif mode == 'BLOCKED':
-                print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
-                      f"{C.DIM}not broadcast, not recorded{C.RESET}")
-            elif mode == 'FAILED':
-                self.errors += 1
-                print(f"  {C.RED}  ✗ broadcast failed{C.RESET}  {strategy}")
-            elif mode == 'SKIPPED':
-                print(f"  {C.DIM}  • not broadcast — pre-flight simulation says this "
-                      f"route would revert (no gas spent){C.RESET}")
-            elif mode == 'DRY':
-                print(f"  {C.BYELLOW}  • DRY-RUN{C.RESET} real edge · calldata built · not broadcast — "
-                      f"{C.DIM}not recorded as revenue{C.RESET}")
-            else:  # SCAN — real edge seen but no contract to execute it
-                print(f"  {C.BYELLOW}  • REAL EDGE (observe-only){C.RESET} — set FLASH_CONTRACT_ADDRESS + "
-                      f"LIVE_EXECUTION=1 to execute — {C.DIM}not recorded{C.RESET}")
+                ptotal = RevenueTracker.paper_total()
+                print(f"  {C.BCYAN}  📝 PAPER{C.RESET}  real-edge net={C.BYELLOW}${net_paper:.3f}{C.RESET}  "
+                      f"(profit ${opp.profit_usd:.3f} - gas ${gas_usd:.3f})")
+                print(f"  {C.CYAN}  paper revenue (simulated, real data): ${ptotal:,.2f} / $5,000.00 target{C.RESET}")
+            else:
+                record = ((mode == 'LIVE' and tx_hash)
+                          or (ALLOW_SIM and mode not in ('FAILED', 'BLOCKED', 'SKIPPED')))
+                if record:
+                    net = RevenueTracker.log(
+                        opp.type, strategy, opp.asset,
+                        opp.loan_usd, opp.profit_usd, gas_usd,
+                        tx_hash or 'sepolia_testnet', 1 if tx_hash else 0)
+                    reward = net if tx_hash else -gas_usd
+                    self.bandit.update(arm, reward)
+                    ns = self.qlearn.encode(self.scanner.garch.high_vol(), net>5.0, hg)
+                    self.qlearn.update(reward, ns)
+                    total = RevenueTracker.total(); pct = min(total/WITHDRAW_THRESH*100,100)
+                    bar = int(pct/5); pbar = f"[{'#'*bar}{'.'*(20-bar)}]"
+                    print(f"  {C.BGREEN}  ✓ {mode}{C.RESET}  hash={C.DIM}{(tx_hash or 'testnet')[:18]}...{C.RESET}  net={C.BYELLOW}${net:.3f}{C.RESET}")
+                    print(f"  {C.CYAN}  revenue {pbar} ${total:,.2f}/${WITHDRAW_THRESH:,.0f} ({pct:.1f}%){C.RESET}")
+                elif mode == 'BLOCKED':
+                    print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
+                          f"{C.DIM}not broadcast, not recorded{C.RESET}")
+                elif mode == 'FAILED':
+                    self.errors += 1
+                    print(f"  {C.RED}  ✗ broadcast failed{C.RESET}  {strategy}")
+                elif mode == 'SKIPPED':
+                    print(f"  {C.DIM}  • not broadcast — pre-flight simulation says this "
+                          f"route would revert (no gas spent){C.RESET}")
+                elif mode == 'DRY':
+                    print(f"  {C.BYELLOW}  • DRY-RUN{C.RESET} real edge · calldata built · not broadcast — "
+                          f"{C.DIM}not recorded as revenue{C.RESET}")
+                else:  # SCAN — real edge seen but no contract to execute it
+                    print(f"  {C.BYELLOW}  • REAL EDGE (observe-only){C.RESET} — set FLASH_CONTRACT_ADDRESS + "
+                          f"LIVE_EXECUTION=1 to execute — {C.DIM}not recorded{C.RESET}")
         except Exception as e:
             logging.error(f'cycle: {e}')
             self.errors += 1
@@ -1798,7 +1862,20 @@ def print_header():
     pct    = min(total/WITHDRAW_THRESH*100,100)
     bar    = int(pct/5); pbar=f"{'#'*bar}{'.'*(20-bar)}"
     status = f"{C.BGREEN}RUNNING{C.RESET}" if CONTRACT else f"{C.BYELLOW}SCAN MODE{C.RESET}"
-    print(f"""
+    if PAPER_TRADING:
+        ptotal = RevenueTracker.paper_total()
+        pcount = RevenueTracker.paper_count()
+        print(f"""
+{C.CYAN}╔══════════════════════════════════════════════════════╗
+║{C.BWHITE}{C.BOLD}  FLASH LOAN ENGINE v1.0  ·  PAPER TRADING (REAL DATA) {C.RESET}{C.CYAN}║
+╠══════════════════════════════════════════════════════╣
+║{C.RESET}  📝 Paper PnL: {C.BCYAN}${ptotal:>10.2f}{C.RESET} / $5000.00 target (trades={pcount}) {C.CYAN}║
+║{C.RESET}  💰 Real Revenue: {C.BGREEN}${total:>8.4f}{C.RESET}  ✓ Execs: {C.BGREEN}{execs:>4}{C.RESET}              {C.CYAN}║
+║{C.RESET}  🔍 Opps: {C.BYELLOW}{opps:>5}{C.RESET}  Status: {C.BCYAN}PAPER (no funds){C.RESET}        {C.CYAN}║
+║{C.RESET}  📌 Contract: {C.DIM}{(CONTRACT or 'not set — scan mode only')[:40]:<40}{C.RESET}{C.CYAN}║
+╚══════════════════════════════════════════════════════╝{C.RESET}""")
+    else:
+        print(f"""
 {C.CYAN}╔══════════════════════════════════════════════════════╗
 ║{C.BWHITE}{C.BOLD}  FLASH LOAN ENGINE v1.0  ·  Zero-Gas Auto-Arb         {C.RESET}{C.CYAN}║
 ╠══════════════════════════════════════════════════════╣

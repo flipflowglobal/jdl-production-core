@@ -207,11 +207,15 @@ def cmd_setup(_args: argparse.Namespace) -> int:
     from jdl_flash.env_autowire import autowire
 
     report = autowire()
-    if report["unresolved"]:
-        print(f"\n  {len(report['unresolved'])} value(s) still need a human: {', '.join(report['unresolved'])}")
+    if report["required_unresolved"]:
+        print(f"\n  {len(report['required_unresolved'])} required value(s) still need a human: "
+              f"{', '.join(report['required_unresolved'])}")
         print("  (nobody on this machine has ever set them — add them to ~/jdl/.env by hand)")
     else:
-        print("\n  ✓ .env fully wired — no manual edits needed.")
+        print("\n  ✓ .env required keys fully wired — no manual edits needed.")
+    if report.get("optional_unresolved"):
+        print(f"  optional keys left at defaults (scan/paper mode works): "
+              f"{', '.join(report['optional_unresolved'])}")
     return 0
 
 

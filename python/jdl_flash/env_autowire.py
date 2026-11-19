@@ -34,6 +34,25 @@ from typing import Dict, Iterable, List, Optional
 
 CANONICAL_ENV = Path.home() / "jdl" / ".env"
 
+# Keys that are legitimately allowed to stay unset: scan/paper mode, single-wallet
+# mode and the zero-gas deploy path all work without them. Reporting these as
+# "still unresolved" made a healthy install look broken on every run.
+OPTIONAL_KEYS = frozenset({
+    "FLASH_CONTRACT_ADDRESS",   # required only for live broadcast; paper/scan works without it
+    "PAYMASTER_ADDRESS",        # only for the optional paymaster gas strategy
+    "GELATO_SPONSOR_API_KEY",   # only for the one-time gasless deploy
+    "GELATO_API_KEY",           # only when GELATO_ENABLED=1
+    "BICONOMY_API_KEY",         # optional secondary gas strategy
+    "SWARM_KEYS",               # optional multi-wallet execution lanes
+    "SWARM_CONTRACTS",
+    "DATA_DIR",                 # engine has a default (~/.flash_loan_engine)
+    "HALT_FILE",                # engine has a default (~/.flash_loan_engine/HALT)
+    "FLASHBOTS_AUTH_KEY",       # Arbitrum has no Flashbots relay path
+    "FLASHBOTS_SECRET",
+    "ALCHEMY_ARB_KEY",          # optional if RPC_URL is set
+    "ALCHEMY_WS_URL",
+})
+
 # Directories that never contain a real .env value worth harvesting, and are
 # often huge — pruning them keeps the walk fast and avoids vendored/generated
 # copies of template files.
@@ -192,14 +211,26 @@ def autowire(
     if filled:
         _write_back(target, filled)
 
+    required_unresolved = [k for k in remaining if k not in OPTIONAL_KEYS]
+    optional_unresolved = [k for k in remaining if k in OPTIONAL_KEYS]
+
     if not quiet:
         for key, (val, src) in filled.items():
             shown = val if len(val) <= 10 else val[:6] + "…"
             print(f"  ✓ {key} <- {shown}  (found in {src})")
-        for key in remaining:
+        for key in required_unresolved:
             print(f"  ✗ {key} still unresolved — not found in any .env file on this machine")
+        if optional_unresolved:
+            print(f"  · optional, left at default: {', '.join(optional_unresolved)}")
 
-    return {"filled": {k: v[1] for k, v in filled.items()}, "unresolved": remaining}
+    return {
+        "filled": {k: v[1] for k, v in filled.items()},
+        # Backwards-compatible: every key still unset, required or optional.
+        "unresolved": remaining,
+        # What a human actually must fix before live execution.
+        "required_unresolved": required_unresolved,
+        "optional_unresolved": optional_unresolved,
+    }
 
 
 def set_values(

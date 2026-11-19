@@ -204,7 +204,7 @@ pip install $PIP_FLAGS -r "$SCRIPT_DIR/python/requirements_flash.txt"
 pip install $PIP_FLAGS --no-deps --upgrade 'parsimonious>=0.10'
 # Install the package so `jdl` (and flashloan/flashpro) are available everywhere.
 pip install $PIP_FLAGS -e "$SCRIPT_DIR/python"
-ok "Dependencies installed (web3 5.31.4 + parsimonious fix); 'jdl' command ready"
+ok "Dependencies installed (web3 6.20.4 + parsimonious fix); 'jdl' command ready"
 
 # ── 3b/3c/3d. Node.js + Foundry + Rust — the optional server-side polyglot
 # stack (node/ + rust/hotpath/, see POLYGLOT.md) ──────────────────────
@@ -303,16 +303,22 @@ mkdir -p "$ENV_DIR"
 AUTOWIRE_OUT=$($PYTHON -c "
 from jdl_flash.env_autowire import autowire
 report = autowire()
-print('UNRESOLVED:' + ','.join(report['unresolved']))
+print('UNRESOLVED:' + ','.join(report['required_unresolved']))
+print('OPTIONAL:' + ','.join(report['optional_unresolved']))
 " 2>&1)
-echo "$AUTOWIRE_OUT" | grep -v '^UNRESOLVED:' || true
+echo "$AUTOWIRE_OUT" | grep -v -e '^UNRESOLVED:' -e '^OPTIONAL:' || true
 UNRESOLVED_LINE=$(echo "$AUTOWIRE_OUT" | grep '^UNRESOLVED:' || true)
 UNRESOLVED="${UNRESOLVED_LINE#UNRESOLVED:}"
+OPTIONAL_LINE=$(echo "$AUTOWIRE_OUT" | grep '^OPTIONAL:' || true)
+OPTIONAL="${OPTIONAL_LINE#OPTIONAL:}"
 if [ -n "$UNRESOLVED" ]; then
-    warn "Still need a human for: $UNRESOLVED"
+    warn "Still need a human for required keys: $UNRESOLVED"
     echo -e "  ${YELLOW}Nobody on this machine has ever set these — add them by hand:  nano $ENV_FILE${RESET}"
 else
-    ok "$ENV_FILE fully wired — no manual edits needed"
+    ok "$ENV_FILE required keys fully wired — no manual edits needed"
+fi
+if [ -n "$OPTIONAL" ]; then
+    echo -e "  ${DIM}Optional keys left at defaults (scan/paper mode works): $OPTIONAL${RESET}"
 fi
 
 # ── 6. Summary ───────────────────────────────────────────────
