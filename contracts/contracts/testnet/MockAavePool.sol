@@ -16,18 +16,30 @@ interface IFlashLoanSimpleReceiver {
 
 /**
  * @title MockAavePool
- * @notice Minimal local test double for Aave V3's Pool.flashLoanSimple. Charges
- * the same 5 bps premium this codebase hardcodes everywhere it matters
- * (flash_loan_engine.py's AAVE_V3.fee_bps, ArbitrageLib.sol, rust/hotpath).
- * Local unit-test tool only — never deployed anywhere real; the real Sepolia
- * deploy uses Aave's actual Pool (0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff).
+ * @notice Local test double for Aave V3's Pool.flashLoanSimple, faithful to the
+ * parts NexusFlashReceiver and the Python tooling depend on:
+ *   - premium = amount.percentMul(FLASHLOAN_PREMIUM_TOTAL), i.e. rounded half-up
+ *     exactly as Aave's PercentageMath does (not floored);
+ *   - FLASHLOAN_PREMIUM_TOTAL() getter, so the same on-chain premium read used
+ *     against the real Sepolia Pool works against this mock;
+ *   - initiator passed to executeOperation is msg.sender (the receiver itself
+ *     when it calls flashLoanSimple), and a false return reverts;
+ *   - repayment of amount + premium is pulled from the receiver via transferFrom.
+ * Used only by contracts/test and local end-to-end validation of the Python
+ * scripts — never deployed to a public network; the Sepolia flow uses Aave's
+ * real Pool.
  */
 contract MockAavePool {
     using SafeERC20 for IERC20;
 
-    uint256 public constant PREMIUM_BPS = 5;
+    uint128 public constant FLASHLOAN_PREMIUM_TOTAL = 5; // bps, Aave V3's current value
+    uint256 private constant PERCENTAGE_FACTOR = 1e4;
+    uint256 private constant HALF_PERCENTAGE_FACTOR = 0.5e4;
 
-    /// @notice Seeds this mock pool with liquidity to lend out.
+    error InvalidFlashLoanExecutorReturn();
+    error InsufficientLiquidity(uint256 available, uint256 requested);
+
+    /// @notice Supplies lendable liquidity to this mock pool.
     function fund(address asset, uint256 amount) external {
         IERC20(asset).safeTransferFrom(msg.sender, address(this), amount);
     }
@@ -39,16 +51,14 @@ contract MockAavePool {
         bytes calldata params,
         uint16 /* referralCode */
     ) external {
-        uint256 premium = (amount * PREMIUM_BPS) / 10_000;
+        uint256 available = IERC20(asset).balanceOf(address(this));
+        if (amount > available) revert InsufficientLiquidity(available, amount);
+
+        uint256 premium = (amount * FLASHLOAN_PREMIUM_TOTAL + HALF_PERCENTAGE_FACTOR) / PERCENTAGE_FACTOR;
         IERC20(asset).safeTransfer(receiverAddress, amount);
-        bool ok = IFlashLoanSimpleReceiver(receiverAddress).executeOperation(
-            asset,
-            amount,
-            premium,
-            msg.sender,
-            params
-        );
-        require(ok, "executeOperation failed");
+        if (!IFlashLoanSimpleReceiver(receiverAddress).executeOperation(asset, amount, premium, msg.sender, params)) {
+            revert InvalidFlashLoanExecutorReturn();
+        }
         IERC20(asset).safeTransferFrom(receiverAddress, address(this), amount + premium);
     }
 }

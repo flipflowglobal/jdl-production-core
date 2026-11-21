@@ -105,6 +105,7 @@ bash scripts/run-all-tests.sh
 | **rust** | `cargo test` + `cargo clippy --all-targets -- -D warnings` | blocking |
 | **node** | `npm test` (`node --test`) in `node/` | blocking |
 | **solidity** | Hardhat compile (solc 0.8.20) in `contracts/` | blocking |
+| **solidity (unit)** | `npm run test:unit` — offline receiver + testnet-mock suite, no RPC | blocking |
 | **solidity (fork tests)** | `npm run test:fork` / `forge test` — only with `ARB_RPC_URL` set | advisory* |
 
 \* The mainnet-fork tests are **advisory** (they depend on a public RPC that can rate-limit).

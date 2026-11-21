@@ -18,6 +18,7 @@ import sys
 import time
 from pathlib import Path
 
+from jdl_flash import broadcast_guard as guard
 from jdl_flash import flash_loan_engine as e
 from jdl_flash import gelato_relay as gr
 
@@ -54,6 +55,10 @@ def main():
               "  fund 1Balance with ~$1 USDC, then add it to ~/jdl/.env."); sys.exit(1)
     if not e.WEB3_OK:
         print("✗ web3 not importable — fix the install first."); sys.exit(1)
+    # A malformed CHAIN_ID falls back to 42161, which would turn a testnet
+    # rehearsal into a sponsored mainnet deploy billed to the Gelato 1Balance.
+    if not guard.require_clean_config():
+        sys.exit(1)
 
     art = json.load(open(ARTIFACT))
     bytecode = art["bytecode"]
@@ -83,9 +88,13 @@ def main():
         print(f"✗ CHAIN_ID must be 42161 (Arbitrum One) or {e.SEPOLIA_CHAIN_ID} "
               f"(Arbitrum Sepolia). Fix ~/jdl/.env."); sys.exit(1)
 
-    ans = input("\nSubmit gasless deployment via Gelato? [y/N] ").strip().lower()
-    if ans != "y":
-        print("Aborted — nothing sent."); return
+    plan = [
+        f"Gelato sponsored-call deploy of NexusFlashReceiver via CREATE2 factory {CREATE2_FACTORY}",
+        f"owner {owner}, predicted address {predicted}",
+        "billed to the Gelato 1Balance behind GELATO_SPONSOR_API_KEY",
+    ]
+    if not guard.confirm(e.CHAIN_ID, plan):
+        return
 
     task_id = gr.sponsored_deploy(e.CHAIN_ID, CREATE2_FACTORY, factory_data, sponsor_key)
     if not task_id:

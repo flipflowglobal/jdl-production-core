@@ -1,190 +1,320 @@
 """
-deploy_mock_router.py — Deploy + seed MockV3Router on Arbitrum Sepolia, from Termux.
+deploy_mock_router.py — Deploy, seed, resume or withdraw MockV3Router on
+Arbitrum Sepolia, from Termux.
 
-Why this exists: NexusFlashReceiver's Uniswap leg calls the exact
-IUniswapV3Router.exactInputSingle interface (with a `deadline` field — the
-original SwapRouter, not SwapRouter02). Verified against Uniswap's own current
-deployment docs: Arbitrum Sepolia has no live deployment of either — only
-Factory and QuoterV2 exist there. Balancer's V2 Vault (the interface the
-receiver's Balancer leg expects) isn't deployed on Arbitrum Sepolia at all
-either — only unrelated Balancer V3 infrastructure is. So there is no real
-contract on this testnet for the receiver's swap legs to call.
+Why it exists: NexusFlashReceiver's Uniswap leg calls the ORIGINAL SwapRouter
+ABI (ExactInputSingleParams with a `deadline` field). Arbitrum Sepolia only has
+SwapRouter02 (0x101F443B4d1b059569D643917553c771E1b9663E), whose struct drops
+`deadline` — a different selector, so the receiver's call reverts against it —
+and has no Balancer V2 Vault at all. contracts/contracts/testnet/MockV3Router.sol
+implements the exact selector the receiver calls, backed by owner-seeded
+constant-product pools.
 
-contracts/contracts/testnet/MockV3Router.sol fills that gap for testing: same
-exactInputSingle signature, backed by a simple owner-seeded constant-product
-pool per (tokenIn, tokenOut, fee). This script deploys it, then seeds two fee
-tiers (500 and 3000) using Aave's real Arbitrum Sepolia test USDC/WETH — get
-those first from https://bridge-testnet.aave.com/faucet/?marketName=proto_arbitrum_sepolia_v3
-(connect the wallet at PRIVATE_KEY's address, claim both USDC and WETH).
+What it does:
+  * Seeds two pools from the wallet's own Aave-faucet USDC/WETH: the 0.05% pool
+    priced at Aave's live oracle price, the 0.30% pool MOCK_SPREAD_BPS richer
+    (default 10%), equal WETH depth in each. Before signing it confirms the
+    planned pools leave a profitable test loan after both pool fees and Aave's
+    live flash-loan premium.
+  * Resumes instead of starting over: TESTNET_MOCK_ROUTER is written to
+    ~/jdl/.env the moment the router is deployed, and every run reads on-chain
+    state — existing allowances and already-seeded pools are skipped, and a
+    missing pool is priced off the one that exists.
+  * --withdraw returns every seeded pool's tokens to the wallet.
 
-Seeds the two pools with a deliberate price gap (buy cheap on the 0.05% pool,
-sell rich on the 0.30% pool) so a subsequent real flash loan
-(test_testnet_flashloan.py) has something genuine to profit from — this is a
-test fixture you control, not a real market, so real-world price discovery
-doesn't apply here the way it does on mainnet.
+Overrides (all optional): MOCK_SPREAD_BPS; or all four of MOCK_SEED_USDC_500,
+MOCK_SEED_WETH_500, MOCK_SEED_WETH_3000, MOCK_SEED_USDC_3000 (base units) to
+seed exact amounts instead of the oracle/balance plan.
 
-Run:  python3 -m jdl_flash.deploy_mock_router
+Run:  jdl deploy mock-router [--withdraw]
+      python3 -m jdl_flash.deploy_mock_router [--withdraw]
 """
+import argparse
 import json
 import sys
 from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
 
+from jdl_flash import broadcast_guard as guard
 from jdl_flash import flash_loan_engine as e
+from jdl_flash import sepolia
 from jdl_flash.config import env_int
+from jdl_flash.rpc_endpoints import PUBLIC_ARB_RPC
 
 ARTIFACT = Path(__file__).parent / "artifacts" / "MockV3Router.json"
 
-# Aave's real Arbitrum Sepolia test tokens (bgd-labs/aave-address-book,
-# AaveV3ArbitrumSepolia.sol — verified live on-chain: real bytecode, correct
-# name()/symbol()/decimals() for both).
-USDC_UNDERLYING = "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"  # 6dp
-WETH_UNDERLYING = "0x1dF462e2712496373A347f8ad10802a5E95f053D"  # 18dp
+# Read at import so a malformed value is in config's issue registry before the
+# broadcast gate runs. 0 means "not set" for the four explicit seed amounts.
+SPREAD_BPS = env_int("MOCK_SPREAD_BPS", default=1_000, minimum=100, maximum=5_000)
+EXPLICIT_SEEDS = {
+    name: env_int(name, default=0, minimum=0)
+    for name in ("MOCK_SEED_USDC_500", "MOCK_SEED_WETH_500", "MOCK_SEED_WETH_3000", "MOCK_SEED_USDC_3000")
+}
 
-_ERC20_ABI = json.loads(
-    '[{"inputs":[{"type":"address"}],"name":"balanceOf","outputs":[{"type":"uint256"}],'
-    '"stateMutability":"view","type":"function"},'
-    '{"inputs":[{"type":"address"},{"type":"uint256"}],"name":"approve",'
-    '"outputs":[{"type":"bool"}],"stateMutability":"nonpayable","type":"function"},'
-    '{"inputs":[{"type":"address"},{"type":"address"},{"type":"uint24"}],"name":"reserveIn",'
-    '"outputs":[{"type":"uint256"}],"stateMutability":"view","type":"function"}]'
-)
-
-# Seed amounts (raw base units): 3,000,000 USDC / 1,000 WETH at fee=500 (~3,000
-# USDC/WETH), 1,000 WETH / 3,300,000 USDC at fee=3000 (~3,300 USDC/WETH). Scale
-# these down via env vars below if the faucet gives you less than this.
-# env_int (not raw int()) so a malformed override falls back to the documented
-# default and records a config issue instead of crashing the script's import —
-# the same fail-closed contract every other numeric .env value in this codebase
-# gets via config.py.
-SEED_USDC_500  = env_int('MOCK_SEED_USDC_500',  default=3_000_000 * 10**6, minimum=0)
-SEED_WETH_500  = env_int('MOCK_SEED_WETH_500',  default=1_000 * 10**18,    minimum=0)
-SEED_WETH_3000 = env_int('MOCK_SEED_WETH_3000', default=1_000 * 10**18,    minimum=0)
-SEED_USDC_3000 = env_int('MOCK_SEED_USDC_3000', default=3_300_000 * 10**6, minimum=0)
+BUY_POOL = (sepolia.USDC, sepolia.WETH, sepolia.BUY_FEE)    # seen from USDC: (USDC, WETH)
+SELL_POOL = (sepolia.WETH, sepolia.USDC, sepolia.SELL_FEE)  # seen from WETH: (WETH, USDC)
 
 
-def _encode(w3, acct, chain, fn):
-    """ABI-encode a contract function call with every field pre-filled, so
-    build_transaction() never tries to auto-discover fee/nonce data over RPC."""
-    return fn.build_transaction(
-        {"from": acct.address, "chainId": chain, "gas": 1, "gasPrice": 1, "nonce": 0}
-    )["data"]
+def _usdc(v: int) -> str:
+    return sepolia.fmt_amount(sepolia.USDC, v)
 
 
-def _send(w3, acct, chain, to, data, value=0):
-    tx = {
-        "from": acct.address, "to": to, "value": value, "data": data,
-        "nonce": e._nonce(w3, acct.address), "gasPrice": int(e._gas_p(w3)), "chainId": chain,
-    }
-    tx["gas"] = int(e._est_gas(w3, tx) * 1.3)
-    signed = acct.sign_transaction(tx)
-    txh = e._send_raw(w3, e._raw_tx(signed))
-    rcpt = e._wait_receipt(w3, txh, timeout=240)
-    status = rcpt["status"] if isinstance(rcpt, dict) else rcpt.status
-    txh_hex = txh.hex() if hasattr(txh, "hex") else str(txh)
-    return status, txh_hex
+def _weth(v: int) -> str:
+    return sepolia.fmt_amount(sepolia.WETH, v)
 
 
-def main():
-    print("─── Deploy + seed MockV3Router (Arbitrum Sepolia) ───\n")
+def _price(usdc_per_weth: int) -> str:
+    return f"{usdc_per_weth / 10 ** sepolia.USDC_DECIMALS:,.2f} USDC/WETH"
+
+
+def _fail(message: str) -> int:
+    print(f"✗ {message}")
+    return 1
+
+
+def _existing_router(w3, owner: str):
+    """(address or None, error or None) for TESTNET_MOCK_ROUTER. A set-but-invalid
+    value is an error, never a silent redeploy that would abandon seeded funds."""
+    raw = e._env("TESTNET_MOCK_ROUTER")
+    if not raw:
+        return None, None
+    router = sepolia.checksum_or_none(raw)
+    if router is None:
+        return None, f"TESTNET_MOCK_ROUTER={raw!r} is not a valid address — fix or remove it in ~/jdl/.env."
+    if not sepolia.has_code(w3, router):
+        return None, (f"TESTNET_MOCK_ROUTER {router} has no code on Arbitrum Sepolia. Remove it from "
+                      "~/jdl/.env to deploy a fresh router.")
+    try:
+        router_owner = sepolia.router(w3, router).functions.owner().call()
+    except Exception as ex:
+        return None, f"TESTNET_MOCK_ROUTER {router} is not a MockV3Router ({ex})."
+    if not sepolia.same_address(router_owner, owner):
+        return None, (f"MockV3Router {router} is owned by {router_owner}, not this wallet ({owner}); "
+                      "only its owner can seed or withdraw.")
+    return router, None
+
+
+def _explicit_seeds() -> Tuple[Optional[Tuple[sepolia.PoolSeed, sepolia.PoolSeed]], Optional[str]]:
+    given = {k: v for k, v in EXPLICIT_SEEDS.items() if v > 0}
+    if not given:
+        return None, None
+    if len(given) != len(EXPLICIT_SEEDS):
+        missing = sorted(set(EXPLICIT_SEEDS) - set(given))
+        return None, f"Set all four MOCK_SEED_* values or none of them (missing: {', '.join(missing)})."
+    buy = sepolia.PoolSeed(given["MOCK_SEED_USDC_500"], given["MOCK_SEED_WETH_500"])
+    sell = sepolia.PoolSeed(given["MOCK_SEED_USDC_3000"], given["MOCK_SEED_WETH_3000"])
+    return (buy, sell), None
+
+
+def _plan(w3, router: Optional[str], usdc_bal: int, weth_bal: int):
+    """(buy_seed or None, sell_seed or None, existing reserves, price note) — a
+    None seed means that pool already exists on-chain and is left as is."""
+    buy_existing = sepolia.router_reserves(w3, router, *BUY_POOL) if router else (0, 0)
+    sell_existing = sepolia.router_reserves(w3, router, *SELL_POOL) if router else (0, 0)
+    need_buy, need_sell = min(buy_existing) == 0, min(sell_existing) == 0
+    if not need_buy and not need_sell:
+        return None, None, (buy_existing, sell_existing), "both pools already seeded"
+
+    explicit, err = _explicit_seeds()
+    if err:
+        raise ValueError(err)
+    if explicit:
+        buy, sell = explicit
+        note = "explicit MOCK_SEED_* amounts"
+    elif need_buy and need_sell:
+        oracle = sepolia.oracle_usdc_per_weth(w3)
+        buy, sell = sepolia.plan_seeds(usdc_bal, weth_bal, oracle, SPREAD_BPS)
+        note = f"Aave oracle {_price(oracle)}, sell pool {SPREAD_BPS / 100:.2f}% richer"
+    elif need_sell:  # resume: price the missing sell pool off the existing buy pool
+        anchor = buy_existing[0] * sepolia.ONE_WETH // buy_existing[1]
+        buy = None
+        sell = sepolia.size_pool(usdc_bal, weth_bal, anchor * (sepolia.BPS + SPREAD_BPS) // sepolia.BPS)
+        note = f"resuming — sell pool priced {SPREAD_BPS / 100:.2f}% above the existing buy pool ({_price(anchor)})"
+    else:            # resume: price the missing buy pool off the existing sell pool
+        anchor = sell_existing[1] * sepolia.ONE_WETH // sell_existing[0]
+        buy = sepolia.size_pool(usdc_bal, weth_bal, anchor * sepolia.BPS // (sepolia.BPS + SPREAD_BPS))
+        sell = None
+        note = f"resuming — buy pool priced {SPREAD_BPS / 100:.2f}% below the existing sell pool ({_price(anchor)})"
+    return (buy if need_buy else None), (sell if need_sell else None), (buy_existing, sell_existing), note
+
+
+def _send(w3, acct, step: str, tx: dict) -> Optional[dict]:
+    print(f"  → {step}")
+    try:
+        return guard.send_and_wait(w3, acct, guard.prepare(w3, acct.address, tx))
+    except guard.BroadcastError as ex:
+        print(f"✗ {step}: {ex}")
+        return None
+
+
+def _withdraw(w3, acct, chain: int, router: Optional[str]) -> int:
+    if router is None:
+        return _fail("--withdraw needs TESTNET_MOCK_ROUTER set to your router's address in ~/jdl/.env.")
+    pools = [(p, sepolia.router_reserves(w3, router, *p)) for p in (BUY_POOL, SELL_POOL)]
+    pools = [(p, r) for p, r in pools if max(r) > 0]
+    if not pools:
+        print(f"MockV3Router {router} holds no seeded liquidity — nothing to withdraw.")
+        return 0
+    plan = [f"withdrawLiquidity fee {fee}: {sepolia.fmt_amount(a, r[0])} + {sepolia.fmt_amount(b, r[1])} "
+            f"-> {acct.address}" for (a, b, fee), r in pools]
+    if not guard.confirm(chain, plan):
+        return 1
+    contract = sepolia.router(w3, router)
+    for (token_a, token_b, fee), _ in pools:
+        data = sepolia.encode_call(contract.functions.withdrawLiquidity(token_a, token_b, fee, acct.address),
+                                   acct.address, chain)
+        if _send(w3, acct, f"withdraw fee-{fee} pool", {"to": router, "data": data}) is None:
+            return 1
+    print(f"\n✓ Liquidity returned to {acct.address}:")
+    print(f"    USDC {_usdc(sepolia.erc20_balance(w3, sepolia.USDC, acct.address))}  "
+          f"WETH {_weth(sepolia.erc20_balance(w3, sepolia.WETH, acct.address))}")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="deploy_mock_router", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--withdraw", action="store_true", help="return every seeded pool's tokens to the wallet")
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    print("─── MockV3Router (Arbitrum Sepolia) ───\n")
     if not e.WEB3_OK:
-        print("✗ web3 not importable."); sys.exit(1)
+        return _fail("web3 not importable.")
     if not e.PRIV_KEY:
-        print("✗ PRIVATE_KEY not set in ~/jdl/.env."); sys.exit(1)
+        return _fail("PRIVATE_KEY not set in ~/jdl/.env.")
+    if not guard.require_clean_config():
+        return 1
 
     w3 = e.get_w3()
     if not w3:
-        print("✗ No live RPC connection."); sys.exit(1)
-
+        return _fail("No live RPC connection.")
     from eth_account import Account
     acct = Account.from_key(e.PRIV_KEY)
     chain = e._chain_id(w3)
-    if chain != e.SEPOLIA_CHAIN_ID:
-        print(f"✗ Connected to chain {chain}, not Arbitrum Sepolia ({e.SEPOLIA_CHAIN_ID}).\n"
-              "  Set CHAIN_ID=421614 and an Arbitrum Sepolia RPC_URL in ~/jdl/.env first."); sys.exit(1)
+    if chain != guard.ARBITRUM_SEPOLIA:
+        return _fail(f"Connected to chain {chain}, not Arbitrum Sepolia ({guard.ARBITRUM_SEPOLIA}). "
+                     "Set CHAIN_ID=421614 and an Arbitrum Sepolia RPC_URL in ~/jdl/.env.")
 
-    bal = e._balance(w3, acct.address)
-    print(f"Deployer : {acct.address}")
-    print(f"Balance  : {bal/1e18:.6f} ETH (Sepolia)")
-    if bal == 0:
-        print("\n✗ Wallet has 0 Sepolia ETH. Get some from a faucet, then re-run."); sys.exit(1)
+    print(f"Wallet     : {acct.address}")
+    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, PUBLIC_ARB_RPC, e._mask_rpc_url))
+    eth_bal = e._balance(w3, acct.address)
+    print(f"Balance    : {eth_bal / 1e18:.6f} ETH")
+    if eth_bal == 0:
+        return _fail("Wallet has 0 Sepolia ETH for gas. Get some from an Arbitrum Sepolia faucet.")
 
-    usdc = w3.eth.contract(address=w3.to_checksum_address(USDC_UNDERLYING), abi=_ERC20_ABI)
-    weth = w3.eth.contract(address=w3.to_checksum_address(WETH_UNDERLYING), abi=_ERC20_ABI)
-    usdc_bal = usdc.functions.balanceOf(acct.address).call()
-    weth_bal = weth.functions.balanceOf(acct.address).call()
-    need_usdc = SEED_USDC_500 + SEED_USDC_3000
-    need_weth = SEED_WETH_500 + SEED_WETH_3000
-    print(f"Test USDC: {usdc_bal/1e6:,.2f}  (need {need_usdc/1e6:,.2f})")
-    print(f"Test WETH: {weth_bal/1e18:,.4f}  (need {need_weth/1e18:,.4f})")
+    router, err = _existing_router(w3, acct.address)
+    if err:
+        return _fail(err)
+    if router:
+        print(f"Router     : {router} (TESTNET_MOCK_ROUTER — reusing)")
+
+    if args.withdraw:
+        return _withdraw(w3, acct, chain, router)
+
+    usdc_bal = sepolia.erc20_balance(w3, sepolia.USDC, acct.address)
+    weth_bal = sepolia.erc20_balance(w3, sepolia.WETH, acct.address)
+    print(f"Test USDC  : {_usdc(usdc_bal)}")
+    print(f"Test WETH  : {_weth(weth_bal)}")
+
+    try:
+        buy, sell, (buy_existing, sell_existing), note = _plan(w3, router, usdc_bal, weth_bal)
+    except ValueError as ex:
+        return _fail(f"{ex}\n  Claim test USDC and WETH from the Aave faucet ({sepolia.FAUCET_URL}) "
+                     "with this wallet, then re-run.")
+    if buy is None and sell is None:
+        print(f"\n✓ Both pools are already seeded on {router}.")
+        print(f"    fee {sepolia.BUY_FEE}:  {_usdc(buy_existing[0])} / {_weth(buy_existing[1])}")
+        print(f"    fee {sepolia.SELL_FEE}: {_weth(sell_existing[0])} / {_usdc(sell_existing[1])}")
+        _print_next_steps(router)
+        return 0
+
+    need_usdc = (buy.usdc if buy else 0) + (sell.usdc if sell else 0)
+    need_weth = (buy.weth if buy else 0) + (sell.weth if sell else 0)
     if usdc_bal < need_usdc or weth_bal < need_weth:
-        print("\n✗ Not enough test tokens. Claim from the Aave testnet faucet first:\n"
-              "    https://bridge-testnet.aave.com/faucet/?marketName=proto_arbitrum_sepolia_v3\n"
-              "  (connect this wallet, claim both USDC and WETH)\n"
-              "  Or lower MOCK_SEED_USDC_500 / MOCK_SEED_WETH_500 / MOCK_SEED_WETH_3000 /\n"
-              "  MOCK_SEED_USDC_3000 in ~/jdl/.env to match what you actually have."); sys.exit(1)
+        return _fail(f"Plan needs {_usdc(need_usdc)} + {_weth(need_weth)}; wallet has {_usdc(usdc_bal)} + "
+                     f"{_weth(weth_bal)}. Claim more at {sepolia.FAUCET_URL} or lower the MOCK_SEED_* values.")
 
-    art = json.load(open(ARTIFACT))
-    bytecode = art["bytecode"]
-    if bytecode.startswith("0x"):
-        bytecode = bytecode[2:]
-    tx = {
-        "from": acct.address, "nonce": e._nonce(w3, acct.address),
-        "gasPrice": int(e._gas_p(w3)), "chainId": chain, "value": 0, "data": "0x" + bytecode,
-    }
-    tx["gas"] = int(e._est_gas(w3, tx) * 1.25)
-    cost_eth = tx["gas"] * int(e._gas_p(w3)) / 1e18
-    print(f"\nDeploying MockV3Router — gas est ~{cost_eth:.6f} ETH")
-    ans = input("Broadcast? [y/N] ").strip().lower()
-    if ans != "y":
-        print("Aborted — nothing sent."); return
+    # The resulting pools must leave a profitable test loan, or seeding is pointless.
+    final_buy = (buy_existing[0] + buy.usdc, buy_existing[1] + buy.weth) if buy else buy_existing
+    final_sell = (sell_existing[0] + sell.weth, sell_existing[1] + sell.usdc) if sell else sell_existing
+    premium_bps = sepolia.aave_premium_bps(w3)
+    liquidity = sepolia.aave_available_liquidity(w3)
+    if liquidity == 0:
+        return _fail("Aave's Arbitrum Sepolia pool has no USDC liquidity to flash-loan right now; "
+                     "seeding would leave nothing to test against.")
+    best = sepolia.best_loan(final_buy, final_sell, premium_bps, liquidity)
+    if best is None:
+        return _fail(f"These pools would leave no profitable flash loan after the {sepolia.BUY_FEE / 1e4:.2f}% + "
+                     f"{sepolia.SELL_FEE / 1e4:.2f}% pool fees and Aave's {premium_bps} bps premium. "
+                     "Raise MOCK_SPREAD_BPS or the MOCK_SEED_* sell price.")
 
-    signed = acct.sign_transaction(tx)
-    txh = e._send_raw(w3, e._raw_tx(signed))
-    print(f"tx hash  : {txh.hex() if hasattr(txh, 'hex') else txh}")
-    print("Waiting for confirmation…")
-    rcpt = e._wait_receipt(w3, txh, timeout=240)
-    router_addr = rcpt["contractAddress"] if isinstance(rcpt, dict) else rcpt.contractAddress
-    status = rcpt["status"] if isinstance(rcpt, dict) else rcpt.status
-    if not status:
-        print("✗ Deploy tx reverted."); sys.exit(1)
-    print(f"✓ MockV3Router deployed at {router_addr}\n")
+    plan: List[str] = [f"pricing: {note}"]
+    if router is None:
+        plan.append("deploy MockV3Router (address saved to ~/jdl/.env as TESTNET_MOCK_ROUTER immediately)")
+    spender = router or "<new router>"
+    if router is None or sepolia.erc20_allowance(w3, sepolia.USDC, acct.address, router) < need_usdc:
+        plan.append(f"approve {spender} for {_usdc(need_usdc)}")
+    if router is None or sepolia.erc20_allowance(w3, sepolia.WETH, acct.address, router) < need_weth:
+        plan.append(f"approve {spender} for {_weth(need_weth)}")
+    if buy:
+        plan.append(f"seed fee-{sepolia.BUY_FEE} pool: {_usdc(buy.usdc)} + {_weth(buy.weth)} "
+                    f"at {_price(buy.usdc_per_weth)}  (transfers from this wallet)")
+    if sell:
+        plan.append(f"seed fee-{sepolia.SELL_FEE} pool: {_weth(sell.weth)} + {_usdc(sell.usdc)} "
+                    f"at {_price(sell.usdc_per_weth)}  (transfers from this wallet)")
+    plan.append(f"result: best test loan {_usdc(best.loan)} -> expected profit {_usdc(best.profit)} "
+                f"(Aave premium {premium_bps} bps, Aave USDC liquidity {_usdc(liquidity)})")
+    plan.append("recover seeded tokens any time with: jdl deploy mock-router --withdraw")
+    if not guard.confirm(chain, plan):
+        return 1
 
-    router = w3.eth.contract(address=router_addr, abi=art["abi"])
+    if router is None:
+        with open(ARTIFACT) as fh:
+            bytecode = json.load(fh)["bytecode"]
+        receipt = _send(w3, acct, "deploy MockV3Router", {"data": bytecode})
+        if receipt is None:
+            return 1
+        router = receipt["contractAddress"]
+        from jdl_flash.env_autowire import CANONICAL_ENV, set_values
+        written = set_values({"TESTNET_MOCK_ROUTER": router})
+        saved = f"saved to {CANONICAL_ENV}" if written else "NOT saved — add it to ~/jdl/.env by hand"
+        print(f"    MockV3Router at {router} ({saved} as TESTNET_MOCK_ROUTER)")
 
-    print("Approving + seeding fee=500 pool (buy side, ~3,000 USDC/WETH)…")
-    status, txh_hex = _send(w3, acct, chain, usdc.address,
-                             _encode(w3, acct, chain, usdc.functions.approve(router_addr, need_usdc)))
-    if not status:
-        print(f"✗ USDC approve failed ({txh_hex})."); sys.exit(1)
-    status, txh_hex = _send(w3, acct, chain, weth.address,
-                             _encode(w3, acct, chain, weth.functions.approve(router_addr, need_weth)))
-    if not status:
-        print(f"✗ WETH approve failed ({txh_hex})."); sys.exit(1)
+    contract = sepolia.router(w3, router)
+    erc20 = lambda token: w3.eth.contract(address=token, abi=sepolia.ERC20_ABI)
+    for token, need, label in ((sepolia.USDC, need_usdc, "USDC"), (sepolia.WETH, need_weth, "WETH")):
+        if sepolia.erc20_allowance(w3, token, acct.address, router) < need:
+            data = sepolia.encode_call(erc20(token).functions.approve(router, need), acct.address, chain)
+            if _send(w3, acct, f"approve {label}", {"to": token, "data": data}) is None:
+                return _resume_hint(router)
+    if buy:
+        data = sepolia.encode_call(contract.functions.seedLiquidity(
+            sepolia.USDC, buy.usdc, sepolia.WETH, buy.weth, sepolia.BUY_FEE), acct.address, chain)
+        if _send(w3, acct, f"seed fee-{sepolia.BUY_FEE} pool", {"to": router, "data": data}) is None:
+            return _resume_hint(router)
+    if sell:
+        data = sepolia.encode_call(contract.functions.seedLiquidity(
+            sepolia.WETH, sell.weth, sepolia.USDC, sell.usdc, sepolia.SELL_FEE), acct.address, chain)
+        if _send(w3, acct, f"seed fee-{sepolia.SELL_FEE} pool", {"to": router, "data": data}) is None:
+            return _resume_hint(router)
 
-    status, txh_hex = _send(
-        w3, acct, chain, router_addr,
-        _encode(w3, acct, chain,
-                router.functions.seedLiquidity(usdc.address, SEED_USDC_500, weth.address, SEED_WETH_500, 500)),
-    )
-    if not status:
-        print(f"✗ Seeding fee=500 pool failed ({txh_hex})."); sys.exit(1)
-    print(f"✓ fee=500 pool seeded ({txh_hex})")
+    print(f"\n✓ MockV3Router {router} seeded.")
+    _print_next_steps(router)
+    return 0
 
-    print("Seeding fee=3000 pool (sell side, ~3,300 USDC/WETH)…")
-    status, txh_hex = _send(
-        w3, acct, chain, router_addr,
-        _encode(w3, acct, chain,
-                router.functions.seedLiquidity(weth.address, SEED_WETH_3000, usdc.address, SEED_USDC_3000, 3000)),
-    )
-    if not status:
-        print(f"✗ Seeding fee=3000 pool failed ({txh_hex})."); sys.exit(1)
-    print(f"✓ fee=3000 pool seeded ({txh_hex})\n")
 
-    print("Next steps:")
-    print(f"  1. Add to ~/jdl/.env:   TESTNET_MOCK_ROUTER={router_addr}")
-    print("  2. python3 -m jdl_flash.deploy_receiver   (deploys against this router on Sepolia)")
-    print("  3. python3 -m jdl_flash.test_testnet_flashloan   (broadcasts a real test flash loan)")
+def _resume_hint(router: str) -> int:
+    print(f"  Nothing already seeded is lost: TESTNET_MOCK_ROUTER={router} is in ~/jdl/.env, so re-running")
+    print("  `jdl deploy mock-router` resumes from on-chain state, and `--withdraw` recovers seeded tokens.")
+    return 1
+
+
+def _print_next_steps(router: str) -> None:
+    print("\nNext steps:")
+    print(f"  1. TESTNET_MOCK_ROUTER={router} is in ~/jdl/.env")
+    print("  2. jdl deploy receiver                       (wires the receiver to this router)")
+    print("  3. add FLASH_CONTRACT_ADDRESS=<printed address> to ~/jdl/.env")
+    print("  4. python3 -m jdl_flash.test_testnet_flashloan (broadcasts a real test flash loan)")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

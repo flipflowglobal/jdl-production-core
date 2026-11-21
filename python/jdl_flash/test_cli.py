@@ -113,7 +113,24 @@ def main():
     args = parser.parse_args(["deploy", "gelato"])
     check(args.target == "gelato", "'deploy gelato' routes correctly")
     args = parser.parse_args(["deploy", "mock-router"])
-    check(args.target == "mock-router", "'deploy mock-router' routes correctly")
+    check(args.target == "mock-router" and args.withdraw is False, "'deploy mock-router' routes correctly")
+    args = parser.parse_args(["deploy", "mock-router", "--withdraw"])
+    check(args.target == "mock-router" and args.withdraw is True, "'deploy mock-router --withdraw' sets withdraw")
+
+    import jdl_flash.deploy_mock_router as dmr
+    real_mock_main, seen = dmr.main, []
+    try:
+        dmr.main = lambda argv=None: seen.append(argv) or 7
+        rc = cli.cmd_deploy(SimpleNamespace(target="mock-router", withdraw=True))
+        check(seen == [["--withdraw"]] and rc == 7,
+              "cmd_deploy forwards --withdraw to deploy_mock_router.main and returns its exit code")
+        seen.clear()
+        cli.cmd_deploy(SimpleNamespace(target="mock-router", withdraw=False))
+        check(seen == [[]], "without --withdraw it passes an empty argv (never jdl's own sys.argv)")
+    finally:
+        dmr.main = real_mock_main
+    check(cli.cmd_deploy(SimpleNamespace(target="receiver", withdraw=True)) == 2,
+          "--withdraw on any other target is refused")
 
     try:
         parser.parse_args(["deploy", "not-a-real-target"])

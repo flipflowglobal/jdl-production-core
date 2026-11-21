@@ -2,13 +2,13 @@
 # ═══════════════════════════════════════════════════════════════════════════
 # run-all-tests.sh — the FULL cross-language test suite, in one command.
 #
-# Mirrors CI (.github/workflows/ci.yml), running all four jobs locally (plus the
-# optional mainnet-fork tests, which CI doesn't run, when ARB_RPC_URL is set):
+# Mirrors CI (.github/workflows/ci.yml), running all four jobs locally (the
+# mainnet-fork tests only when ARB_RPC_URL is set; CI always supplies one):
 #   • python   — `jdl test`                     (blocking)
 #   • rust     — `cargo test` + `cargo clippy`  (blocking)
 #   • node     — `npm test`                     (blocking)
-#   • solidity — Hardhat compile (blocking, mirrors CI) + fork tests (advisory:
-#     they fork from a public RPC that can rate-limit)
+#   • solidity — Hardhat compile + offline contract tests (both blocking, mirror
+#     CI) + mainnet-fork tests (advisory: they fork from an RPC that can rate-limit)
 #
 # Ideal on UserLAnd / Ubuntu / WSL / macOS (glibc), where the whole polyglot
 # stack runs. On Termux (Bionic libc) only the Python suite applies — Rust/Node/
@@ -23,8 +23,9 @@
 # Env:
 #   ARB_RPC_URL   if set, also runs the contracts mainnet-fork tests (forge + hardhat)
 #
-# Exit code: 0 if every BLOCKING suite that ran passed; 1 otherwise. Solidity is
-# advisory (mirrors CI's continue-on-error) and never fails the verdict on its own.
+# Exit code: 0 if every BLOCKING suite that ran passed; 1 otherwise. The Solidity
+# compile and offline contract tests block; the fork tests are advisory (mirrors
+# CI's continue-on-error) and never fail the verdict on their own.
 # ═══════════════════════════════════════════════════════════════════════════
 set -uo pipefail
 
@@ -137,6 +138,12 @@ elif command -v npm >/dev/null 2>&1 && [ -f "$REPO_DIR/contracts/package.json" ]
     else
         echo -e "  ${RED}compile failed — this is a real build break, not a flake${RESET}"
         record "solidity (compile)" FAIL 1
+    fi
+    hdr "solidity — offline contract tests (no RPC needed)"
+    if ( cd "$REPO_DIR/contracts" && npm run test:unit ); then
+        record "solidity (unit)" PASS 1
+    else
+        record "solidity (unit)" FAIL 1
     fi
     if [ -n "${ARB_RPC_URL:-}" ]; then
         hdr "solidity — Hardhat mainnet-fork tests (ARB_RPC_URL set)"

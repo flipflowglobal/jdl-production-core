@@ -1,167 +1,218 @@
 """
-test_testnet_flashloan.py — Broadcast a real flash loan on Arbitrum Sepolia.
+test_testnet_flashloan.py — Broadcast a real flash loan on Arbitrum Sepolia and
+prove it executed.
 
-Exercises the exact live path this engine uses on mainnet — Aave V3
-flashLoanSimple -> two swap legs -> profit check -> repay -> profit to owner —
-as a real, confirmed transaction against Aave's real Arbitrum Sepolia Pool and
-your deployed MockV3Router (see deploy_mock_router.py for why a mock router is
-needed on this testnet, and how the two swap legs are seeded with a
-deliberate price gap so the round trip is genuinely profitable).
+The same path the engine uses on mainnet — Aave V3 flashLoanSimple -> two swap
+legs -> profit check -> repay -> profit swept to the owner — as a confirmed
+transaction against Aave's real Arbitrum Sepolia Pool and your seeded
+MockV3Router (deploy_mock_router.py explains why the mock is needed there).
 
-Prerequisites (in order):
-  1. python3 -m jdl_flash.deploy_mock_router     (needs Aave Sepolia test USDC/WETH)
-  2. Add TESTNET_MOCK_ROUTER=<addr> to ~/jdl/.env
-  3. python3 -m jdl_flash.deploy_receiver         (chain-aware: uses your mock router on Sepolia)
-  4. Add FLASH_CONTRACT_ADDRESS=<addr> to ~/jdl/.env
-  5. python3 -m jdl_flash.test_testnet_flashloan  (this script)
+Before signing, every precondition is read from chain, not assumed:
+  * FLASH_CONTRACT_ADDRESS has code and is a NexusFlashReceiver owned by this
+    wallet, wired to Aave's Sepolia Pool and to TESTNET_MOCK_ROUTER;
+  * both router pools are seeded; Aave's live premium and USDC liquidity;
+  * the loan size (profit-optimal unless TESTNET_LOAN_USDC is set) is quoted
+    with the router's on-chain quoteExactInputSingle, and both legs get a
+    minAmountOut floor TESTNET_SLIPPAGE_BPS below their quote.
+After mining it reports success only if the receiver emitted ArbitrageExecuted
+AND the owner's USDC balance rose by at least the reported profit.
+
+Exit codes: 0 executed and verified · 1 refused / failed / reverted ·
+2 broadcast but not confirmed in time (check the printed hash before re-running).
 
 Run:  python3 -m jdl_flash.test_testnet_flashloan
 """
-import json
 import sys
+from typing import Optional, Tuple
 
+from jdl_flash import broadcast_guard as guard
 from jdl_flash import flash_loan_engine as e
+from jdl_flash import sepolia
 from jdl_flash.config import env_int
+from jdl_flash.rpc_endpoints import PUBLIC_ARB_RPC
 
-USDC_UNDERLYING = "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"  # 6dp
-WETH_UNDERLYING = "0x1dF462e2712496373A347f8ad10802a5E95f053D"  # 18dp
+# 0 = size the loan for maximum profit from the live pool reserves.
+LOAN_USDC = env_int("TESTNET_LOAN_USDC", default=0, minimum=0)
+SLIPPAGE_BPS = env_int("TESTNET_SLIPPAGE_BPS", default=50, minimum=0, maximum=2_000)
 
-# Matches deploy_mock_router.py's default seeding exactly: buy WETH on the
-# fee=500 pool (~3,000 USDC/WETH), sell it back on the fee=3000 pool
-# (~3,300 USDC/WETH). Loan size kept well under the seeded pool depth so the
-# constant-product price impact stays predictable.
-#
-# env_int (not raw int()) so a malformed TESTNET_LOAN_USDC falls back to the
-# documented default and records a config issue instead of crashing the
-# script's import — the same fail-closed contract every other numeric .env
-# value in this codebase gets via config.py.
-LOAN_USDC = env_int('TESTNET_LOAN_USDC', default=10_000 * 10**6, minimum=0)  # 10,000 USDC default
-
-_RECEIVER_ABI = json.loads('['
-    '{"inputs":[{"type":"address"},{"type":"uint256"},{"type":"bytes"}],'
-    '"name":"initiateFlashLoan","outputs":[],"stateMutability":"nonpayable","type":"function"},'
-    '{"anonymous":false,"inputs":['
-    '{"indexed":true,"type":"address","name":"token"},'
-    '{"indexed":false,"type":"uint256","name":"loanAmount"},'
-    '{"indexed":false,"type":"uint256","name":"premium"},'
-    '{"indexed":false,"type":"uint256","name":"profit"},'
-    '{"indexed":false,"type":"uint256","name":"gasUsed"},'
-    '{"indexed":false,"type":"uint256","name":"stepCount"}],'
-    '"name":"ArbitrageExecuted","type":"event"}'
-    ']')
-
-_ZERO_ADDR = "0x0000000000000000000000000000000000000000"
+RECEIVER_ABI = [
+    {"type": "function", "name": "initiateFlashLoan", "stateMutability": "nonpayable",
+     "inputs": [{"name": "asset", "type": "address"}, {"name": "amount", "type": "uint256"},
+                {"name": "encodedSteps", "type": "bytes"}], "outputs": []},
+    {"type": "event", "name": "ArbitrageExecuted", "anonymous": False, "inputs": [
+        {"indexed": True, "name": "token", "type": "address"},
+        {"indexed": False, "name": "loanAmount", "type": "uint256"},
+        {"indexed": False, "name": "premium", "type": "uint256"},
+        {"indexed": False, "name": "profit", "type": "uint256"},
+        {"indexed": False, "name": "gasUsed", "type": "uint256"},
+        {"indexed": False, "name": "stepCount", "type": "uint256"}]},
+]
 
 
-def _encode_steps(usdc, weth):
-    """ArbitrageLib.SwapStep[] ABI-encoded as the standalone `bytes` blob
-    initiateFlashLoan's `params` argument expects (the contract's own doc
-    comment: "params ABI-encoded SwapStep[] array").
-
-    Hand-rolled byte-for-byte identical to a correct eth_abi.encode(), the same
-    way flash_loan_engine.py's build_initiate_calldata() already does it —
-    never via eth_abi.encode() directly, because eth-abi 2.x (pinned by the
-    still-documented web3 5.31.4 fallback line in requirements_flash.txt) is
-    broken for tuple-array types on Python 3.11+/parsimonious 0.11. This
-    module's own helpers (_abi_w_uint/_abi_w_addr/_abi_w_b32) exist specifically
-    so nothing in this codebase ever hits that grammar.
-
-    protocol=0 is Uniswap-style exactInputSingle, routed through the receiver's
-    immutable UNISWAP_V3_ROUTER (your deployed MockV3Router on this chain) —
-    poolOrRouter is unused for protocol=0, same shape fork-flash.test.js and
-    build_swap_steps()/build_initiate_calldata() use for the real engine."""
-    steps = [
-        (0, _ZERO_ADDR, usdc, weth, 500, 0, 0, 0, b"\x00" * 32),   # buy WETH cheap
-        (0, _ZERO_ADDR, weth, usdc, 3000, 0, 0, 0, b"\x00" * 32),  # sell WETH rich
-    ]
-
-    def _enc_step(s):
-        protocol, pool, token_in, token_out, fee, min_out, call_in, call_out, salt = s
-        return (e._abi_w_uint(protocol) + e._abi_w_addr(pool) + e._abi_w_addr(token_in)
-                + e._abi_w_addr(token_out) + e._abi_w_uint(fee) + e._abi_w_uint(min_out)
-                + e._abi_w_uint(call_in) + e._abi_w_uint(call_out) + e._abi_w_b32(salt))
-
-    enc_steps = e._abi_w_uint(0x20) + e._abi_w_uint(len(steps)) + b"".join(_enc_step(s) for s in steps)
-    return "0x" + enc_steps.hex()
+def _fail(message: str) -> int:
+    print(f"✗ {message}")
+    return 1
 
 
-def main():
+def _usdc(v: int) -> str:
+    return sepolia.fmt_amount(sepolia.USDC, v)
+
+
+def _check_receiver(w3, owner: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """(receiver, router, error): every wiring fact the trade depends on."""
+    receiver = sepolia.checksum_or_none(e.CONTRACT)
+    if receiver is None:
+        return None, None, (f"FLASH_CONTRACT_ADDRESS={e.CONTRACT!r} is not a valid address — "
+                            "deploy one with `jdl deploy receiver` and set it in ~/jdl/.env.")
+    if not sepolia.has_code(w3, receiver):
+        return None, None, (f"FLASH_CONTRACT_ADDRESS {receiver} has no code on Arbitrum Sepolia — it is "
+                            "probably your mainnet receiver. Deploy a Sepolia one with `jdl deploy receiver`.")
+    try:
+        wiring = sepolia.receiver_wiring(w3, receiver)
+    except Exception as ex:
+        return None, None, f"{receiver} is not a NexusFlashReceiver (owner/AAVE_POOL/UNISWAP_V3_ROUTER: {ex})."
+    if not sepolia.same_address(wiring.owner, owner):
+        return None, None, (f"Receiver {receiver} is owned by {wiring.owner}; initiateFlashLoan is owner-only "
+                            f"and this wallet is {owner}.")
+    if not sepolia.same_address(wiring.aave_pool, sepolia.AAVE_V3_POOL):
+        return None, None, (f"Receiver {receiver} borrows from {wiring.aave_pool}, not Aave's Arbitrum Sepolia "
+                            f"Pool {sepolia.AAVE_V3_POOL}.")
+    router = wiring.uniswap_router
+    configured = e._env("TESTNET_MOCK_ROUTER")
+    if configured and not sepolia.same_address(configured, router):
+        return None, None, (f"Receiver {receiver} swaps through {router}, but TESTNET_MOCK_ROUTER is "
+                            f"{configured}. The receiver's router is immutable — redeploy it with "
+                            "`jdl deploy receiver`, or correct TESTNET_MOCK_ROUTER.")
+    if not sepolia.has_code(w3, router):
+        return None, None, f"The receiver's router {router} has no code on Arbitrum Sepolia."
+    return receiver, router, None
+
+
+def main() -> int:
     print("─── Test flash loan (Arbitrum Sepolia) ───\n")
     if not e.WEB3_OK:
-        print("✗ web3 not importable."); sys.exit(1)
+        return _fail("web3 not importable.")
     if not e.PRIV_KEY:
-        print("✗ PRIVATE_KEY not set in ~/jdl/.env."); sys.exit(1)
-    if not e.CONTRACT or int(e.CONTRACT, 16) == 0:
-        print("✗ FLASH_CONTRACT_ADDRESS not set in ~/jdl/.env — run "
-              "`python3 -m jdl_flash.deploy_receiver` first."); sys.exit(1)
+        return _fail("PRIVATE_KEY not set in ~/jdl/.env.")
+    if not guard.require_clean_config():
+        return 1
 
     w3 = e.get_w3()
     if not w3:
-        print("✗ No live RPC connection."); sys.exit(1)
-
+        return _fail("No live RPC connection.")
     from eth_account import Account
     acct = Account.from_key(e.PRIV_KEY)
     chain = e._chain_id(w3)
-    if chain != e.SEPOLIA_CHAIN_ID:
-        print(f"✗ Connected to chain {chain}, not Arbitrum Sepolia ({e.SEPOLIA_CHAIN_ID})."); sys.exit(1)
+    if chain != guard.ARBITRUM_SEPOLIA:
+        return _fail(f"Connected to chain {chain}, not Arbitrum Sepolia ({guard.ARBITRUM_SEPOLIA}).")
 
-    receiver_addr = w3.to_checksum_address(e.CONTRACT)
-    usdc_addr = w3.to_checksum_address(USDC_UNDERLYING)
-    weth_addr = w3.to_checksum_address(WETH_UNDERLYING)
-    receiver = w3.eth.contract(address=receiver_addr, abi=_RECEIVER_ABI)
+    print(f"Wallet     : {acct.address}")
+    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, PUBLIC_ARB_RPC, e._mask_rpc_url))
+    if e._balance(w3, acct.address) == 0:
+        return _fail("Wallet has 0 Sepolia ETH for gas.")
 
-    print(f"Caller   : {acct.address}")
-    print(f"Receiver : {receiver_addr}")
-    print(f"Loan     : {LOAN_USDC/1e6:,.2f} USDC")
+    receiver, router, err = _check_receiver(w3, acct.address)
+    if err:
+        return _fail(err)
+    print(f"Receiver   : {receiver}")
+    print(f"Router     : {router}")
 
-    steps = _encode_steps(usdc_addr, weth_addr)
-
-    tx = {
-        "from": acct.address, "to": receiver_addr,
-        "data": receiver.functions.initiateFlashLoan(usdc_addr, LOAN_USDC, steps).build_transaction(
-            {"from": acct.address, "chainId": chain, "gas": 1, "gasPrice": 1, "nonce": 0}
-        )["data"],
-        "nonce": e._nonce(w3, acct.address), "gasPrice": int(e._gas_p(w3)), "chainId": chain, "value": 0,
-    }
+    usdc, weth = sepolia.USDC, sepolia.WETH
+    buy = sepolia.router_reserves(w3, router, usdc, weth, sepolia.BUY_FEE)
+    sell = sepolia.router_reserves(w3, router, weth, usdc, sepolia.SELL_FEE)
+    if min(buy) == 0 or min(sell) == 0:
+        return _fail(f"Router {router} is not fully seeded — run `jdl deploy mock-router`.")
+    premium_bps = sepolia.aave_premium_bps(w3)
     try:
-        tx["gas"] = int(e._est_gas(w3, tx) * 1.3)
-    except Exception as ex:
-        print(f"\n✗ Gas estimation reverted — the trade would fail on-chain: {ex}\n"
-              "  Check: is TESTNET_MOCK_ROUTER seeded (deploy_mock_router.py)? Does the "
-              "receiver's UNISWAP_V3_ROUTER match it? Is the Aave Sepolia pool holding "
-              f"at least {LOAN_USDC/1e6:,.0f} USDC in reserves right now?")
-        sys.exit(1)
+        liquidity = sepolia.aave_available_liquidity(w3)
+    except ValueError as ex:
+        return _fail(str(ex))
+    print(f"Aave       : premium {premium_bps} bps, {_usdc(liquidity)} lendable")
 
-    print(f"Gas est  : {tx['gas']:,}")
-    ans = input("\nBroadcast this REAL testnet flash loan tx? [y/N] ").strip().lower()
-    if ans != "y":
-        print("Aborted — nothing sent."); return
+    if LOAN_USDC:
+        if LOAN_USDC > liquidity:
+            return _fail(f"TESTNET_LOAN_USDC={_usdc(LOAN_USDC)} exceeds Aave's lendable {_usdc(liquidity)}.")
+        planned = sepolia.simulate_round_trip(LOAN_USDC, buy, sell, premium_bps)
+        sizing = "TESTNET_LOAN_USDC"
+    else:
+        planned = sepolia.best_loan(buy, sell, premium_bps, liquidity)
+        if planned is None:
+            return _fail("No loan size is profitable against the router's current reserves. Re-seed with a "
+                         "wider gap (MOCK_SPREAD_BPS) or withdraw and re-seed: `jdl deploy mock-router --withdraw`.")
+        sizing = "profit-optimal for the live reserves"
 
-    signed = acct.sign_transaction(tx)
-    txh = e._send_raw(w3, e._raw_tx(signed))
-    txh_hex = txh.hex() if hasattr(txh, "hex") else str(txh)
-    print(f"\ntx hash  : {txh_hex}")
-    print(f"explorer : https://sepolia.arbiscan.io/tx/{txh_hex}")
-    print("Waiting for confirmation…")
-    rcpt = e._wait_receipt(w3, txh, timeout=240)
-    status = rcpt["status"] if isinstance(rcpt, dict) else rcpt.status
-    if not status:
-        print("✗ Transaction reverted on-chain (funds safe — flash loans are atomic)."); sys.exit(1)
+    # Confirm the plan against the router's own on-chain quote — the contract's
+    # arithmetic is the authority, not this script's mirror of it.
+    weth_out = sepolia.router_quote(w3, router, usdc, weth, sepolia.BUY_FEE, planned.loan)
+    usdc_back = sepolia.router_quote(w3, router, weth, usdc, sepolia.SELL_FEE, weth_out) if weth_out else 0
+    quoted = sepolia.RoundTrip(planned.loan, weth_out, usdc_back, sepolia.aave_premium(planned.loan, premium_bps))
+    if (quoted.weth_out, quoted.usdc_back) != (planned.weth_out, planned.usdc_back):
+        return _fail(f"Router {router}'s on-chain quote ({quoted.weth_out}, {quoted.usdc_back}) differs from "
+                     f"MockV3Router's formula ({planned.weth_out}, {planned.usdc_back}) — not the expected contract.")
+    if not quoted.executes:
+        return _fail(
+            f"A {_usdc(quoted.loan)} loan returns {_usdc(quoted.usdc_back)}: gain {_usdc(quoted.gained)} does not "
+            f"cover Aave's {_usdc(quoted.premium)} premium, so the receiver would revert InsufficientProfit. "
+            + ("Lower TESTNET_LOAN_USDC, or unset it for profit-optimal sizing." if LOAN_USDC
+               else "Re-seed the router with a wider spread.")
+        )
 
-    logs = rcpt["logs"] if isinstance(rcpt, dict) else rcpt.logs
-    profit = None
-    for log in logs:
+    min_weth = sepolia.apply_slippage(quoted.weth_out, SLIPPAGE_BPS)
+    min_usdc = sepolia.apply_slippage(quoted.usdc_back, SLIPPAGE_BPS)
+    steps = sepolia.encode_round_trip_steps(usdc, weth, min_weth, min_usdc)
+    contract = w3.eth.contract(address=receiver, abi=RECEIVER_ABI)
+    data = sepolia.encode_call(contract.functions.initiateFlashLoan(usdc, quoted.loan, steps), acct.address, chain)
+
+    try:
+        tx = guard.prepare(w3, acct.address, {"to": receiver, "data": data})
+    except guard.BroadcastError as ex:
+        return _fail(f"{ex}\n  The receiver would revert against current chain state — nothing was sent.")
+
+    plan = [
+        f"initiateFlashLoan on {receiver}  (loan size: {sizing})",
+        f"borrow {_usdc(quoted.loan)} from Aave, premium {_usdc(quoted.premium)}",
+        f"leg 1: USDC -> WETH on fee {sepolia.BUY_FEE}: {sepolia.fmt_amount(weth, quoted.weth_out)} "
+        f"(floor {sepolia.fmt_amount(weth, min_weth)})",
+        f"leg 2: WETH -> USDC on fee {sepolia.SELL_FEE}: {_usdc(quoted.usdc_back)} (floor {_usdc(min_usdc)})",
+        f"expected profit to {acct.address}: {_usdc(quoted.profit)}",
+        f"gas limit {tx['gas']:,} at {tx['gasPrice'] / 1e9:.4f} gwei",
+    ]
+    if not guard.confirm(chain, plan):
+        return 1
+
+    before = sepolia.erc20_balance(w3, usdc, acct.address)
+    try:
+        receipt = guard.send_and_wait(w3, acct, tx)
+    except guard.BroadcastError as ex:
+        print(f"✗ Flash loan {ex}")
+        return 2 if ex.pending else 1
+    after = sepolia.erc20_balance(w3, usdc, acct.address)
+
+    event = contract.events.ArbitrageExecuted()
+    process = getattr(event, "process_log", None) or event.processLog
+    executed = None
+    for log in receipt["logs"]:
+        if not sepolia.same_address(log["address"], receiver):
+            continue
         try:
-            ev = receiver.events.ArbitrageExecuted().process_log(log)
-            profit = ev["args"]["profit"]
+            executed = process(log)["args"]
+            break
         except Exception:
             continue
+    if executed is None:
+        return _fail("The transaction succeeded but the receiver emitted no ArbitrageExecuted event — "
+                     "no flash loan executed. Treat this run as failed.")
 
-    print("\n✓ REAL testnet flash loan confirmed.")
-    if profit is not None:
-        print(f"  Profit: {profit/1e6:,.4f} USDC (sent to owner)")
-    print(f"  See it on-chain: https://sepolia.arbiscan.io/tx/{txh_hex}")
+    delta = after - before
+    print(f"\n  Aave loan  : {_usdc(executed['loanAmount'])} (premium {_usdc(executed['premium'])})")
+    print(f"  Profit     : {_usdc(executed['profit'])} reported by the receiver")
+    print(f"  Wallet     : +{_usdc(delta)} received")
+    if delta < executed["profit"]:
+        return _fail(f"The wallet received {_usdc(delta)}, less than the {_usdc(executed['profit'])} "
+                     "the receiver reported sweeping — investigate before trusting this deployment.")
+    print("\n✓ REAL testnet flash loan executed and verified on-chain.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

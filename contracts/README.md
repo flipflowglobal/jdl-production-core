@@ -54,7 +54,8 @@ forge create contracts/NexusFlashReceiver.sol:NexusFlashReceiver \
 ```bash
 npm install
 npm run compile
-ARB_RPC_URL=https://arb1.arbitrum.io/rpc npm run test:fork   # 7/7 mainnet-fork
+npm run test:unit                                            # 10/10 offline, no RPC needed
+ARB_RPC_URL=https://arb1.arbitrum.io/rpc npm run test:fork   # 7/7 mainnet-fork (refuses without ARB_RPC_URL)
 npm run deploy:arbitrum                                       # needs PRIVATE_KEY + addresses
 ```
 

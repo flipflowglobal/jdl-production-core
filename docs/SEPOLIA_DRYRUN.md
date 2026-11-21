@@ -3,6 +3,11 @@
 **Goal:** prove the *new, untested* code — the Gelato Relay (ERC-2771) integration — works
 end to end, **before** you ever enable `GELATO_ENABLED=1` on Arbitrum One with real funds.
 
+> **Want a real, *successful* flash loan on Sepolia instead?** That is a separate, direct
+> (non-Gelato) flow — see [Live flash-loan test (direct path)](#live-flash-loan-test-direct-path)
+> at the end of this doc. It borrows from Aave's real Sepolia Pool and completes a profitable
+> round trip through a swap venue you deploy yourself.
+
 ## Read this first — what Sepolia can and cannot validate
 
 The arbitrage swap logic is already proven on an Arbitrum **One** mainnet fork (7 example
@@ -10,8 +15,8 @@ tests + fuzz + stateful invariants). The only unproven part is the **Gelato rela
 EIP-712 request signing, Gelato accepting and forwarding the request, the contract's
 `onlyGelatoRelayERC2771` + owner gating, and the capped fee payment.
 
-Two hard facts mean **a profitable arbitrage cannot actually execute on Sepolia**, so
-"ExecSuccess on a real trade" is *not* the goal here:
+Two hard facts mean **a profitable arbitrage cannot execute against Sepolia's real DEX
+contracts**, so "ExecSuccess on a real trade" is *not* the goal of this Gelato dry-run:
 
 1. **Router ABI mismatch.** Arbitrum Sepolia only has Uniswap **SwapRouter02**
    (`0x101F443B4d1b059569D643917553c771E1b9663E`), whose `exactInputSingle` has **no
@@ -20,6 +25,10 @@ Two hard facts mean **a profitable arbitrage cannot actually execute on Sepolia*
    will revert on testnet regardless of your code.
 2. **No liquidity.** Testnet pools have little/no depth, so a round-trip can't clear a
    profit — and the contract *requires* profit (`InsufficientProfit`).
+
+(The [direct path](#live-flash-loan-test-direct-path) sidesteps both by deploying your own
+`MockV3Router`, which implements the exact ABI the receiver calls. This Gelato dry-run
+deliberately keeps the real routers, because it is testing the relay layer, not the trade.)
 
 So we validate the relay layer by **reading the Gelato task's revert reason**, not by
 getting a green trade. The logic:
@@ -58,6 +67,10 @@ Make a **separate** env file so you never mix testnet and mainnet config:
 cp ~/jdl-production-core/.env  ~/jdl/.env.sepolia   # start from your real one, then edit
 nano ~/jdl/.env.sepolia
 ```
+
+> **Replace `FLASH_CONTRACT_ADDRESS` in the copy.** It still holds your *mainnet* receiver,
+> which has no code on Sepolia. (`test_testnet_flashloan.py` refuses to run against it, but
+> other tools would happily target the wrong address.)
 
 Set exactly these (leave your real secrets, change the rest):
 
@@ -185,3 +198,67 @@ diagnostic function on the contract (`relayPing`) that exercises the exact relay
 (`onlyGelatoRelayERC2771` → owner check → `_transferRelayFeeCapped`) and pays a bounded fee
 from a pre-seeded test-token balance, with no Aave/Uniswap call. Say the word and I'll add
 it behind a PR; then step 4 becomes a clean `ExecSuccess` instead of a revert-reason read.
+
+---
+
+## Live flash-loan test (direct path)
+
+Broadcasts **real** Arbitrum Sepolia transactions with free testnet funds: a
+`NexusFlashReceiver` borrows USDC from **Aave's real Sepolia Pool**, buys WETH on one pool,
+sells it on a richer one, repays Aave plus its premium, and sweeps the profit to your wallet.
+
+The swap venue is `MockV3Router` (`contracts/contracts/testnet/`), which you deploy and seed
+yourself: Sepolia's SwapRouter02 has a different `exactInputSingle` ABI and there is no
+Balancer V2 Vault there. Your pools are priced from **Aave's own on-chain oracle**, with the
+sell pool `MOCK_SPREAD_BPS` (default 10%) richer — so this proves the contract mechanics
+on-chain, not real-market profitability (the mainnet-fork suite covers that).
+
+### Prerequisites
+
+- `~/jdl/.env` with `CHAIN_ID=421614`, an Arbitrum Sepolia `RPC_URL`, and a **test wallet's**
+  `PRIVATE_KEY` holding a little Arbitrum Sepolia ETH for gas.
+- Test USDC **and** WETH in that wallet from the Aave faucet:
+  <https://bridge-testnet.aave.com/faucet/?marketName=proto_arbitrum_sepolia_v3>
+- `jdl integrate` clean — every script below **refuses to sign** while any `.env` value
+  fails to parse (a malformed `CHAIN_ID` would otherwise fall back to mainnet).
+
+### Run it
+
+```bash
+jdl deploy mock-router                       # deploy + seed; writes TESTNET_MOCK_ROUTER to ~/jdl/.env
+jdl deploy receiver                          # receiver wired to Aave's Sepolia Pool + your router
+#   → put the printed FLASH_CONTRACT_ADDRESS in ~/jdl/.env
+python3 -m jdl_flash.test_testnet_flashloan  # one real flash loan, verified on-chain
+```
+
+Each script prints every transaction it is about to send and only broadcasts after you
+type the network name, `arbitrum-sepolia`.
+
+### What gets checked before anything is signed
+
+| Script | Verifies on-chain first |
+|---|---|
+| `deploy mock-router` | wallet balances; Aave oracle price; that the planned pools leave a profitable loan after both pool fees and Aave's **live** premium; an existing `TESTNET_MOCK_ROUTER` is a MockV3Router you own |
+| `deploy receiver` | `TESTNET_MOCK_ROUTER` is a valid address with code and both pools seeded; every constructor address has code; reads the deployed immutables back afterwards |
+| `test_testnet_flashloan` | receiver has code, is yours, borrows from Aave's Sepolia Pool, swaps through `TESTNET_MOCK_ROUTER`; Aave liquidity; the loan size against the router's own on-chain quote; sets a `minAmountOut` floor on both legs |
+
+`test_testnet_flashloan` reports success only when the receiver emitted `ArbitrageExecuted`
+**and** your wallet's USDC rose by at least the reported profit. Exit codes: `0` verified,
+`1` refused/failed/reverted, `2` sent but not confirmed in time (check the printed hash before
+re-running).
+
+### Resuming and recovering funds
+
+- If seeding stops part-way (a revert, a slow RPC), just re-run `jdl deploy mock-router`: the
+  router address is already saved, existing allowances and seeded pools are skipped, and a
+  missing pool is priced off the one that exists.
+- `jdl deploy mock-router --withdraw` returns every seeded pool's USDC and WETH to your wallet.
+
+### Optional overrides (`~/jdl/.env`)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MOCK_SPREAD_BPS` | `1000` (10%) | How much richer the sell pool is than the oracle-priced buy pool (100–5000) |
+| `MOCK_SEED_USDC_500`, `MOCK_SEED_WETH_500`, `MOCK_SEED_WETH_3000`, `MOCK_SEED_USDC_3000` | unset | Seed exact base-unit amounts instead of planning from your balances — set all four or none |
+| `TESTNET_LOAN_USDC` | unset | Fixed loan in USDC base units; unset = the profit-optimal size for the live reserves |
+| `TESTNET_SLIPPAGE_BPS` | `50` | `minAmountOut` tolerance below each leg's quote |
