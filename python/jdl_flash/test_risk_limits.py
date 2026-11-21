@@ -6,6 +6,7 @@ a temp-dir kill-switch path. No chain, no network, no sleeping.
 Run: cd python && python3 jdl_flash/test_risk_limits.py
 """
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -40,6 +41,7 @@ from jdl_flash.risk_limits import (
     OUTCOME_TRANSIENT,
     RiskGovernor,
     classify_broadcast_failure,
+    daily_cap_reached,
     loss_cap_tolerance_usd,
 )
 
@@ -732,45 +734,106 @@ def main():
     check(bound_ok,
           "the derived tolerance never exceeds its 1e-9-of-cap safety bound")
 
+    # ── the cap rule itself (pure, no ledger) ───────────────────────────────
+    check(not daily_cap_reached(0.0, 0.0, rows=0, gross_usd=0.0),
+          "a flat day never reaches even a zero cap")
+    check(daily_cap_reached(0.01, 0.0, rows=1, gross_usd=0.01),
+          "a zero cap is reached by any loss at all")
+    check(daily_cap_reached(5.0, 5.0, rows=50, gross_usd=5.0),
+          "a loss exactly at the cap reaches it")
+    check(daily_cap_reached(5.01, 5.0, rows=51, gross_usd=5.01),
+          "a loss past the cap reaches it")
+    check(not daily_cap_reached(4.99, 5.0, rows=50, gross_usd=4.99),
+          "a loss a real cent below the cap does not")
+    t = loss_cap_tolerance_usd(4.90, 4.90, rows=49, gross_usd=4.90)
+    check(not daily_cap_reached(4.90 - 2 * t, 4.90, rows=49, gross_usd=4.90),
+          "the tolerance window is tight: twice the tolerance below the cap is not reached")
+
     # ── daily-loss cap: the B5 float regression is closed at two scales ─────
-    # Non-round configured cap, where naive float accumulation sums $0.10 rows
-    # to 4.899999999999999 — short of the cap — and the old bare `loss >= cap`
-    # comparison would have let the trading continue past it.
+    # Where a float SUM lands relative to the cap depends on the SQLite the
+    # interpreter links. Before 3.43, SUM() adds rows sequentially: 49 x $0.10
+    # comes to 4.899999999999999, a few ulp short of a 4.90 cap — the shortfall
+    # a bare `loss >= cap` let a trade through. SQLite 3.43+ sums with
+    # Kahan-Babuska-Neumaier compensation and returns 4.9 there. The cap must
+    # hold under both, so each scale is proven twice: the rule against the
+    # sequential sum that motivated it (independent of the SQLite present), and
+    # the governor end to end against whatever this SQLite's SUM returns.
+    sqlite_compensates = sqlite3.sqlite_version_info >= (3, 43, 0)
+    summation = "compensated" if sqlite_compensates else "sequential"
+
+    def sequential_sum(values):
+        total = 0.0
+        for value in values:
+            total += value
+        return total
+
+    def ledger_sum_expected(values):
+        return math.fsum(values) if sqlite_compensates else sequential_sum(values)
+
+    small_rows = [0.10] * 49
+    small_seq = sequential_sum(small_rows)
+    check(small_seq < 4.90 and 4.90 - small_seq < 1e-12,
+          "sequential summation lands 49 x $0.10 a few ulp short of 4.90 (the regression input)")
+    check(not (small_seq >= 4.90),
+          "a bare `loss >= cap` would have let that trade through")
+    check(daily_cap_reached(small_seq, 4.90, rows=49, gross_usd=small_seq),
+          "the cap rule counts that shortfall as reached")
+
     clock = FakeClock()
     g = gov(clock=clock, max_daily_loss_usd=4.90, max_consecutive_failures=1_000)
-    for _ in range(49):
-        g.record_failure(gas_usd=0.10)
-    check(abs(g.daily_loss_usd() - 4.90) < 1e-6,
-          "49 x $0.10 accumulates to the non-round cap 4.90")
+    for gas in small_rows:
+        g.record_failure(gas_usd=gas)
+    small_ledger = g.daily_loss_usd()
+    check(abs(small_ledger - ledger_sum_expected(small_rows)) <= math.ulp(4.90),
+          f"the ledger matches SQLite {sqlite3.sqlite_version}'s {summation} SUM ({small_ledger!r})")
     d = g.check(10_000.0, 5.0)
     check(not d.allowed and d.code == BLOCK_DAILY_LOSS,
-          "a non-round cap blocks even when the float sum is a few ulp short")
-    check(g.daily_loss_usd() < 4.90,
-          "the ledger sum really is short of 4.90 (the regression is real)")
+          f"the governor blocks at the non-round cap on SQLite {sqlite3.sqlite_version}")
 
-    # Large configured cap: the shortfall is larger than any fixed 1e-9
-    # tolerance could ever see, so only a derived tolerance (which scales with
-    # the row count and the gross magnitude) can close the same hole.
-    clock = FakeClock()
+    # Large configured cap: here the sequential shortfall is larger than any
+    # fixed 1e-9 tolerance could see, so only a tolerance derived from the row
+    # count and the gross magnitude closes the same hole.
     per_row = 806.4516129032259  # non-representable, so it accumulates with error
-    g = gov(clock=clock, max_daily_loss_usd=250_000.0,
-            max_consecutive_failures=1_000)
-    for _ in range(310):
-        g.record_failure(gas_usd=per_row)
-    loss = g.daily_loss_usd()
-    # Assert the property, not a pasted constant. SQLite's summation order and
-    # any platform's libm are free to change the last ulp of this float, and a
-    # test that hardcodes 1.7462298274040222e-09 would then fail on a correct
-    # implementation. The property that matters is the one the next two checks
-    # depend on: the shortfall is comfortably above 1e-9 (so no fixed tolerance
-    # could have caught it) and comfortably below 1e-6 (so the derived one does).
-    check(1e-9 < (250_000.0 - loss) < 1e-6,
-          "a large float sum lands short of its cap by more than 1e-9")
+    large_rows = [per_row] * 310
+    large_seq = sequential_sum(large_rows)
+    check(1e-9 < 250_000.0 - large_seq < 1e-6,
+          "sequential summation lands 310 such rows short of a 250,000 cap by more than 1e-9")
+    check(not (large_seq >= 250_000.0 - 1e-9),
+          "a fixed 1e-9 tolerance would have let that trade through (proven)")
+    check(daily_cap_reached(large_seq, 250_000.0, rows=310, gross_usd=large_seq),
+          "the derived tolerance counts it as reached")
+
+    clock = FakeClock()
+    g = gov(clock=clock, max_daily_loss_usd=250_000.0, max_consecutive_failures=1_000)
+    for gas in large_rows:
+        g.record_failure(gas_usd=gas)
+    large_ledger = g.daily_loss_usd()
+    check(abs(large_ledger - ledger_sum_expected(large_rows)) <= math.ulp(250_000.0),
+          f"the ledger matches SQLite {sqlite3.sqlite_version}'s {summation} SUM ({large_ledger!r})")
     d = g.check(10_000.0, 5.0)
     check(not d.allowed and d.code == BLOCK_DAILY_LOSS,
-          "the large-cap case is blocked by the derived tolerance")
-    check(not (loss >= 250_000.0 - 1e-9),
-          "a fixed 1e-9 tolerance would have let that trade through (proven)")
+          f"the governor blocks at the large cap on SQLite {sqlite3.sqlite_version}")
+
+    # End to end through the tolerance path on EVERY SQLite: rows whose exact
+    # sum is two ulp below the cap. Multiples of 0.125 are exact in binary, so
+    # the head sums to exactly 4.0 under any algorithm, and the tail is exact
+    # by Sterbenz's lemma — sequential and compensated SUM both return the
+    # target exactly, and neither can round it up to the cap.
+    cap = 4.90
+    target = math.nextafter(math.nextafter(cap, 0.0), 0.0)
+    rows = [0.125] * 32 + [target - 4.0]
+    check(sequential_sum(rows) == target and math.fsum(rows) == target,
+          "the constructed rows sum to exactly two ulp below the cap under either summation")
+    clock = FakeClock()
+    g = gov(clock=clock, max_daily_loss_usd=cap, max_consecutive_failures=1_000)
+    for gas in rows:
+        g.record_failure(gas_usd=gas)
+    loss = g.daily_loss_usd()
+    check(loss == target and loss < cap,
+          f"the ledger lands {cap - loss:.2e} short of the cap on SQLite {sqlite3.sqlite_version}")
+    d = g.check(10_000.0, 5.0)
+    check(not d.allowed and d.code == BLOCK_DAILY_LOSS,
+          "the governor's derived tolerance blocks it end to end, whatever SUM() does")
 
     # ── the harness must not silence the process ────────────────────────────
     # This file silences risk_limits' own logger so the Results stay clean. It

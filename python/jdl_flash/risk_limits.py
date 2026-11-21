@@ -52,10 +52,15 @@ Two things this module is deliberately careful about
 **The daily cap compares with a derived float tolerance.** The day's loss is a
 float64 ``SUM`` over N rows, so it is only known to within that accumulation's
 rounding error (~N * M * DBL_EPSILON for a cap of magnitude M) and the cap
-comparison has to allow for it. A bare ``loss >= cap`` therefore lets a trade
-through whenever the sum lands a few ulp short — which is not a rare
-astronomical event, it is what 50 rows of $0.10 actually do: they sum to
-4.999999999999998, not 5.0. See ``loss_cap_tolerance_usd`` for the derivation.
+comparison has to allow for it. How large that error is depends on the SQLite
+the interpreter links against. Before 3.43, ``SUM`` adds rows sequentially and
+50 rows of $0.10 come to 4.999999999999998, not 5.0, so a bare
+``loss >= cap`` lets a trade through a few ulp short of the cap. SQLite 3.43+
+uses Kahan-Babuska-Neumaier compensated summation and gets 5.0 there, but that
+is still float arithmetic (accurate to about an ulp, not exact), and Termux,
+older Ubuntu and python.org builds each ship different SQLite versions — so
+the cap must hold under either. ``daily_cap_reached`` is the rule;
+``loss_cap_tolerance_usd`` derives its tolerance.
 
 **A failed broadcast is not a skip.** When ``send()`` returns ``None`` the
 engine cannot currently tell "the pre-flight simulation said this would revert"
@@ -88,6 +93,7 @@ __all__ = [
     "BroadcastFailureKind",
     "classify_broadcast_failure",
     "loss_cap_tolerance_usd",
+    "daily_cap_reached",
     "HARD_BROADCAST_FAILURES",
     "BENIGN_BROADCAST_FAILURES",
     "ALLOW",
@@ -234,6 +240,29 @@ def loss_cap_tolerance_usd(
     #   wrong in. If turnover ever grows enough for the clamp to bind routinely,
     #   the fix is to re-derive the bound for that scale, not to widen the clamp.
     return min(derived, _LOSS_TOLERANCE_MAX_RELATIVE * cap)
+
+
+def daily_cap_reached(
+    loss_usd: float,
+    cap_usd: float,
+    rows: int,
+    gross_usd: float,
+) -> bool:
+    """The daily-loss cap decision, as a pure function of the day's ledger.
+
+    True once ``loss_usd`` has reached ``cap_usd``, where landing within the
+    ledger's float tolerance below the cap counts as reached (see
+    ``loss_cap_tolerance_usd``). The tolerance is subtracted from the cap
+    rather than added to the loss so the comparison stays inclusive at the cap.
+
+    A loss of zero never reaches the cap: with a cap of 0 ("stop the moment I
+    am down at all") a bare ``>=`` would otherwise block a fresh, flat day
+    where nothing has happened yet.
+    """
+    if loss_usd <= 0.0:
+        return False
+    tolerance = loss_cap_tolerance_usd(loss_usd, cap_usd, rows, gross_usd)
+    return loss_usd >= cap_usd - tolerance
 
 
 @dataclass(frozen=True)
@@ -955,18 +984,10 @@ class RiskGovernor:
 
         ledger = self._day_ledger(_utc_day(self.clock()))
         loss = max(0.0, -ledger.net_usd)
-        # `loss > 0` guard: with a cap of 0 ("stop the moment I'm down at all"),
-        # a bare `>=` would block a fresh, flat day where nothing has happened yet.
-        #
-        # The tolerance is subtracted from the cap rather than added to the loss
-        # so the comparison stays inclusive at the cap: reaching the cap blocks,
-        # and so does landing a few ulp short of it — which is not a theoretical
-        # concern but what the ledger actually produces, since 50 rows of $0.10
-        # sum to 4.999999999999998 and never to 5.0.
-        tolerance = loss_cap_tolerance_usd(
-            loss, self.max_daily_loss_usd, ledger.rows, ledger.gross_usd
-        )
-        if loss > 0.0 and loss >= self.max_daily_loss_usd - tolerance:
+        # Reaching the cap blocks, and so does landing a few ulp short of it —
+        # what a sequentially summing SQLite (< 3.43) produces for 50 rows of
+        # $0.10. Row count and gross come from the same query as the loss.
+        if daily_cap_reached(loss, self.max_daily_loss_usd, ledger.rows, ledger.gross_usd):
             return RiskDecision(
                 False,
                 BLOCK_DAILY_LOSS,
