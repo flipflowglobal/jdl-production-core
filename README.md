@@ -53,7 +53,7 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │   · ArbitrageLib.sol — SwapStep + helpers          │
 │   · FlashZeroGas.sol — zero-upfront-gas variant    │
 │   · ProfitPaymaster.sol — EIP-4337 paymaster       │
-│   compiles 20 files · mainnet-fork tested 7/7      │
+│   26 files · offline 10/10 · mainnet-fork 7/7      │
 ├──────────────────────────────────────────────────┤
 │   revenue_system/  —  on-chain revenue tracking    │
 │   python/flash_supervisor.py — auto-restart daemon │
@@ -203,7 +203,8 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 |---------|--------------|
 | `npm run compile` | `hardhat compile` (solc 0.8.20) |
 | `npm test` | `hardhat test` |
-| `npm run test:fork` | Run `test/fork-flash.test.js` against a mainnet fork (7/7) |
+| `npm run test:unit` | Offline contract suite — receiver profitable path + testnet mocks (10/10, no RPC) |
+| `npm run test:fork` | Run `test/fork-flash.test.js` against a mainnet fork (7/7) — refuses to run without `ARB_RPC_URL` |
 | `npm run deploy:lib:arbitrum` | Deploy `ArbitrageLib` to Arbitrum |
 | `npm run deploy:lib:ethereum` | Deploy `ArbitrageLib` to Ethereum |
 | `npm run deploy:arbitrum` | Deploy the flash receiver to Arbitrum |
@@ -315,7 +316,8 @@ malformed values; see `config.py`.
 | Risk governor | `python3 jdl_flash/test_risk_limits.py` | 77/77 |
 | Python (everything — same as CI) | `jdl test` | all suites |
 | Contracts (Foundry) | `forge test` | 7/7 fork |
-| Contracts (Hardhat) | `npm run test:fork` | 7/7 fork |
+| Contracts (Hardhat, offline) | `npm run test:unit` | 10/10 |
+| Contracts (Hardhat, fork) | `ARB_RPC_URL=… npm run test:fork` | 7/7 fork |
 
 On glibc platforms (UserLAnd / Ubuntu / WSL / macOS) `scripts/run-all-tests.sh` runs every
 suite in one shot — see [`docs/USERLAND.md`](docs/USERLAND.md). On Termux only the Python

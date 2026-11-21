@@ -28,6 +28,14 @@ describe("NexusFlashReceiver — Arbitrum mainnet fork", function () {
   let receiver, owner, other;
 
   before(async function () {
+    // hardhat.config.js only forks the `hardhat` network when ARB_RPC_URL is
+    // explicitly set (npm run test:fork / scripts/run-all-tests.sh's own
+    // contract). Skip cleanly rather than fail confusingly against a plain,
+    // unforked local chain when someone runs the full `npx hardhat test`
+    // without it.
+    if (!process.env.ARB_RPC_URL) {
+      this.skip();
+    }
     [owner, other] = await ethers.getSigners();
     const Factory = await ethers.getContractFactory("NexusFlashReceiver");
     // Constructor takes an explicit owner first; the deploying signer owns it here.

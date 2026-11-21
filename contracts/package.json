@@ -14,7 +14,8 @@
   "scripts": {
     "compile": "npx hardhat compile",
     "test": "npx hardhat test",
-    "test:fork": "npx hardhat test test/fork-flash.test.js",
+    "test:unit": "npx hardhat test test/testnet-mock-flash.test.js",
+    "test:fork": "node scripts/require-env.js ARB_RPC_URL && npx hardhat test test/fork-flash.test.js",
     "deploy:lib:arbitrum": "npx hardhat run scripts/deploy-arb-lib.js --network arbitrum",
     "deploy:lib:ethereum": "npx hardhat run scripts/deploy-arb-lib.js --network ethereum",
     "deploy:arbitrum": "npx hardhat run scripts/deploy-flash-receiver.js --network arbitrum",
@@ -34,6 +35,7 @@
   "overrides": {
     "adm-zip": ">=0.6.0",
     "cookie": ">=0.7.0",
+    "js-yaml": ">=4.3.2",
     "serialize-javascript": ">=7.0.5",
     "tmp": ">=0.2.6",
     "undici": ">=6.27.0 <7",

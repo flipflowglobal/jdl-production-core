@@ -99,16 +99,23 @@ jobs:
       - name: Compile contracts (Hardhat + solc 0.8.20)
         working-directory: contracts
         run: npm run compile
+      # Offline contract tests: the receiver's profitable path end to end
+      # (borrow → swap → swap → repay → profit swept to owner) plus every
+      # MockV3Router/MockAavePool behavior the Sepolia tooling relies on. No
+      # network, no RPC, no flakiness — so this gates.
+      - name: Offline contract tests (gating)
+        working-directory: contracts
+        run: npm run test:unit
       # Mainnet-fork tests against Arbitrum One. These exercise the real
       # crypto-moving path (Aave flashLoanSimple → Uniswap swaps →
-      # profit-or-revert) with no broadcast and no real funds. Kept
-      # non-gating at the step level because it forks from a public RPC
-      # (ARB_RPC_URL secret if set, else arb1.arbitrum.io) which can rate-limit;
-      # the compile step above is what gates. Uses the same command a
-      # developer runs locally.
+      # profit-or-revert) with no broadcast and no real funds. Non-gating at the
+      # step level because the fork RPC can rate-limit. ARB_RPC_URL falls back
+      # to the public node when the secret is unset — always the case on
+      # Dependabot and fork PRs — because hardhat.config.js only forks when it
+      # is set and test:fork refuses to run without it.
       - name: Mainnet-fork tests (advisory — depends on a public RPC)
         working-directory: contracts
         continue-on-error: true
         env:
-          ARB_RPC_URL: ${{ secrets.ARB_RPC_URL }}
-        run: npm test
+          ARB_RPC_URL: ${{ secrets.ARB_RPC_URL || 'https://arb1.arbitrum.io/rpc' }}
+        run: npm run test:fork

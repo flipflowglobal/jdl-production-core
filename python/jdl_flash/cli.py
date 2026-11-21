@@ -41,6 +41,8 @@ _PACKAGED_TESTS = [
     "test_env_autowire.py",
     "test_platform_detect.py",
     "test_integrate.py",
+    "test_broadcast_guard.py",
+    "test_sepolia.py",
     "test_cli.py",
     # The database-guard suite. Listed so `jdl test` (and therefore CI, which
     # runs exactly this list) actually executes it: it was missing here, which
@@ -118,12 +120,19 @@ def cmd_supervisor(args: argparse.Namespace) -> int:
 
 
 def cmd_deploy(args: argparse.Namespace) -> int:
+    withdraw = getattr(args, "withdraw", False)
+    if withdraw and args.target != "mock-router":
+        print("✗ --withdraw only applies to `jdl deploy mock-router`.")
+        return 2
+    if args.target == "mock-router":
+        from jdl_flash.deploy_mock_router import main as mock_main
+        return mock_main(["--withdraw"] if withdraw else [])
     if args.target == "receiver":
         from jdl_flash.deploy_receiver import main as deploy_main
     else:
         from jdl_flash.deploy_gelato import main as deploy_main
-    deploy_main()
-    return 0
+    rc = deploy_main()
+    return rc if isinstance(rc, int) else 0
 
 
 # Module-level so tests can monkeypatch it to a fake instead of touching real
@@ -438,7 +447,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_super.set_defaults(func=cmd_supervisor)
 
     p_deploy = sub.add_parser("deploy", help="deploy a contract")
-    p_deploy.add_argument("target", choices=["receiver", "gelato"], help="which deploy script to run")
+    p_deploy.add_argument("target", choices=["receiver", "gelato", "mock-router"], help="which deploy script to run")
+    p_deploy.add_argument("--withdraw", action="store_true",
+                          help="mock-router only: return every seeded pool's test tokens to the wallet")
     p_deploy.set_defaults(func=cmd_deploy)
 
     sub.add_parser("status", help="one-shot snapshot: daemon liveness, execution count, revenue").set_defaults(

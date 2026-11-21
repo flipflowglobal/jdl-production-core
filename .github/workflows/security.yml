@@ -175,6 +175,6 @@ jobs:
         #     safer balance-delta pattern (documented in the ICurvePool interface).
         run: |
           slither . --compile-force-framework hardhat \
-            --filter-paths "FlashZeroGas.sol|ProfitPaymaster.sol|lib/|node_modules/" \
+            --filter-paths "FlashZeroGas.sol|ProfitPaymaster.sol|lib/|node_modules/|testnet/" \
             --exclude-informational \
             --exclude divide-before-multiply,calls-loop,timestamp,unused-return
