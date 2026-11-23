@@ -1,6 +1,6 @@
 # Termux Quick-Start Guide
 
-Zero errors, zero ETH in wallet, works on Android mobile data.
+Runs on Android over mobile data. Scanning needs no ETH; trading needs either ETH for gas or the gasless Gelato route.
 
 > Want the long-form, step-by-step version with explanations, verification, and
 > per-step troubleshooting? See [`docs/TERMUX_WALKTHROUGH.md`](docs/TERMUX_WALKTHROUGH.md).
@@ -95,29 +95,33 @@ bash scripts/security-audit.sh
 ## Menu options
 | Key | Action |
 |-----|--------|
-| `[1]` | Start automation engine |
-| `[2]` | Scan for opportunities |
-| `[3]` | Gas strategy status |
-| `[4]` | Revenue log |
-| `[5]` | Algorithm dashboard |
+| `[1]` | Start the automation loop (quote → risk gate → simulate → execute) |
+| `[2]` | Scan now — best live round trip |
+| `[3]` | Execution route — DIRECT/GELATO, can it sign now, trades per route |
+| `[4]` | Revenue log — confirmed trades |
+| `[5]` | Live edge table — every fee-tier pair quoted now, losses included |
 | `[6]` | System status |
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
-| `[9]` | Discover flash loan protocols (live on-chain) |
+| `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
 | `[0]` | Exit |
 
-## Zero-wallet-funding explained
+The full menu (`[c]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
+[`README_FLASH.md`](README_FLASH.md#run).
 
-The engine borrows from already-deployed protocols:
-- **Balancer V2** (`0xBA12...2C8`) — **0% fee**, best source
-- **Aave V3** (`0x794a...4aD`) — 0.09% fee
-- **Radiant Capital** (`0xF4B1...9E1`) — 0.09% fee
+## What you need to trade
 
-Gas is paid by:
-1. **Gelato Free Relay** — Gelato sponsors gas, deducts from output token
-2. **Flashbots PEG** — builder fee embedded in flash callback, `gasPrice=0`
+Scanning needs no funds: it only reads quotes (`eth_call`). Trading needs:
 
-Your wallet needs **zero ETH** to start scanning. To execute live trades, set `FLASH_CONTRACT_ADDRESS` after deploying `FlashZeroGas.sol`.
+- **A receiver you own.** `jdl deploy receiver` deploys `NexusFlashReceiver`; set
+  `FLASH_CONTRACT_ADDRESS` to the address it prints. It borrows from **Aave V3**
+  (`flashLoanSimple`, 0.05% premium) — the loan is repaid in the same transaction,
+  so no capital is needed for the loan itself.
+- **Gas, one of two ways.** `DIRECT` (default): the wallet pays in ETH and must hold
+  at least `MIN_GAS_ETH`. `GELATO_ENABLED=1`: Gelato pays and is reimbursed from each
+  trade's profit, so the wallet needs no ETH.
+
+Rehearse the whole path on Arbitrum Sepolia first: [`docs/SEPOLIA_DRYRUN.md`](docs/SEPOLIA_DRYRUN.md).
 
 ## Troubleshooting
 

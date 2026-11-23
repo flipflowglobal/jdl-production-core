@@ -51,7 +51,7 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │   contracts/  —  Solidity (Foundry + Hardhat)      │
 │   · NexusFlashReceiver.sol — Aave V3 flash loan    │
 │   · ArbitrageLib.sol — SwapStep + helpers          │
-│   · FlashZeroGas.sol — zero-upfront-gas variant    │
+│   · FlashZeroGas.sol — unwired, never deployed     │
 │   · ProfitPaymaster.sol — EIP-4337 paymaster       │
 │   26 files · offline 10/10 · mainnet-fork 7/7      │
 ├──────────────────────────────────────────────────┤
@@ -141,8 +141,14 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl pro` | Launch the advanced 8-module integrator (same as `flashpro`) |
 | `jdl swarm` | Run the always-on parallel scanner in the foreground (unattended, no menu) |
 | `jdl supervisor [engine\|swarm]` | Run a target under the auto-restart supervisor (default: engine) |
-| `jdl deploy receiver` | Deploy `NexusFlashReceiver.sol` |
-| `jdl deploy gelato` | Deploy the Gelato relay integration |
+| `jdl wallet new` | Create the owner key on this device; prints only the address (`--replace` backs up first) |
+| `jdl wallet address` | Show the address of the key in `~/jdl/.env` |
+| `jdl deploy receiver` | Deploy `NexusFlashReceiver.sol` (wallet pays gas) |
+| `jdl deploy gelato` | Deploy it gaslessly via Gelato 1Balance |
+| `jdl deploy mock-router [--withdraw]` | Arbitrum Sepolia: deploy/seed (or drain) the test swap router |
+| `jdl testnet-flash` | Arbitrum Sepolia: one real flash loan through your receiver, verified on-chain |
+| `jdl ready` | Go-live checklist — every precondition for live trading, with what's missing |
+| `jdl connectivity` | Prove each runtime reaches the chain and is on the right chain id |
 | `jdl status` | One-shot snapshot: daemon liveness, execution count, revenue |
 | `jdl show flashloans [--interval N] [--once]` | Stream live activity/logs (`--once` for a single snapshot) |
 | `jdl integrate [--watch] [--interval N]` | Verify wiring: `.env`, RPC, contract, daemon (`--watch` loops) |
@@ -173,7 +179,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 
 | Command | What it does |
 |---------|--------------|
-| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (79/79) |
+| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (83/83) |
 | `python3 -m jdl_flash.test_swarm_runtime` | Swarm runtime suite |
 | `python3 -m jdl_flash.test_bot_swarm` | Bot swarm suite |
 | `python3 -m jdl_flash.test_wallet_lanes` | Wallet-lanes suite |
@@ -310,9 +316,9 @@ malformed values; see `config.py`.
 | Suite | Command | Result |
 |-------|---------|--------|
 | **Full suite (all languages, mirrors CI)** | `bash scripts/run-all-tests.sh` | python + rust + node + solidity |
-| Python engine | `python3 -m jdl_flash.test_flash_engine` | 79/79 |
+| Python engine | `python3 -m jdl_flash.test_flash_engine` | 83/83 |
 | Config readers | `python3 jdl_flash/test_config.py` | 62/62 |
-| Risk governor | `python3 jdl_flash/test_risk_limits.py` | 77/77 |
+| Risk governor | `python3 jdl_flash/test_risk_limits.py` | 224/224 |
 | Python (everything — same as CI) | `jdl test` | all suites |
 | Contracts (Foundry) | `forge test` | 7/7 fork |
 | Contracts (Hardhat, offline) | `npm run test:unit` | 10/10 |
