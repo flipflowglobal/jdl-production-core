@@ -69,9 +69,9 @@ flashloan = "jdl_flash.flash_loan_engine:_run"
 flashpro  = "jdl_flash.flash_pro:main"
 jdl       = "jdl_flash.cli:main"
 
-# The top-level scripts trading_core.py and flash_supervisor.py are standalone
-# entrypoints shipped/launched via setup.sh — they are intentionally NOT
-# packaged here (they live at python/ root, outside the importable packages below).
+# The top-level script flash_supervisor.py is a standalone entrypoint
+# launched via `jdl supervisor` / setup.sh — it is intentionally NOT packaged
+# here (it lives at python/ root, outside the importable packages below).
 [tool.pytest.ini_options]
 # asyncio_mode = "auto" makes pytest execute `async def test_*` functions on a
 # managed event loop instead of collecting them as unrun coroutines.

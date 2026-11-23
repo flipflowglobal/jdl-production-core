@@ -119,6 +119,13 @@ def cmd_supervisor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_testnet_flash(_args: argparse.Namespace) -> int:
+    """`jdl testnet-flash` — broadcast one real flash loan on Arbitrum Sepolia
+    through your receiver and seeded MockV3Router, and verify it on-chain."""
+    from jdl_flash.test_testnet_flashloan import main as flash_main
+    return flash_main()
+
+
 def cmd_deploy(args: argparse.Namespace) -> int:
     withdraw = getattr(args, "withdraw", False)
     if withdraw and args.target != "mock-router":
@@ -301,7 +308,7 @@ def _print_risk_status() -> None:
     try:
         from jdl_flash import flash_loan_engine as engine
 
-        for line in engine.CONFIG_ISSUES:
+        for line in engine.validate_env_config():
             print(f"  ⚠ config:          {line}")
 
         risk = engine.build_risk_governor().status()
@@ -462,6 +469,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_deploy.add_argument("--withdraw", action="store_true",
                           help="mock-router only: return every seeded pool's test tokens to the wallet")
     p_deploy.set_defaults(func=cmd_deploy)
+
+    sub.add_parser(
+        "testnet-flash",
+        help="Arbitrum Sepolia: broadcast one real flash loan through your receiver and verify it",
+    ).set_defaults(func=cmd_testnet_flash)
 
     sub.add_parser("status", help="one-shot snapshot: daemon liveness, execution count, revenue").set_defaults(
         func=cmd_status

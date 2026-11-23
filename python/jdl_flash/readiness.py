@@ -508,31 +508,32 @@ def _check_gas_observation(engine: Any, w3: Optional[Any]) -> Check:
     )
 
 
-def _check_sim_policy(engine: Any) -> Check:
-    """On mainnet, simulation must be impossible.
+def _check_scan_routes(engine: Any) -> Check:
+    """The daemon has live routes to scan on this chain.
 
-    This is the invariant the whole revenue claim rests on: a reported profit
-    that came from ``random.gauss`` is not a profit.
+    Its quote routes are Arbitrum One pools (QuoterV2, native USDC, WETH). On
+    Arbitrum Sepolia those addresses hold no code, so a "ready" daemon there
+    would scan nothing forever while looking healthy. Nothing is simulated in
+    their place on any chain — the engine has no simulated scanner.
     """
-    allow_sim = bool(getattr(engine, "ALLOW_SIM", False))
-    is_testnet = bool(getattr(engine, "IS_TESTNET", False))
-    if allow_sim and not is_testnet:
+    chain_id = int(getattr(engine, "CHAIN_ID", 0))
+    if chain_id == 42161:
         return Check(
-            "sim_policy", "Real-data-only on mainnet", False, True,
-            "ALLOW_SIM is enabled off-testnet, so simulated opportunities "
-            "would be treated as tradeable",
-            "set CHAIN_ID=421614 to use simulated paths deliberately on "
-            "Arbitrum Sepolia; mainnet forces real quotes",
+            "scan_routes", "Live scan routes on this chain", True, True,
+            "Arbitrum One: Uniswap V3 QuoterV2 across 8 fee-tier pairs, live quotes only",
         )
-    if allow_sim:
+    if chain_id == 421614:
         return Check(
-            "sim_policy", "Real-data-only on mainnet", True, True,
-            "Arbitrum Sepolia: simulation permitted by design (no real money)",
+            "scan_routes", "Live scan routes on this chain", False, True,
+            "Arbitrum Sepolia: the scan routes are Arbitrum One pools and hold no code "
+            "here, so the daemon would scan nothing",
+            "run a real Sepolia flash loan with `jdl testnet-flash` "
+            "(docs/SEPOLIA_DRYRUN.md); switch CHAIN_ID=42161 to run the daemon",
         )
     return Check(
-        "sim_policy", "Real-data-only on mainnet", True, True,
-        f"{_chain_label(int(getattr(engine, 'CHAIN_ID', 0)))} forces live "
-        f"on-chain quotes (USE_REAL_QUOTES={getattr(engine, 'USE_REAL_QUOTES', None)})",
+        "scan_routes", "Live scan routes on this chain", False, True,
+        f"chain {chain_id} has no scan routes in this engine",
+        "set CHAIN_ID=42161 (Arbitrum One)",
     )
 
 
@@ -616,7 +617,7 @@ def assess_readiness(
         _check_funding,
         _check_live_exec,
         _check_profit_floor,
-        _check_sim_policy,
+        _check_scan_routes,
         _check_gas_observation,
     )
 

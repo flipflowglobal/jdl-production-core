@@ -945,8 +945,9 @@ class RiskGovernor:
             return RiskDecision(
                 False,
                 BLOCK_CONFIG,
-                "configuration has unparseable values — refusing to execute on a "
-                "config the engine could not fully read (run `jdl integrate` to see them)",
+                "configuration has unparseable values or an unsupported CHAIN_ID — "
+                "refusing to execute on a config the engine could not fully read or "
+                "does not trade on (`jdl status` lists them)",
             )
 
         if self.halted():

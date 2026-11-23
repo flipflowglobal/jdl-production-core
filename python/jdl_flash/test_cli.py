@@ -65,6 +65,7 @@ def main():
         "install": cli.cmd_setup,
         "update": cli.cmd_update,
         "integrate": cli.cmd_integrate,
+        "testnet-flash": cli.cmd_testnet_flash,
     }
     for name, expected_func in routing.items():
         args = parser.parse_args([name])
@@ -116,6 +117,15 @@ def main():
     check(args.target == "mock-router" and args.withdraw is False, "'deploy mock-router' routes correctly")
     args = parser.parse_args(["deploy", "mock-router", "--withdraw"])
     check(args.target == "mock-router" and args.withdraw is True, "'deploy mock-router --withdraw' sets withdraw")
+
+    import jdl_flash.test_testnet_flashloan as ttf
+    real_flash_main = ttf.main
+    try:
+        ttf.main = lambda: 2
+        check(cli.cmd_testnet_flash(SimpleNamespace()) == 2,
+              "cmd_testnet_flash runs the Sepolia flash-loan test and returns its exit code")
+    finally:
+        ttf.main = real_flash_main
 
     import jdl_flash.deploy_mock_router as dmr
     real_mock_main, seen = dmr.main, []

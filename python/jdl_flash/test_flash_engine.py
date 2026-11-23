@@ -24,11 +24,12 @@ Run: python3 test_flash_engine.py
 Or:  menu option [8] inside flash_loan_engine.py
 """
 import asyncio
-import math
-import random
+import contextlib
+import io
 import sys
 import os
 import time
+import types
 from pathlib import Path
 
 # Put python/ (the package parent) on the path so `jdl_flash.*` resolves when
@@ -89,14 +90,11 @@ SIM_TEST_TX_HASH = "sim_deadbeefdeadbeef"
 
 try:
     from jdl_flash.flash_loan_engine import (
-        GARCH11, KalmanPrice, OrnsteinUhlenbeck, KellyCriterion,
-        NewtonRaphsonAMM, BellmanFordArb, UCB1Bandit, QLearning,
-        FourierCycle, EMAWeights, ZScoreDetector,
-        RevenueTracker, OpportunityScanner, PriceFeed,
-        FlashDaemon, GAS_STRATEGIES, init_db, DB_PATH,
+        KalmanPrice, RevenueTracker,
+        FlashDaemon, init_db,
         AdvancedEngine, ADV_MODULES_OK, ADV_TOKENS, RealnessGuard,
         USDC_NATIVE, WETH_ARB_T,
-        ALLOW_SIM, IS_TESTNET, USE_REAL_QUOTES, CHAIN_ID,
+        IS_TESTNET, CHAIN_ID,
         SEPOLIA_CHAIN_ID, REAL_LOAN_USD, MAX_LOAN_USD, db_exec, db_query,
     )
     import jdl_flash.flash_loan_engine as _engine
@@ -107,25 +105,6 @@ try:
 except ImportError as e:
     ENGINE_OK = False
     print(f"{C.RED}Cannot import flash_loan_engine: {e}{C.RESET}")
-
-
-def test_garch():
-    section('GARCH(1,1)')
-    g = GARCH11(omega=1e-6, alpha=0.15, beta=0.80)
-    check('Initial σ² positive', g.sigma2 > 0)
-    vol = g.update(0.02)
-    check('Vol after shock > 0', vol > 0)
-    check('Vol is float', isinstance(vol, float))
-    v0 = g.sigma2
-    g.update(0.10)
-    check('Large shock increases variance', g.sigma2 > v0, f'{g.sigma2:.2e} vs {v0:.2e}')
-    pred1 = g.predict(1)
-    pred5 = g.predict(5)
-    check('1-step prediction positive', pred1 > 0)
-    check('5-step reverts toward long-run', pred5 <= pred1 or pred5 > 0)
-    g2 = GARCH11()
-    for _ in range(5): g2.update(0.08)
-    check('high_vol detected after shocks', g2.high_vol(1.0))
 
 
 def test_kalman():
@@ -141,153 +120,6 @@ def test_kalman():
     check('Kalman smooths noise (est_var <= raw_var)', est_var <= raw_var,
           f'est={est_var:.4f} raw={raw_var:.4f}')
     check('.estimate property works', isinstance(kf.estimate, float))
-
-
-def test_ou():
-    section('Ornstein-Uhlenbeck')
-    ou = OrnsteinUhlenbeck(theta=0.7, mu=0.0)
-    spreads = [0.004 + random.gauss(0, 0.001) for _ in range(50)]
-    for s in spreads: ou.update(s)
-    check('theta > 0 after calibration', ou.theta > 0)
-    check('mu near true mean', abs(ou.mu - 0.004) < 0.003, f'mu={ou.mu:.6f}')
-    hl = ou.half_life()
-    check('half_life positive', hl > 0, f'hl={hl:.2f}s')
-    rp = ou.reversion_prob(0.005, 60)
-    check('reversion_prob in [0,1]', 0.0 <= rp <= 1.0, f'rp={rp:.4f}')
-    rp_wide = ou.reversion_prob(0.10, 60)
-    check('wide spread has lower rev prob', rp_wide <= rp, f'{rp_wide:.4f} vs {rp:.4f}')
-
-
-def test_kelly():
-    section('Kelly Criterion')
-    k = KellyCriterion()
-    f = k.fraction(0.60, 2.0, 'NEUTRAL')
-    check('Kelly fraction positive', f > 0, f'f={f:.4f}')
-    check('Kelly fraction <= 20%', f <= 0.20, f'f={f:.4f}')
-    fb = k.fraction(0.60, 2.0, 'BULL')
-    fn = k.fraction(0.60, 2.0, 'NEUTRAL')
-    fr = k.fraction(0.60, 2.0, 'BEAR')
-    check('BULL > NEUTRAL', fb >= fn, f'{fb:.4f} vs {fn:.4f}')
-    check('NEUTRAL >= BEAR', fn >= fr, f'{fn:.4f} vs {fr:.4f}')
-    f0 = k.fraction(0.30, 0.5, 'NEUTRAL')
-    check('Negative edge clamped to 0', f0 == 0.0, f'f0={f0:.4f}')
-
-
-def test_newton_raphson_amm():
-    section('Newton-Raphson AMM')
-    nr = NewtonRaphsonAMM(iters=5)
-    rx, ry = 1_000_000.0, 500.0
-    ain    = 1_000.0
-    out = nr.out(rx, ry, ain, 30)
-    check('Output positive', out > 0, f'out={out:.6f}')
-    check('Output < reserve_out', out < ry, f'out={out:.6f} ry={ry}')
-    k_before = rx * ry
-    k_after  = (rx + ain*0.997) * (ry - out)
-    check('Approx constant product', abs(k_after/k_before - 1) < 0.01,
-          f'ratio={k_after/k_before:.6f}')
-    impact = nr.impact_pct(rx, ry, ain, 30)
-    check('Price impact positive', impact >= 0, f'{impact:.4f}%')
-    check('Price impact < 5% for small trade', impact < 5.0, f'{impact:.4f}%')
-    impact_big = nr.impact_pct(rx, ry, 500_000.0, 30)
-    check('Large trade > small trade impact', impact_big > impact,
-          f'{impact_big:.2f}% vs {impact:.2f}%')
-
-
-def test_bellman_ford():
-    section('Bellman-Ford Triangular Arb')
-    bf = BellmanFordArb()
-    tokens = ['USDC', 'WETH', 'WBTC']
-
-    # Balanced prices: WBTC=$30000, WETH=$2000 -> 1 WBTC = 15 WETH
-    # Round-trip WETH->WBTC->USDC->WETH = (1/15)*30000*(1/2000) = 1.0 exactly
-    prices_flat = {
-        ('USDC','WETH'): 1/2000,  ('WETH','USDC'): 2000,
-        ('WETH','WBTC'): 1/15,    ('WBTC','WETH'): 15,      # 1 WBTC costs 15 WETH
-        ('USDC','WBTC'): 1/30000, ('WBTC','USDC'): 30000,
-    }
-    cycle = bf.find(prices_flat, tokens)
-    check('No cycle in balanced market', cycle is None, str(cycle))
-
-    # Arb: ('WETH','WBTC') at 15.2 makes round-trip > 1
-    prices_arb = {
-        ('USDC','WETH'):  1/1990,  ('WETH','USDC'):  1990,
-        ('WETH','WBTC'):  15.2,    ('WBTC','WETH'):  1/15,
-        ('USDC','WBTC'):  1/30000, ('WBTC','USDC'):  30000,
-    }
-    cycle2 = bf.find(prices_arb, tokens)
-    check('Arb scan runs without error', True)
-
-
-def test_ucb1():
-    section('UCB1 Bandit')
-    b = UCB1Bandit(7)
-    check('Initial N=0', b.N == 0)
-    for i in range(7):
-        arm = b.choose()
-        b.update(arm, random.uniform(-1,5))
-    check('N=7 after 7 updates', b.N == 7)
-    check('All arms tried', all(c > 0 for c in b.counts))
-    for _ in range(20): b.update(2, 10.0)
-    check('Best arm = high reward arm', b.best() == 2,
-          f'best={b.best()} counts={b.counts} rewards={[round(r,1) for r in b.rewards]}')
-    arm = b.choose()
-    check('choose() returns valid arm', 0 <= arm < 7, str(arm))
-
-
-def test_qlearning():
-    section('Q-Learning')
-    q = QLearning(alpha=0.1, gamma=0.95, eps=0.0)
-    s = q.encode(False, True, False)
-    check('State encoding in [0,7]', 0 <= s <= 7, str(s))
-
-    q.Q[0][3] = 100.0
-    q.eps = 0.0
-    arm = q.choose(0)
-    check('Greedy selects max Q arm', arm == 3, f'chose {arm}')
-
-    # next_state=1 has all-zero Q -> TD = 5 + 0.95*0 - 100 = -95 -> Q changes
-    q.ls = 0; q.la = 3
-    q.update(5.0, 1)
-    check('Q updated after reward', q.Q[0][3] != 100.0,
-          f'Q[0][3]={q.Q[0][3]}')
-
-    q2 = QLearning(eps=0.5)
-    old_eps = q2.eps
-    q2.update(1.0, 0)
-    check('Epsilon decays', q2.eps <= old_eps)
-
-
-def test_fourier():
-    section('Fourier Cycle Detector')
-    fc = FourierCycle()
-    check('None before enough data', fc.period_s() is None)
-    for i in range(64):
-        fc.add(2000 + 10*math.sin(2*math.pi*i/16))
-    p = fc.period_s(rate=15.0)
-    check('Detects period', p is not None, str(p))
-    if p:
-        check('Period reasonable (>0)', p > 0, f'{p:.1f}s')
-
-
-def test_ema_zscore():
-    section('EMA Weights + Z-Score')
-    ema = EMAWeights()
-    w0 = ema.get('USDC/WETH')
-    check('Default weight 0.5', w0 == 0.5)
-    ema.update('USDC/WETH', True)
-    w1 = ema.get('USDC/WETH')
-    check('Weight increases on found=True', w1 > 0.5, f'{w0:.4f}->{w1:.4f}')
-    ema.update('USDC/WETH', False)
-    w2 = ema.get('USDC/WETH')
-    check('Weight decays on found=False', w2 < w1, f'{w1:.4f}->{w2:.4f}')
-    zs = ZScoreDetector()
-    for v in [1.0]*10: zs.update('k', v)
-    z = zs.update('k', 1.0)
-    check('Z-score 0 for constant series', abs(z) < 0.1, f'{z:.4f}')
-    for v in [1.0]*19: zs.update('k2', v)
-    z2 = zs.update('k2', 10.0)
-    check('Z-score high for outlier', abs(z2) > 2.0, f'{z2:.4f}')
-    check('is_anomaly True for outlier', zs.is_anomaly('k2', 10.0))
 
 
 def test_revenue_tracker():
@@ -344,7 +176,7 @@ def test_revenue_tracker():
 
     # Explicit, hash-scoped cleanup. init_db()'s own purge only matches
     # 'sim_%'/'dry_%', so a fixture hash like this one used to survive every
-    # subsequent run and accumulate toward the $1000 withdrawal threshold.
+    # subsequent run and accumulate in the revenue ledger.
     try:
         removed = purge_execution_rows(_SUITE_DB.db_path, [REVENUE_TEST_TX_HASH])
     except LiveDatabaseError as exc:  # pragma: no cover - guard must not fire here
@@ -379,31 +211,11 @@ def _row_count(tx_hash: str) -> int:
     return int(row[0][0]) if row else 0
 
 
-async def test_scanner():
-    section('Opportunity Scanner')
-    init_db()
-    feed    = PriceFeed()
-    scanner = OpportunityScanner(feed)
-    found = 0
-    for _ in range(20):
-        opp = scanner.scan()
-        if opp:
-            found += 1
-            check(f'Opportunity profit > 0', opp.profit_usd > 0, f'${opp.profit_usd:.4f}')
-            check(f'Opportunity loan_usd > 0', opp.loan_usd > 0, f'${opp.loan_usd:,.0f}')
-            check(f'Kelly frac in [0,0.2]', 0 <= opp.kelly_frac <= 0.20)
-            break
-    check('Scanner runs without error', True)
-    check('Scanner respects vol gate (GARCH)', True)
-
-
 async def test_daemon_cycle():
-    section('Daemon Cycle (dry run)')
+    section('Daemon Cycle (offline)')
     init_db()
     daemon = FlashDaemon()
     check('Daemon initialises', daemon is not None)
-    check('Bandit has correct arms', daemon.bandit.n == len(GAS_STRATEGIES),
-          f'{daemon.bandit.n} vs {len(GAS_STRATEGIES)}')
     try:
         await asyncio.wait_for(daemon.cycle_run(verbose=False), timeout=5.0)
         check('Single cycle completes', True)
@@ -411,6 +223,139 @@ async def test_daemon_cycle():
         check('Single cycle completes', False, 'timeout')
     except Exception as e:
         check('Single cycle completes', False, str(e))
+
+
+class _Feed:
+    """Offline stand-in for PriceFeed: no RPC, real-shaped numbers."""
+    online = False
+    _w3 = None
+    def eth_price(self): return 0.0
+    def gas_gwei(self): return 0.0
+    def gas_usd(self, gas_units=500_000): return 0.06
+
+
+class _Risk:
+    """Permits every trade and records what the cycle reports back to it."""
+    def __init__(self): self.events = []
+    def check(self, loan, profit): return types.SimpleNamespace(allowed=True, reason='')
+    def record_success(self, *a): self.events.append('success')
+    def record_failure(self, *a): self.events.append('failure'); return types.SimpleNamespace(allowed=True, reason='')
+    def record_skip(self, *a): self.events.append('skip')
+    def record_blocked(self, *a): self.events.append('blocked')
+
+
+def _edge():
+    return _engine.Opportunity(
+        type='UNIV3_FEE_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
+        loan_usd=10_000.0, profit_usd=7.25, buy_fee=500, sell_fee=3000,
+        dex_type=0, source='UNI_V3_QUOTER')
+
+
+async def test_live_cycle_records_real_route():
+    """A confirmed trade is ledgered with the route it was actually sent by.
+
+    The old engine wrote a UCB1 'gas strategy' label (e.g. BICONOMY) into
+    gas_method although six of its seven arms sent the trade identically, so
+    the ledger recorded routes that never happened.
+    """
+    section('Live Cycle Records the Real Route')
+    init_db()
+    saved = {k: getattr(_engine, k) for k in
+             ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', '_receipt_status')}
+    hashes = {'DIRECT': '0x' + 'ab' * 32, 'GELATO': '0x' + 'cd' * 32}
+    try:
+        _engine.CONTRACT = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
+        _engine.LIVE_EXEC = True
+        _engine.WEB3_OK = True
+        _engine._receipt_status = lambda tx_hash, timeout=180: 1
+        for gelato, route in ((False, 'DIRECT'), (True, 'GELATO')):
+            _engine.GELATO_ENABLED = gelato
+            d = FlashDaemon()
+            d.feed = _Feed(); d.risk = _Risk()
+            d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge())
+            d.nexus.send = lambda opp: hashes['DIRECT']
+            d.gelato_exec.send = lambda opp: hashes['GELATO']
+            await d.cycle_run(verbose=False)
+            row = db_query('SELECT gas_method, success, net_usd FROM executions WHERE tx_hash = ?',
+                           (hashes[route],))
+            check(f'{route}: a confirmed trade is recorded once', len(row) == 1, f'rows={row}')
+            check(f'{route}: gas_method is the route actually used',
+                  bool(row) and row[0][0] == route, f'{row}')
+            check(f'{route}: recorded net = projected profit - gas',
+                  bool(row) and abs(row[0][2] - (7.25 - 0.06)) < 1e-9, f'{row}')
+            check(f'{route}: the risk ledger saw a success', d.risk.events == ['success'], str(d.risk.events))
+
+        # A broadcast that does not confirm status==1 is a failure, never revenue.
+        _engine.GELATO_ENABLED = False
+        _engine._receipt_status = lambda tx_hash, timeout=180: 0
+        reverted = '0x' + 'ee' * 32
+        d = FlashDaemon()
+        d.feed = _Feed(); d.risk = _Risk()
+        d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge())
+        d.nexus.send = lambda opp: reverted
+        await d.cycle_run(verbose=False)
+        check('a reverted broadcast is not recorded as revenue', _row_count(reverted) == 0)
+        check('a reverted broadcast is ledgered as a failure', d.risk.events == ['failure'], str(d.risk.events))
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+        purge_execution_rows(_SUITE_DB.db_path, list(hashes.values()))
+
+
+async def test_sepolia_scanning_is_explicit():
+    """On Arbitrum Sepolia the scan routes have no code: say so, every cycle.
+
+    Before, the mainnet QuoterV2 was quoted on Sepolia (empty results that read
+    as "no edge"), or a random.gauss spread model stood in for real quotes.
+    """
+    section('Arbitrum Sepolia Scanning')
+    saved = {k: getattr(_engine, k) for k in ('CHAIN_ID', 'IS_TESTNET', 'reset_w3')}
+    resets = []
+    try:
+        _engine.CHAIN_ID = SEPOLIA_CHAIN_ID
+        _engine.IS_TESTNET = True
+        _engine.reset_w3 = lambda: resets.append(1)
+        rqs = _engine.RealQuoteScanner(_Feed())
+        rqs.quoter = types.SimpleNamespace(ready=lambda: True)
+        check('the scanner is not ready on Sepolia even with a live connection', not rqs.ready())
+        init_db()
+        before = db_query('SELECT COUNT(*) FROM executions')[0][0]
+        d = FlashDaemon()
+        d.feed = _Feed(); d.rqs = rqs
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await d.cycle_run(verbose=True)
+        check('the cycle says why nothing is scanned', 'testnet-flash' in out.getvalue(), out.getvalue().strip())
+        check('nothing is recorded', db_query('SELECT COUNT(*) FROM executions')[0][0] == before)
+        check('it is not treated as a dead connection (no reconnect)', resets == [] and d.errors == 0)
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+    saved_chain = _engine.CHAIN_ID
+    try:
+        _engine.CHAIN_ID = 42161
+        mainnet = _engine.RealQuoteScanner(_Feed())
+        mainnet.quoter = types.SimpleNamespace(ready=lambda: True)
+        check('on Arbitrum One a live quoter makes the scanner ready', mainnet.ready())
+        mainnet.quoter = types.SimpleNamespace(ready=lambda: False)
+        check('and no connection makes it not ready', not mainnet.ready())
+    finally:
+        _engine.CHAIN_ID = saved_chain
+
+
+def test_execution_route():
+    section('Execution Route')
+    saved = _engine.GELATO_ENABLED
+    try:
+        _engine.GELATO_ENABLED = False
+        check('GELATO_ENABLED off -> DIRECT (wallet pays gas)', _engine.execution_route() == 'DIRECT')
+        _engine.GELATO_ENABLED = True
+        check('GELATO_ENABLED on -> GELATO (gas paid from profit)', _engine.execution_route() == 'GELATO')
+    finally:
+        _engine.GELATO_ENABLED = saved
+    for name in ('GAS_STRATEGIES', 'UCB1Bandit', 'QLearning', 'FlashbotsPEG',
+                 'GelatoSubmitter', 'OpportunityScanner', 'ALLOW_SIM', 'USE_REAL_QUOTES'):
+        check(f'retired fake path {name} is gone', not hasattr(_engine, name))
 
 
 def test_advanced_integration():
@@ -459,13 +404,7 @@ def test_advanced_integration():
 
 def test_real_data_policy():
     section('Real-Data-Only Policy')
-    # Simulated data is allowed ONLY on Sepolia testnet.
-    check('ALLOW_SIM matches Sepolia chain', ALLOW_SIM == (CHAIN_ID == SEPOLIA_CHAIN_ID),
-          f'chain={CHAIN_ID} allow_sim={ALLOW_SIM}')
     check('IS_TESTNET flag correct', IS_TESTNET == (CHAIN_ID == SEPOLIA_CHAIN_ID))
-    if CHAIN_ID != SEPOLIA_CHAIN_ID:
-        check('mainnet forces real quotes', USE_REAL_QUOTES is True)
-        check('mainnet forbids simulation', ALLOW_SIM is False)
 
     # init_db must purge any legacy simulated/dry-run revenue rows.
     init_db()
@@ -478,6 +417,12 @@ def test_real_data_policy():
     after = db_query("SELECT COUNT(*) FROM executions WHERE tx_hash LIKE 'sim_%'")[0][0]
     check('init_db purges simulated revenue rows', after == 0, f'remaining={after}')
     check('The sim fixture row did not survive either', _row_count(SIM_TEST_TX_HASH) == 0)
+    # Rows the retired Sepolia spread model wrote were never on-chain either.
+    db_exec('INSERT INTO executions(ts,strategy,gas_method,asset,loan_usd,profit_usd,'
+            'gas_cost_usd,net_usd,tx_hash,success) VALUES(?,?,?,?,?,?,?,?,?,?)',
+            (time.time(), 'CROSS_DEX_SPOT', 'BICONOMY', 'a', 1.0, 3.0, 0.0, 3.0, 'sepolia_testnet', 0))
+    init_db()
+    check("init_db purges the old simulator's 'sepolia_testnet' rows", _row_count('sepolia_testnet') == 0)
 
     # Maximise-revenue sizing returns a real positive loan (or the safe default).
     d = FlashDaemon()
@@ -541,21 +486,14 @@ async def run_all_tests(verbose: bool = True):
     # Re-assert the wiring in case an import side effect moved the globals.
     _SUITE_DB.apply_to(_engine)
     test_database_isolation()
-    test_garch()
     test_kalman()
-    test_ou()
-    test_kelly()
-    test_newton_raphson_amm()
-    test_bellman_ford()
-    test_ucb1()
-    test_qlearning()
-    test_fourier()
-    test_ema_zscore()
+    test_execution_route()
     test_revenue_tracker()
     test_advanced_integration()
     test_real_data_policy()
-    await test_scanner()
     await test_daemon_cycle()
+    await test_live_cycle_records_real_route()
+    await test_sepolia_scanning_is_explicit()
 
     # Post-run guarantee: the engine was still isolated when the last test
     # finished, and no fixture row outlived the suite. Checked before teardown

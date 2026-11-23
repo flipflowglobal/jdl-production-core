@@ -355,12 +355,11 @@ fi
 # invocation — `jdl start flashloan` is jdl_flash.flash_loan_engine, the engine
 # this whole setup wires .env for and that config.py/risk_limits.py protect
 # (fail-closed config parsing, the pre-trade circuit breaker/daily-loss-cap/
-# kill-switch gate). python/trading_core.py is a separate, older, standalone
-# engine kept at the repo root for standalone use (see pyproject.toml) — it has
+# kill-switch gate). An older standalone engine (python/trading_core.py) had
 # none of that, and one code path here used to launch it directly under the
-# `run`/`termux` verbs while every other doc and command in this project
-# (README_FLASH.md, start.sh, TERMUX.md) already treats `jdl start flashloan`
-# as canonical. Likewise `test` used to run only test_flash_engine.py (79
+# `run`/`termux` verbs; it has since been removed, and `jdl start flashloan` is
+# the one engine every doc and command (README_FLASH.md, start.sh, TERMUX.md)
+# launches. Likewise `test` used to run only test_flash_engine.py (79
 # tests) directly, silently skipping the 3 suites added alongside the risk
 # gate — `jdl test` is the full, current suite (17, at last count) and the
 # same command CI runs, so this is the one place that can never drift from it.
