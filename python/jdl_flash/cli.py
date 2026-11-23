@@ -43,6 +43,7 @@ _PACKAGED_TESTS = [
     "test_integrate.py",
     "test_broadcast_guard.py",
     "test_sepolia.py",
+    "test_wallet.py",
     "test_cli.py",
     # The database-guard suite. Listed so `jdl test` (and therefore CI, which
     # runs exactly this list) actually executes it: it was missing here, which
@@ -116,6 +117,28 @@ def cmd_swarm(_args: argparse.Namespace) -> int:
 def cmd_supervisor(args: argparse.Namespace) -> int:
     fs = _load_flash_supervisor()
     fs.FlashSupervisor(script=fs.resolve_target(args.target)).run()
+    return 0
+
+
+def cmd_wallet(args: argparse.Namespace) -> int:
+    """`jdl wallet new` — create the owner key on this device; `jdl wallet address`
+    — show which address ~/jdl/.env's key controls. Neither ever prints a key."""
+    from jdl_flash import wallet
+
+    if args.action == "address":
+        address = wallet.configured_address()
+        if not address:
+            print("  No private key in ~/jdl/.env yet — create one with `jdl wallet new`.")
+            return 1
+        print(f"  {address}")
+        return 0
+    try:
+        result = wallet.create(replace=args.replace)
+    except wallet.WalletError as exc:
+        print(f"  ✗ {exc}")
+        return 1
+    for line in wallet.report(result):
+        print(f"  {line}" if line else "")
     return 0
 
 
@@ -469,6 +492,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_deploy.add_argument("--withdraw", action="store_true",
                           help="mock-router only: return every seeded pool's test tokens to the wallet")
     p_deploy.set_defaults(func=cmd_deploy)
+
+    p_wallet = sub.add_parser("wallet", help="create the owner key on this device, or show its address")
+    p_wallet.add_argument("action", choices=["new", "address"],
+                          help="new: generate a key into ~/jdl/.env (prints only the address); "
+                               "address: show the address of the key already there")
+    p_wallet.add_argument("--replace", action="store_true",
+                          help="new only: back up ~/jdl/.env and replace an existing key")
+    p_wallet.set_defaults(func=cmd_wallet)
 
     sub.add_parser(
         "testnet-flash",
