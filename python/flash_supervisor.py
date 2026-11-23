@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
 flash_supervisor.py — Process Supervisor
-Monitors flash_loan_engine.py daemon, auto-restarts on crash,
-alerts when $1000 withdrawal threshold is reached.
+Monitors the flash-loan engine (or the swarm daemon), auto-restarts it on
+crash, and reports the confirmed-trade revenue ledger the engine writes.
+
+There is no withdrawal step to wait for: NexusFlashReceiver sweeps each trade's
+profit to the owner wallet in the same transaction, so the figure reported here
+is money that has already arrived, not a balance accumulating in a contract.
 """
 import os, sys, time, signal, sqlite3, logging, subprocess, importlib, contextlib
 from pathlib import Path
@@ -47,9 +51,9 @@ def _package_importable():
 def _resolve_paths():
     """Resolve (DATA_DIR, DB_PATH) from the one shared resolver.
 
-    The supervisor sums the same `executions` table the engine writes and arms a
-    real `withdrawToken()` off that sum, so it must never decide for itself
-    which database it is looking at. Both paths come from `jdl_flash.paths`,
+    The supervisor sums the same `executions` table the engine writes and reports
+    that sum as revenue (`jdl status`, `jdl show`), so it must never decide for
+    itself which database it is looking at. Both paths come from `jdl_flash.paths`,
     which honours the FLASH_DB_PATH / JDL_FLASH_DB_PATH / FLASH_LOAN_DB_PATH env
     aliases and otherwise returns the production location — identical to the
     `Path.home()/'.flash_loan_engine'` this module used to hard-code. Setting no
@@ -64,9 +68,10 @@ def _resolve_paths():
     every daemon start. That arm/disarm dance is precisely the fragility that
     let total_profit() report $0.00 forever: had the disarm ever been skipped or
     the ordering ever shifted, the tripwire would have refused the real ledger
-    and total_profit()'s bare `except: return 0.0` would have hidden it while the
-    daemon carried on trading. Importing a module that has no side effects
-    removes the failure mode instead of defending against it.
+    and total_profit()'s then-bare `except: return 0.0` would have hidden it
+    while the daemon carried on trading. Importing a module that has no side
+    effects removes the failure mode instead of defending against it, and
+    total_profit() now raises LedgerUnavailable rather than inventing a zero.
 
     The fallback is the pre-existing production default. It is only reachable if
     the shared resolver cannot be imported at all — a broken install, where the
@@ -91,7 +96,6 @@ LOG_FILE = DATA_DIR/'daemon.log'
 CHECK_S      = 30
 RESTART_S    = 10
 MAX_RESTARTS = 20
-THRESHOLD    = 1000.0
 
 class C:
     R="\033[0m"; B="\033[1m"; RED="\033[31m"; GRN="\033[32m"
@@ -109,19 +113,49 @@ REAL_REVENUE_WHERE = (
     "AND strategy NOT LIKE 'dry!_%' ESCAPE '!'"
 )
 
-def total_profit() -> float:
+class LedgerUnavailable(RuntimeError):
+    """The revenue ledger exists but could not be read.
+
+    Callers must show this, never a number. An unreadable ledger reported as
+    $0.00 is indistinguishable from a bot that has earned nothing — that silent
+    zero is what once let the supervisor report $0.00 forever while the daemon
+    kept trading.
+    """
+
+def _ledger_scalar(sql: str):
+    """One value from the engine's `executions` table, or None if there is none yet.
+
+    None means there is legitimately nothing to read: no database file (the
+    engine has never run on this device; the file is NOT created here) or no
+    `executions` table (the risk governor can create the shared database before
+    the engine's first start). Every other failure — corruption, a lock held
+    past the timeout, permissions — raises LedgerUnavailable.
+    """
+    db = Path(DB_PATH)
+    if not db.exists():
+        return None
     try:
-        con=sqlite3.connect(DB_PATH)
-        r=con.execute(f'SELECT COALESCE(SUM(net_usd),0) FROM executions WHERE {REAL_REVENUE_WHERE}').fetchone()
-        con.close(); return float(r[0])
-    except: return 0.0
+        con = sqlite3.connect(db, timeout=10.0)
+        try:
+            return con.execute(sql).fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.OperationalError as e:
+        if str(e) == 'no such table: executions':
+            return None
+        raise LedgerUnavailable(f'{db}: {e}') from e
+    except sqlite3.Error as e:
+        raise LedgerUnavailable(f'{db}: {e}') from e
+
+def total_profit() -> float:
+    """Net USD of real confirmed trades. Raises LedgerUnavailable if unreadable."""
+    value = _ledger_scalar(f'SELECT COALESCE(SUM(net_usd),0) FROM executions WHERE {REAL_REVENUE_WHERE}')
+    return float(value) if value is not None else 0.0
 
 def exec_count() -> int:
-    try:
-        con=sqlite3.connect(DB_PATH)
-        r=con.execute(f'SELECT COUNT(*) FROM executions WHERE {REAL_REVENUE_WHERE}').fetchone()
-        con.close(); return int(r[0])
-    except: return 0
+    """Number of real confirmed trades. Raises LedgerUnavailable if unreadable."""
+    value = _ledger_scalar(f'SELECT COUNT(*) FROM executions WHERE {REAL_REVENUE_WHERE}')
+    return int(value) if value is not None else 0
 
 class DaemonProc:
     def __init__(self, script):
@@ -168,24 +202,24 @@ def resolve_target(spec=None):
 class FlashSupervisor:
     def __init__(self, script=None):
         if script is None: script=resolve_target()  # run via python -m
-        self.d=DaemonProc(script); self._notified=False
+        self.d=DaemonProc(script)
 
     def _status(self):
-        tot=total_profit(); ex=exec_count()
-        pct=min(tot/THRESHOLD*100,100)
-        bar=int(pct/5); pb=f"[{'#'*bar}{'.'*(20-bar)}]"
         st=f'{C.BGRN}RUNNING{C.R}' if self.d.alive() else f'{C.RED}DEAD{C.R}'
+        try:
+            execs=f'{C.BYLW}{exec_count()}{C.R}'
+            revenue=f'{C.BGRN}${total_profit():,.2f}{C.R}'
+        except LedgerUnavailable as e:
+            log.error(f'revenue ledger unreadable: {e}')
+            execs=revenue=f'{C.RED}unavailable{C.R}'
         print(f'  [{time.strftime("%H:%M:%S")}] daemon={st}  '
-              f'execs={C.BYLW}{ex}{C.R}  '
-              f'revenue={C.BGRN}${tot:,.2f}{C.R}/{C.CYN}${THRESHOLD:,.0f}{C.R} {pb} ({pct:.0f}%)  '
+              f'execs={execs}  revenue={revenue}  '
               f'restarts={self.d.restart_count()}/{MAX_RESTARTS}')
-        if tot>=THRESHOLD and not self._notified:
-            self._notified=True
-            print(f'\n  {C.BYLW}{C.B}*** WITHDRAWAL THRESHOLD REACHED ***{C.R}')
-            print(f'  Call withdrawToken() on contract: {C.BCYN}{os.getenv("FLASH_CONTRACT_ADDRESS","(not set)")}{C.R}\n')
 
     def run(self):
         print(f'{C.BCYN}{C.B}\n  Flash Loan Engine — Supervisor\n{C.R}')
+        print(f'  Revenue = confirmed trades in {DB_PATH}; each trade\'s profit is swept '
+              f'to the owner wallet in the same transaction.\n')
         self.d.start()
         def _sig(s,_): self.d.stop(); sys.exit(0)
         signal.signal(signal.SIGINT,_sig); signal.signal(signal.SIGTERM,_sig)

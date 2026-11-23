@@ -4,8 +4,9 @@ picks which module `python -m` supervises: the legacy single-process engine
 ('engine', the default/unchanged behavior) or the always-on swarm daemon ('swarm').
 
 Also covers the B8 database-isolation guarantee: the supervisor sums the same
-`executions` table the engine writes and arms a real withdrawToken() off that
-sum, so it must never be pointed at the live revenue ledger by a test run.
+`executions` table the engine writes and reports it as revenue (`jdl status`,
+`jdl show`), so it must never be pointed at the live revenue ledger by a test
+run — and an unreadable ledger must surface as LedgerUnavailable, never $0.00.
 
 Run: cd python && python3 test_flash_supervisor.py
 """
@@ -202,9 +203,9 @@ def _connect_is_allowed(database) -> bool:
 def test_supervisor_reads_only_the_isolated_db(check):
     """total_profit()/exec_count() must sum the temporary database, nothing else.
 
-    This is the test that would have caught B8: it seeds a row worth more than
-    the $1000 withdrawal threshold and asserts the supervisor's totals come from
-    the isolated file, so the fixture can never arm a real withdrawal.
+    This is the test that would have caught B8: it seeds rows (one of them large)
+    and asserts the supervisor's totals come from the isolated file, so a fixture
+    can never inflate the revenue an operator sees.
     """
     with IsolatedDatabase(prefix="jdl_supervisor_test_") as database:
         database.apply_to(fs, extra=_supervisor_extra_paths(database))
@@ -226,12 +227,11 @@ def test_supervisor_reads_only_the_isolated_db(check):
         check(fs.exec_count() == 2,
               f"exec_count counts only success=1 rows in the temp db (got {fs.exec_count()})")
 
-        # The withdrawal threshold must trip on the temp total, never on the live one.
-        check(fs.total_profit() < fs.THRESHOLD,
-              "fixture rows alone stay under the $1000 withdrawal threshold")
+        # A later write to the temp db is what the next read reports — nothing cached.
         _create_executions(database.db_path, [("0xbig", 1500.0, 1)])
-        check(fs.total_profit() >= fs.THRESHOLD,
-              "threshold arithmetic is unchanged and reads the temp db")
+        check(abs(fs.total_profit() - 1509.9) < 1e-9,
+              f"a new row in the temp db is summed on the next read (got {fs.total_profit()})")
+        check(fs.exec_count() == 3, f"and counted (got {fs.exec_count()})")
 
 
 def test_synthetic_rows_are_not_revenue(check):
@@ -257,10 +257,10 @@ def test_synthetic_rows_are_not_revenue(check):
         check(fs.exec_count() == 1,
               f"only the real row is counted (got {fs.exec_count()})")
 
-        # A synthetic row large enough to arm a withdrawal must still not arm it.
+        # However large, a synthetic row never becomes revenue.
         _create_executions(database.db_path, [("0xsimbig", 5000.0, 1)], strategy="sim_scan")
-        check(fs.total_profit() < fs.THRESHOLD,
-              "a synthetic row can never arm the withdrawal threshold")
+        check(fs.total_profit() == 5.0,
+              f"a $5,000 synthetic row adds nothing to revenue (got ${fs.total_profit():.2f})")
 
         # Excluded from revenue, but not deleted — the ledger stays auditable.
         con = sqlite3.connect(database.db_path)
@@ -417,9 +417,8 @@ def _run_production_probe(home):
         "print('GUARD_MODULE_LOADED', 'jdl_flash.test_db_guard' in sys.modules)",
         "print('RESTORED', sqlite3.connect is original)",
         "print('DBPATH', fs.DB_PATH)",
-        # A direct connect, independent of total_profit()'s bare `except`. If
-        # anything blocked the configured ledger, this raises instead of being
-        # silently converted to 0.0.
+        # A direct connect, independent of total_profit()'s own error handling:
+        # if anything blocked the configured ledger, this reports it directly.
         "try:",
         "    con = sqlite3.connect(fs.DB_PATH); con.close()",
         "    print('DIRECT_CONNECT', True)",
@@ -448,9 +447,9 @@ def test_production_import_does_not_arm_tripwire(check):
     Regression test, and the most important one here. The supervisor resolves
     its database through jdl_flash.paths, and total_profit() sums that same
     `executions` table the engine writes. If anything got between the two, the
-    read would fail, total_profit()'s bare `except: return 0.0` would swallow
-    the error, and the supervisor would report $0.00 revenue forever while the
-    daemon kept trading.
+    read would fail — and under the old bare `except: return 0.0` the supervisor
+    reported $0.00 revenue forever while the daemon kept trading. (It now raises
+    LedgerUnavailable; test_unreadable_ledger_is_never_zero covers that path.)
 
     What is asserted here is the MECHANISM, never the contents of any real
     database. The probe runs against a scratch $HOME this test seeds with known
@@ -540,6 +539,58 @@ def test_production_import_does_not_arm_tripwire(check):
             shutil.rmtree(root, ignore_errors=True)
 
 
+def test_unreadable_ledger_is_never_zero(check):
+    """Only "nothing recorded yet" reads as zero; an unreadable ledger raises.
+
+    The supervisor's old bare `except: return 0.0` turned every failure —
+    corruption, a lock, a blocked path — into "$0.00 revenue", which looks
+    exactly like a bot that has earned nothing.
+    """
+    import contextlib
+    import io
+
+    with IsolatedDatabase(prefix="jdl_supervisor_unreadable_") as database:
+        database.apply_to(fs, extra=_supervisor_extra_paths(database))
+        db = Path(database.db_path)
+
+        # Fresh device: the engine has never run, so there is no database file.
+        check(not db.exists(), "fixture starts with no database file")
+        check(fs.total_profit() == 0.0 and fs.exec_count() == 0,
+              "no database yet reads as $0.00 / 0 executions")
+        check(not db.exists(), "reading the ledger never creates the database file")
+
+        # The shared database can exist before the engine's first start (the
+        # risk governor creates its own tables in it); no executions table yet.
+        con = sqlite3.connect(db)
+        try:
+            con.execute("CREATE TABLE risk_events (id INTEGER PRIMARY KEY)")
+            con.commit()
+        finally:
+            con.close()
+        check(fs.total_profit() == 0.0 and fs.exec_count() == 0,
+              "a database with no executions table yet reads as $0.00 / 0")
+
+        # A corrupt ledger must raise, naming the file — never read as zero.
+        db.write_bytes(b"not a sqlite database " * 64)
+        for name, read in (("total_profit", fs.total_profit), ("exec_count", fs.exec_count)):
+            try:
+                value = read()
+            except fs.LedgerUnavailable as exc:
+                check(str(db) in str(exc), f"{name}() raises LedgerUnavailable naming the file")
+            else:
+                check(False, f"{name}() raises LedgerUnavailable on a corrupt ledger",
+                      f"returned {value!r}")
+
+        # What the operator sees on the supervisor's status line.
+        supervisor = fs.FlashSupervisor(script=fs.TARGETS["engine"])
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            supervisor._status()
+        line = captured.getvalue().strip()
+        check("unavailable" in line and "$0.00" not in line,
+              "the status line shows 'unavailable', not $0.00", line)
+
+
 def main():
     passed = failed = 0
 
@@ -558,6 +609,7 @@ def main():
     test_supervisor_reads_only_the_isolated_db(check)
     test_synthetic_rows_are_not_revenue(check)
     test_fixture_rows_do_not_survive(check)
+    test_unreadable_ledger_is_never_zero(check)
     test_production_import_does_not_arm_tripwire(check)
     test_env_override_wiring(check)
 

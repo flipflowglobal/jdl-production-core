@@ -236,12 +236,11 @@ def cmd_show(args: argparse.Namespace) -> int:
 
     def _tick() -> None:
         nonlocal pos
-        tot = fs.total_profit()
-        ex = fs.exec_count()
+        execs, revenue = _ledger_summary(fs)
         alive = fs.PID_FILE.exists()
         pid = fs.PID_FILE.read_text().strip() if alive else None
         state = f"RUNNING (pid {pid})" if alive else "not running"
-        print(f"  [{time.strftime('%H:%M:%S')}] daemon={state}  execs={ex}  revenue=${tot:,.2f}")
+        print(f"  [{time.strftime('%H:%M:%S')}] daemon={state}  execs={execs}  revenue={revenue}")
         if log_file.exists():
             with log_file.open() as f:
                 f.seek(pos)
@@ -324,15 +323,27 @@ def _print_risk_status() -> None:
         print(f"  Risk gate:         unavailable ({exc})")
 
 
+def _ledger_summary(fs) -> tuple[str, str]:
+    """(executions, revenue) as display strings from the supervisor's ledger reads.
+
+    An unreadable ledger is shown as unavailable with the reason — never as 0,
+    which would be indistinguishable from a bot that has earned nothing.
+    """
+    try:
+        return str(fs.exec_count()), f"${fs.total_profit():,.2f}"
+    except fs.LedgerUnavailable as exc:
+        unavailable = f"unavailable ({exc})"
+        return unavailable, unavailable
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     fs = _load_flash_supervisor()
-    tot = fs.total_profit()
-    ex = fs.exec_count()
+    execs, revenue = _ledger_summary(fs)
     alive = fs.PID_FILE.exists()
     pid = fs.PID_FILE.read_text().strip() if alive else None
     print(f"  Supervised daemon: {'RUNNING (pid ' + pid + ')' if alive else 'not running'}")
-    print(f"  Executions:        {ex}")
-    print(f"  Revenue:           ${tot:,.2f} / ${fs.THRESHOLD:,.0f} withdrawal threshold")
+    print(f"  Executions:        {execs}")
+    print(f"  Revenue:           {revenue}  (confirmed trades; profit is swept to the owner wallet each trade)")
     print(f"  Data dir:          {fs.DATA_DIR}")
     _print_risk_status()
     return 0

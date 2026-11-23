@@ -11,11 +11,10 @@ time, so the suite points them at a temp directory for its whole run.
 
 This matters because `RevenueTracker.log(...,'0xhash123', 1)` writes a
 `success=1` row, and `flash_supervisor.total_profit()` sums
-`SUM(net_usd) WHERE success=1` over that same table to decide when to call a
-real `withdrawToken()` at $1000. Running this suite against the real
-`~/.flash_loan_engine/flash.db` inflated recorded real revenue and could arm a
-premature withdrawal; `init_db()`'s cleanup never caught it because it only
-purges `sim_%` / `dry_%` hashes.
+`SUM(net_usd) WHERE success=1` over that same table for `jdl status` and the
+supervisor. Running this suite against the real `~/.flash_loan_engine/flash.db`
+inflated the recorded real revenue an operator relies on; `init_db()`'s cleanup
+never caught it because it only purges `sim_%` / `dry_%` hashes.
 
 Importing `jdl_flash.test_db_guard` below installs a process-wide tripwire that
 refuses to open the live ledger at all, so a future test that forgets this

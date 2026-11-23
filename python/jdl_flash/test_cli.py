@@ -193,6 +193,23 @@ def main():
     finally:
         cli._run_subprocess = real_runner
 
+    # ── jdl status / jdl show: an unreadable ledger is never shown as $0.00 ──
+    class Unreadable(RuntimeError):
+        pass
+
+    def _raise():
+        raise Unreadable("/data/flash.db: file is not a database")
+
+    readable = SimpleNamespace(LedgerUnavailable=Unreadable,
+                               exec_count=lambda: 12, total_profit=lambda: 1234.5)
+    check(cli._ledger_summary(readable) == ("12", "$1,234.50"),
+          "_ledger_summary formats a readable ledger")
+    broken = SimpleNamespace(LedgerUnavailable=Unreadable, exec_count=_raise, total_profit=_raise)
+    execs, revenue = cli._ledger_summary(broken)
+    check(revenue.startswith("unavailable") and "file is not a database" in revenue and "$" not in revenue,
+          "_ledger_summary reports an unreadable ledger as unavailable with the reason, not $0.00")
+    check(execs == revenue, "execution count is reported unavailable alongside revenue")
+
     # ── _PACKAGED_TESTS stays in sync with what actually exists on disk ──
     python_dir = cli._python_dir()
     for name in cli._PACKAGED_TESTS:

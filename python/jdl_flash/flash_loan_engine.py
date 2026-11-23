@@ -246,7 +246,6 @@ GELATO_RELAY     = 'https://relay.gelato.digital/relays/v2/call-with-sync-fee'
 MEV_SHARE_URL    = 'https://mev-share.flashbots.net'
 MIN_PROFIT_USD   = env_float('MIN_PROFIT_USD', default=0.50, minimum=0.0)
 MAX_LOAN_USD     = env_float('MAX_LOAN_USD', default=500_000.0, minimum=0.0)
-WITHDRAW_THRESH  = 1_000.0
 CYCLE_SEC        = 15
 
 # Live execution gate: when off, the engine builds real calldata but never broadcasts.
@@ -1745,10 +1744,9 @@ class FlashDaemon:
                 self.bandit.update(arm, reward)
                 ns = self.qlearn.encode(self.scanner.garch.high_vol(), net>5.0, hg)
                 self.qlearn.update(reward, ns)
-                total = RevenueTracker.total(); pct = min(total/WITHDRAW_THRESH*100,100)
-                bar = int(pct/5); pbar = f"[{'#'*bar}{'.'*(20-bar)}]"
+                total = RevenueTracker.total()
                 print(f"  {C.BGREEN}  ✓ {mode}{C.RESET}  hash={C.DIM}{(tx_hash or 'testnet')[:18]}...{C.RESET}  net={C.BYELLOW}${net:.3f}{C.RESET}")
-                print(f"  {C.CYAN}  revenue {pbar} ${total:,.2f}/${WITHDRAW_THRESH:,.0f} ({pct:.1f}%){C.RESET}")
+                print(f"  {C.CYAN}  revenue ${total:,.2f} recorded · profit swept to the owner wallet in this tx{C.RESET}")
             elif mode == 'BLOCKED':
                 print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
                       f"{C.DIM}not broadcast, not recorded{C.RESET}")
@@ -1804,16 +1802,20 @@ def print_header():
     total  = RevenueTracker.total()
     execs  = RevenueTracker.count()
     opps   = db_query("SELECT COUNT(*) FROM opportunities")[0][0]
-    pct    = min(total/WITHDRAW_THRESH*100,100)
-    bar    = int(pct/5); pbar=f"{'#'*bar}{'.'*(20-bar)}"
-    status = f"{C.BGREEN}RUNNING{C.RESET}" if CONTRACT else f"{C.BYELLOW}SCAN MODE{C.RESET}"
+    # Padded to one width so the box's right edge never moves with the mode.
+    if not CONTRACT:
+        status = f"{C.BYELLOW}{'SCAN MODE':<9}{C.RESET}"
+    elif LIVE_EXEC:
+        status = f"{C.BGREEN}{'LIVE':<9}{C.RESET}"
+    else:
+        status = f"{C.BYELLOW}{'DRY-RUN':<9}{C.RESET}"
     print(f"""
 {C.CYAN}╔══════════════════════════════════════════════════════╗
-║{C.BWHITE}{C.BOLD}  FLASH LOAN ENGINE v1.0  ·  Zero-Gas Auto-Arb         {C.RESET}{C.CYAN}║
+║{C.BWHITE}{C.BOLD}  FLASH LOAN ENGINE v1.0  ·  Arbitrum Flash Arbitrage {C.RESET}{C.CYAN}║
 ╠══════════════════════════════════════════════════════╣
-║{C.RESET}  💰 Revenue: {C.BGREEN}${total:>10.4f}{C.RESET}  [{pbar}] {pct:.0f}%          {C.CYAN}║
-║{C.RESET}  🔍 Opps: {C.BYELLOW}{opps:>5}{C.RESET}  ✓ Execs: {C.BGREEN}{execs:>5}{C.RESET}  Status: {status}  {C.CYAN}║
-║{C.RESET}  📌 Contract: {C.DIM}{(CONTRACT or 'not set — scan mode only')[:40]:<40}{C.RESET}{C.CYAN}║
+║{C.RESET}  💰 Revenue: {C.BGREEN}${total:>10.4f}{C.RESET}  {C.DIM}(swept to owner per trade){C.RESET} {C.CYAN}║
+║{C.RESET}  🔍 Opps: {C.BYELLOW}{opps:>5}{C.RESET}  ✓ Execs: {C.BGREEN}{execs:>5}{C.RESET}  Status: {status}   {C.CYAN}║
+║{C.RESET}  📌 Contract: {C.DIM}{(CONTRACT[:12] + '…' + CONTRACT[-10:] if CONTRACT else 'not set — scan mode only'):<39}{C.RESET}{C.CYAN}║
 ╚══════════════════════════════════════════════════════╝{C.RESET}""")
     print(_chain_line())
 
@@ -1847,7 +1849,7 @@ async def menu_run_daemon():
     print()
     print(f"  {C.BYELLOW}Runs continuous scan + execute cycles with all algorithms.{C.RESET}")
     print("  Gas strategies rotate via UCB1 bandit learning.")
-    print(f"  Profits auto-reinvest until ${WITHDRAW_THRESH:,.0f} threshold.")
+    print("  Each trade's profit is swept to the owner wallet in the same transaction.")
     if not CONTRACT:
         print(f"  {C.YELLOW}No contract set — running in SCAN MODE (opportunities logged, not submitted).{C.RESET}")
     elif not LIVE_EXEC:
@@ -1925,13 +1927,10 @@ def menu_revenue():
     clear()
     print(f"\n{C.BOLD}{C.CYAN}  ─── REVENUE LOG ───{C.RESET}\n")
     total = RevenueTracker.total()
-    pct   = min(total/WITHDRAW_THRESH*100,100)
-    bar   = int(pct/5); pbar=f"[{'#'*bar}{'.'*(20-bar)}]"
-    print(f"  Total net profit: {C.BGREEN}${total:,.4f}{C.RESET}")
-    print(f"  Threshold:        {C.CYAN}${WITHDRAW_THRESH:,.0f}{C.RESET}")
-    print(f"  Progress:         {C.BYELLOW}{pbar} {pct:.1f}%{C.RESET}")
-    if total >= WITHDRAW_THRESH:
-        print(f"  {C.BGREEN}{C.BOLD}→ WITHDRAWAL READY! Call withdrawToken() on contract.{C.RESET}")
+    print(f"  Total net profit: {C.BGREEN}${total:,.4f}{C.RESET}  ({RevenueTracker.count()} confirmed trades)")
+    print(f"  {C.DIM}Already in the owner wallet: the receiver sweeps each trade's profit in the")
+    print(f"  same transaction, so there is nothing to withdraw. Engine menu [r] checks the")
+    print(f"  contract for anything left behind by a partially failed sequence.{C.RESET}")
     print()
     rows = RevenueTracker.history(15)
     if rows:

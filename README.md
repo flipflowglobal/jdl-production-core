@@ -55,14 +55,15 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │   · ProfitPaymaster.sol — EIP-4337 paymaster       │
 │   26 files · offline 10/10 · mainnet-fork 7/7      │
 ├──────────────────────────────────────────────────┤
-│   revenue_system/  —  on-chain revenue tracking    │
 │   python/flash_supervisor.py — auto-restart daemon │
 └──────────────────────────────────────────────────┘
 ```
 
 ## Chains
 
-Arbitrum One (primary). Revenue monitor covers multiple chains.
+Arbitrum One for live trading. Arbitrum Sepolia for the full testnet rehearsal
+(real flash loans against Aave's Sepolia pool) — see
+[`docs/SEPOLIA_DRYRUN.md`](docs/SEPOLIA_DRYRUN.md).
 
 ## Get started
 
@@ -262,11 +263,9 @@ remappings = [
 | `bash scripts/run-all-tests.sh` | Full cross-language test suite (python + rust + node + solidity), mirroring CI (`--quick`, `--strict`) |
 | `bash scripts/termux-install.sh` | One-command Termux install: packages → clone → setup → verify (bootstrap via `git clone`, since this repo is private) |
 | `bash scripts/termux-verify.sh` | Assured-execution doctor: proves the engine can run (`--fix`, `--run`, `--quick`) |
-| `bash scripts/deploy_termux.sh` | Universal Termux deployment for the revenue system |
 | `bash scripts/security-audit.sh` | Grep-based scan for hardcoded secrets, disabled CSP, sensitive logs |
 | `bash scripts/start-swarm-daemon.sh` | Foreground launcher for the swarm scanner, under supervision |
 | `bash scripts/termux-boot-swarm.sh` | Termux:Boot entry point that starts the swarm on device boot |
-| `bash scripts/push_revenue_system.sh` | Push revenue-system files to a deployment target |
 | `powershell -File scripts/setup.ps1` | Native Windows dependency installer (used by `jdl install`) |
 
 ## Risk controls
@@ -323,19 +322,21 @@ On glibc platforms (UserLAnd / Ubuntu / WSL / macOS) `scripts/run-all-tests.sh` 
 suite in one shot — see [`docs/USERLAND.md`](docs/USERLAND.md). On Termux only the Python
 suite applies (Rust/Node/Foundry are skipped by design).
 
+## Revenue
+
+`NexusFlashReceiver` keeps nothing: every successful trade repays Aave and sweeps
+the profit to the owner wallet in the same transaction (`_sweep()`; on the Gelato
+relay path the relayer's fee, capped by your signed `maxFee`, comes out first), so
+revenue lands in your wallet per trade — there is no balance to withdraw later.
+
+| Where | What it shows |
+|-------|---------------|
+| `executions` (engine SQLite, `~/.flash_loan_engine/`) | Every trade with its tx hash, written by the engine only once it is confirmed on-chain (receipt `status == 1`, or Gelato `ExecSuccess`) |
+| `risk_events` (same database) | Every attempt — success, failure, risk-blocked — so gas burned on failures counts |
+| `jdl status` · engine menu `[4]` | Recorded net profit and execution history |
+| Engine menu `[r]` | Stuck-funds check: any non-dust token balance left in the receiver means a sequence failed part-way — recover it with `rescueTokens()` / `rescueETH()` |
+| Engine menu `[c]` · `jdl integrate` | Live RPC, chain-id and contract wiring check |
+
 ## License
 
 Proprietary — Copyright © 2026 Darcel King. All rights reserved.
-
----
-
-### Revenue Tracking & Monitoring
-
-On-chain revenue tracking, RPC health monitoring, and reconciliation reporting.
-
-**Key modules:**
-- `revenue_system/revenue_recording.py` — Record flash arbitrage trades to SQLite
-- `revenue_system/chain_monitor_fixed.py` — RPC health daemon (6 chains)
-- `revenue_system/revenue_reconciliation.py` — On-chain balance verification
-- `database/revenue_schema.sql` — Database schema (7 tables, auto-aggregation triggers)
-- `scripts/deploy_termux.sh` — Universal Termux deployment script

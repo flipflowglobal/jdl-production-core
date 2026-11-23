@@ -19,8 +19,9 @@ with that arrangement, both of which this module removes:
    disarm it again. Arming and disarming a process-wide monkeypatch on every
    daemon start is exactly the fragility that made the supervisor's
    ``total_profit()`` silently report ``$0.00`` once — the bare
-   ``except: return 0.0`` in that function swallowed the error and the daemon
-   carried on trading against a number that was not real.
+   ``except: return 0.0`` it had then swallowed the error and the daemon
+   carried on trading against a number that was not real. (It now raises
+   ``LedgerUnavailable`` instead, so an unreadable ledger is never shown as $0.)
 
 2. **Inverted dependency direction.** Production depending on test code means a
    test file can break production. The rule in this package is that test
@@ -176,7 +177,7 @@ def is_live_db(path: "os.PathLike[str] | str | None") -> bool:
     """True when ``path`` resolves to the live revenue database.
 
     Pure predicate — it evaluates no side effects and is safe to call from
-    production code such as the supervisor's threshold arithmetic.
+    production code such as the supervisor's revenue reporting.
     """
     if path is None:
         return False
@@ -203,8 +204,9 @@ def assert_not_live_db(
         raise LiveDatabaseError(
             f"refusing to open the live revenue database during {context}: {resolved}\n"
             f"  This file is the real revenue ledger (production path: {live}).\n"
-            f"  Opening it from a test inflates recorded real revenue and can arm a\n"
-            f"  real withdrawToken() once the total crosses $1000.\n"
+            f"  Opening it from a test inflates the recorded real revenue that\n"
+            f"  `jdl status` reports, and can write test rows into the live risk\n"
+            f"  ledger (risk_events) that the daily loss cap reads.\n"
             f"  Use jdl_flash.test_db_guard.isolated_database(), or set one of\n"
             f"  {', '.join(DB_PATH_ENV_ALIASES)} to a temporary path."
         )
