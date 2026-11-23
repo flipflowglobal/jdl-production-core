@@ -410,13 +410,6 @@ PROTOCOLS: Dict[str, dict] = {
         'tokens':  ['USDC','WETH','WBTC','DAI','USDT','ARB'],
         'desc':    'Aave V3 Pool  (0.05% fee)',
     },
-    'RADIANT': {
-        'address': '0xF4B1486DD74D07706052A33d31d7c0AAFD0659E1',
-        'fee_bps':  9,
-        'type':    'aave',
-        'tokens':  ['USDC','WETH','WBTC'],
-        'desc':    'Radiant Capital  (0.09% fee, Aave-fork)',
-    },
     'UNI_V3_USDC_WETH_005': {
         'address': '0xC6962004f452bE9203591991D15f6b388e09E8D0',
         'fee_bps':  5,
@@ -771,6 +764,29 @@ class ProtocolFinder:
     def __init__(self, w3=None):
         self._w3 = w3 if w3 is not None else get_w3()
 
+    _GET_RESERVE_DATA = bytes.fromhex('35ea6a75')   # Aave V3 Pool.getReserveData(address)
+
+    def _aave_v3_atoken(self, pool: str, token_sym: str) -> Optional[str]:
+        """The aToken holding an Aave V3 reserve's liquidity, read from the Pool.
+
+        Aave keeps a reserve's underlying in its aToken contract, not in the
+        Pool, so the Pool's own balance says nothing about what can be borrowed.
+        getReserveData returns ReserveData(Legacy); aTokenAddress is word 8.
+        """
+        addr = _TOKEN_ADDR.get(token_sym)
+        if not (self._w3 and WEB3_OK and addr):
+            return None
+        try:
+            raw = bytes(_eth_call(self._w3, {'to': _w3_cs(pool),
+                                             'data': '0x' + (self._GET_RESERVE_DATA + _abi_w_addr(addr)).hex()},
+                                  'latest'))
+            if len(raw) < 9 * 32:
+                return None
+            atoken = '0x' + raw[8 * 32 + 12: 9 * 32].hex()
+            return None if int(atoken, 16) == 0 else _w3_cs(atoken)
+        except Exception:
+            return None
+
     def _token_balance(self, token_sym: str, holder: str) -> float:
         """Returns token balance of holder in human-readable units."""
         if not (self._w3 and WEB3_OK):
@@ -791,8 +807,9 @@ class ProtocolFinder:
         liq_score = min(usdc_liq / 1_000_000, 10.0) * 40.0
         return fee_score + liq_score
 
-    def discover(self, eth_price: float = 2000.0) -> List[dict]:
-        """Query each protocol and return results ranked by score (lower fee + higher liquidity)."""
+    def discover(self) -> List[dict]:
+        """Read each source's live liquidity and rank by score (lower fee + more
+        liquidity). Nothing is 'available' unless a live read shows liquidity."""
         results = []
         for name, cfg in PROTOCOLS.items():
             entry = {
@@ -803,13 +820,17 @@ class ProtocolFinder:
                 'address':      cfg['address'],
                 'tokens':       cfg['tokens'],
                 'liquidity':    {},
-                'available':    True,
+                'available':    False,
                 'live':         False,
             }
             usdc_liq = 0.0
             if self._w3 and WEB3_OK:
                 for sym in cfg['tokens'][:4]:
-                    bal = self._token_balance(sym, cfg['address'])
+                    holder = (self._aave_v3_atoken(cfg['address'], sym)
+                              if cfg['type'] == 'aave' else cfg['address'])
+                    if holder is None:
+                        continue
+                    bal = self._token_balance(sym, holder)
                     if bal >= 0:
                         entry['liquidity'][sym] = bal
                         entry['live'] = True
@@ -821,9 +842,6 @@ class ProtocolFinder:
         results.sort(key=lambda x: x['score'], reverse=True)
         return results
 
-    def best(self, eth_price: float = 2000.0) -> dict:
-        sources = self.discover(eth_price)
-        return sources[0] if sources else PROTOCOLS['BALANCER_V2']
 
 # ─────────────────────────────────────────────
 #  OPPORTUNITY SCANNER
@@ -1771,36 +1789,41 @@ async def menu_protocols():
     print(_chain_line())
     print(f"\n  {C.DIM}Querying Arbitrum One for deployed flash loan sources…{C.RESET}\n")
     feed   = PriceFeed()
-    eth_p  = feed.eth_price()
     finder = ProtocolFinder(feed._w3)
 
-    sources = finder.discover(eth_p)
+    sources = finder.discover()
 
     print(f"  {'#':<3} {'Protocol':<30} {'Fee':>5} {'USDC Liq':>12} {'WETH Liq':>10} {'Score':>7} {'Live'}")
     print(f"  {'─'*3} {'─'*30} {'─'*5} {'─'*12} {'─'*10} {'─'*7} {'─'*4}")
     for i, s in enumerate(sources, 1):
-        usdc = s['liquidity'].get('USDC', 0.0)
-        weth = s['liquidity'].get('WETH', 0.0)
         fee_str = f"{s['fee_bps']/100:.2f}%" if s['fee_bps'] > 0 else f"{C.BGREEN}FREE{C.RESET}"
         live_sym = f"{C.BGREEN}✓{C.RESET}" if s['live'] else f"{C.DIM}?{C.RESET}"
         avail_col = C.BGREEN if s['available'] else C.DIM
-        usdc_str = f"${usdc:>10,.0f}" if usdc > 0 else f"{C.DIM}{'unknown':>10}{C.RESET}"
-        weth_str = f"{weth:>9.2f}" if weth > 0 else f"{C.DIM}{'unknown':>9}{C.RESET}"
+        # A live read (even 0) is shown as read; '—' = the source doesn't hold
+        # that token; 'unknown' = the read failed. Never conflated.
+        def _liq(sym, fmt, width):
+            if sym in s['liquidity']:
+                return fmt(s['liquidity'][sym])
+            return f"{C.DIM}{('—' if sym not in s['tokens'] else 'unknown'):>{width}}{C.RESET}"
+        usdc_str = _liq('USDC', lambda v: f"${v:>10,.0f}", 11)
+        weth_str = _liq('WETH', lambda v: f"{v:>9.2f}", 9)
         print(f"  {C.CYAN}{i:<3}{C.RESET} {avail_col}{s['desc']:<30}{C.RESET} {fee_str:>5}  {usdc_str}  {weth_str}  {s['score']:>7.1f}  {live_sym}")
 
-    print(f"\n  {C.BOLD}Best source:{C.RESET} {C.BGREEN}{sources[0]['desc']}{C.RESET}  "
-          f"(fee {sources[0]['fee_bps']/100:.2f}%)")
-    print(f"  Address: {C.CYAN}{sources[0]['address']}{C.RESET}")
-    print(f"  Tokens:  {C.DIM}{', '.join(sources[0]['tokens'])}{C.RESET}")
-
+    aave = next((s for s in sources if s['name'] == 'AAVE_V3'), None)
+    aave_usdc = aave['liquidity'].get('USDC', 0.0) if aave else 0.0
+    aave_s = f"${aave_usdc:,.0f} USDC lendable" if aave_usdc > 0 else "liquidity unavailable (no live read)"
     print(f"""
-  {C.BOLD}How flash loans work without a funded wallet:{C.RESET}
-  {C.DIM}1. Borrow from protocol (e.g. Balancer V2 at 0% fee){C.RESET}
-  {C.DIM}2. Execute arbitrage swap — profit stays in the callback{C.RESET}
-  {C.DIM}3. Repay loan + fee from profit — net gain kept{C.RESET}
-  {C.DIM}4. Gas paid via Gelato relay (free) or embedded in profit (PEG){C.RESET}
-  {C.BYELLOW}  → Set FLASH_CONTRACT_ADDRESS in .env to go live.{C.RESET}
-  {C.BYELLOW}  → Until then, system runs in scan mode (logging opps).{C.RESET}
+  {C.BOLD}What this system borrows from:{C.RESET} Aave V3 only — NexusFlashReceiver calls
+  Pool.flashLoanSimple, premium 0.05%, {aave_s}.
+  {C.DIM}The other rows are shown for comparison; borrowing from them needs a different
+  receiver contract. Unknown means no live read, not zero.{C.RESET}
+
+  {C.BOLD}How a trade runs:{C.RESET}
+  {C.DIM}1. The receiver borrows USDC from Aave and swaps USDC→WETH→USDC in one transaction
+  2. If the round trip does not cover the loan + premium, the whole tx reverts
+     (only gas is lost); otherwise Aave is repaid and the profit goes to the owner
+  3. Gas: paid by the wallet (DIRECT) or by Gelato from the profit (GELATO_ENABLED=1){C.RESET}
+  {C.BYELLOW}  → `jdl deploy receiver`, set FLASH_CONTRACT_ADDRESS, then `jdl ready`.{C.RESET}
 """)
     input(f"  {C.DIM}Press ENTER…{C.RESET}")
 
@@ -2238,7 +2261,7 @@ def menu_connection():
             if cs.get('balance_eth') is not None:
                 print(f"    Wallet:      {C.CYAN}{WALLET}{C.RESET}")
                 print(f"    ETH balance: {C.BGREEN}{cs['balance_eth']:.6f} ETH{C.RESET}  "
-                      f"{C.DIM}(zero is fine — PEG/Gelato pay gas){C.RESET}")
+                      f"{C.DIM}(zero only works with GELATO_ENABLED=1; DIRECT needs ≥ MIN_GAS_ETH){C.RESET}")
             else:
                 print(f"    Wallet:      {C.CYAN}{WALLET}{C.RESET}  {C.DIM}(balance read failed){C.RESET}")
         else:
