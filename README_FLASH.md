@@ -70,6 +70,44 @@ sudo apt update && sudo apt install -y git && git clone https://github.com/flipf
 `./start.sh` detects the platform, installs dependencies, creates `~/jdl/.env` from
 `.env.template` (mode 0600) and installs the `jdl` command. Later: `jdl update`.
 
+### Or: every step with one script
+
+```bash
+cd ~/jdl-production-core && bash scripts/golive.sh
+```
+
+It brings the code up to date (`jdl update`), then runs sections 3–7 in order —
+self-test, wallet, RPC, Sepolia rehearsal, mainnet receiver, dry run, live — each one
+as **check → fix → check again**, through the same `jdl` commands described below:
+
+| Step | Done when |
+|------|-----------|
+| `selftest` | `jdl test` passes on this device (output in `~/jdl/selftest.log`; cached per commit) |
+| `wallet` | `~/jdl/.env` holds a usable key that is not one of the exposed ones (it creates one, or replaces an exposed one after you type `replace`) |
+| `rpc` | no exposed RPC key is in use (asks for a new one, without echo) and both Arbitrum One and Arbitrum Sepolia answer |
+| `sepolia` | test router, your receiver and a real flash loan on Arbitrum Sepolia, verified on-chain; test tokens returned |
+| `mainnet` | your receiver on Arbitrum One, read back on-chain; `jdl ready` passes except *Live execution* |
+| `dryrun` | the supervised engine has run with `LIVE_EXECUTION=0` for `--dry-run-hours` (default 72) and logged real cycles |
+| `live` | you typed `arbitrum-one live` → `LIVE_EXECUTION=1` → `jdl ready` says READY → supervised engine restarted |
+
+Every transaction still shows its plan and waits for you to type the network name.
+When a step needs something only you can do — faucet funds, ETH on Arbitrum One,
+the dry-run hours — it says exactly what and exits with code **3**; run the script
+again when it's there and it resumes at that step. Code **1** means a step failed
+(the reason is printed); **0** means every step is complete. Re-running when
+everything is done changes nothing.
+
+```bash
+bash scripts/golive.sh status         # which steps are done, receivers, supervisor PID
+bash scripts/golive.sh stop           # stop the supervised engine
+bash scripts/golive.sh --from mainnet # start at a later step
+bash scripts/golive.sh --no-update    # skip `jdl update`
+```
+
+`~/jdl/golive.json` keeps only what can't be read back from the chain: the receiver
+address per chain, the dry-run clock, the supervisor PID and the last self-tested
+commit — never a key.
+
 <a id="wallet"></a>
 ## 3. Create the wallet
 
@@ -142,10 +180,12 @@ its routes are Arbitrum One pools — and says so rather than pretending.
    type `arbitrum-one`, and after mining reads back `owner()`, `AAVE_POOL()` and
    `UNISWAP_V3_ROUTER()` to prove the contract is wired as intended.
 3. Set `FLASH_CONTRACT_ADDRESS` in `~/jdl/.env` to the printed address.
-4. `jdl ready` — repeat until it says **READY**. It checks config, RPC, chain id,
-   the signing key, that `FLASH_CONTRACT_ADDRESS` has code, funding for the active
-   route, the profit floor, and that the daemon has live routes on this chain.
-   (Ownership is proven at deploy time, by the read-back in step 2.)
+4. `jdl ready` — fix what it reports until the only check left failing is
+   **Live execution enabled**: that one passes only with `LIVE_EXECUTION=1`, which
+   comes after the dry run (section 7). It checks config, RPC, chain id, the signing
+   key, that `FLASH_CONTRACT_ADDRESS` has code, funding for the active route, the
+   profit floor, and that the daemon has live routes on this chain. (Ownership is
+   proven at deploy time, by the read-back in step 2.)
 
 `FlashZeroGas.sol` and `ProfitPaymaster.sol` in `contracts/` are not used by the
 engine — deploy only `NexusFlashReceiver`.
@@ -178,12 +218,18 @@ jdl start flashloan          # interactive dashboard (same as: jdl run, flashloa
 Start with `LIVE_EXECUTION=0`: the loop builds real calldata for every real edge
 and reports `DRY-RUN` instead of sending. Leave it for a few days and read `[5]`
 and the log: if the edges you see would not have covered gas, live mode would not
-have earned either. Then set `LIVE_EXECUTION=1` and run it unattended:
+have earned either. Then set `LIVE_EXECUTION=1`, run `jdl ready` — now it must say
+**READY** — and run it unattended:
 
 ```bash
 jdl supervisor               # auto-restarts the engine on crash (max 20/hour)
 jdl supervisor swarm         # or: supervise the parallel scanner instead
 ```
+
+The supervisor runs the engine headless (`python -m jdl_flash.engine_daemon`: the
+automation loop of `[1]`, no menu) and logs to `~/.flash_loan_engine/daemon.log`.
+On Termux, `termux-wake-lock` keeps Android from suspending it (`golive.sh` takes it
+for you).
 
 As a systemd service (Linux):
 
@@ -311,6 +357,7 @@ A ledger that can't be read shows as `unavailable (reason)` — never as $0.00.
 ```
 jdl-production-core/
 ├── start.sh, setup.sh              # install / launch
+├── scripts/golive.sh               # every go-live step in order (`jdl golive`)
 ├── .env.template                   # every setting the code reads
 ├── contracts/contracts/
 │   ├── NexusFlashReceiver.sol      # the deployed executor (Aave V3 flash loan + swaps)
@@ -321,6 +368,8 @@ jdl-production-core/
 │   └── jdl_flash/
 │       ├── flash_loan_engine.py    # engine, dashboard, executors
 │       ├── cli.py                  # the `jdl` command
+│       ├── golive.py               # `jdl golive`: the go-live steps, resumable
+│       ├── engine_daemon.py        # the headless loop `jdl supervisor` runs
 │       ├── risk_limits.py          # pre-trade risk gate
 │       ├── wallet.py               # `jdl wallet`
 │       ├── deploy_receiver.py, deploy_gelato.py, deploy_mock_router.py

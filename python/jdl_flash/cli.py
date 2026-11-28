@@ -44,6 +44,7 @@ _PACKAGED_TESTS = [
     "test_broadcast_guard.py",
     "test_sepolia.py",
     "test_wallet.py",
+    "test_golive.py",
     "test_cli.py",
     # The database-guard suite. Listed so `jdl test` (and therefore CI, which
     # runs exactly this list) actually executes it: it was missing here, which
@@ -140,6 +141,14 @@ def cmd_wallet(args: argparse.Namespace) -> int:
     for line in wallet.report(result):
         print(f"  {line}" if line else "")
     return 0
+
+
+def cmd_golive(argv) -> int:
+    """`jdl golive` — every step from a fresh device to live trading, each one
+    checked, fixed and re-checked; resumable. See jdl_flash/golive.py."""
+    from jdl_flash import golive
+
+    return golive.main(list(argv) if isinstance(argv, (list, tuple)) else [])
 
 
 def cmd_testnet_flash(_args: argparse.Namespace) -> int:
@@ -502,6 +511,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_wallet.set_defaults(func=cmd_wallet)
 
     sub.add_parser(
+        "golive",
+        help="run every go-live step in order: self-test, wallet, RPC, Sepolia rehearsal, mainnet "
+             "deploy, dry run, live (`jdl golive --help`)",
+    ).set_defaults(func=cmd_golive)
+
+    sub.add_parser(
         "testnet-flash",
         help="Arbitrum Sepolia: broadcast one real flash loan through your receiver and verify it",
     ).set_defaults(func=cmd_testnet_flash)
@@ -596,6 +611,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["golive"]:
+        # golive owns its options (--from, --dry-run-hours, …); hand them over whole.
+        return cmd_golive(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

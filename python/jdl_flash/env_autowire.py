@@ -231,6 +231,32 @@ def set_values(
     return sorted(to_write)
 
 
+def remove_keys(keys: Iterable[str], target: Path = CANONICAL_ENV) -> List[str]:
+    """Delete every assignment of `keys` from `target` (atomically, 0600).
+
+    For values that must not linger — a compromised API key, a receiver address
+    from another network — where leaving the line blank would still be read as
+    "set" by tools that only check for presence. Comments are kept. Returns the
+    sorted keys that were actually present.
+    """
+    target = Path(target)
+    if not target.is_file():
+        return []
+    drop = set(keys)
+    removed = set()
+    kept = []
+    for line in target.read_text().splitlines():
+        stripped = line.strip()
+        m = _LINE_RE.match(stripped) if stripped and not stripped.startswith("#") else None
+        if m and m.group(1) in drop:
+            removed.add(m.group(1))
+            continue
+        kept.append(line)
+    if removed:
+        _atomic_write(target, "\n".join(kept) + "\n")
+    return sorted(removed)
+
+
 def _write_back(target: Path, filled: Dict[str, tuple]) -> None:
     lines = target.read_text().splitlines()
     written = set()

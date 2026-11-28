@@ -181,7 +181,9 @@ class DaemonProc:
     def restart_count(self): now=time.time(); return sum(1 for t in self._hist if now-t<3600)
 
 TARGETS = {
-    'engine': 'jdl_flash.flash_loan_engine',
+    # The headless loop, not the `flashloan` dashboard: a supervised process has
+    # no terminal, and the dashboard exits on EOF the moment it asks for input.
+    'engine': 'jdl_flash.engine_daemon',
     'swarm':  'jdl_flash.swarm_daemon',
 }
 

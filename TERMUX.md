@@ -29,6 +29,23 @@ Then jump to step 4 below (`jdl integrate`).
 > (repo scope) pasted at the HTTPS password prompt, `gh auth login`, or an SSH key with
 > the `git@github.com:…` URL. Once cloned, everything else is local and needs no token.
 
+## Go live — one script
+
+Once installed, one script takes you the rest of the way — self-test, a new wallet,
+RPC check, a real flash loan on Arbitrum Sepolia, your receiver on Arbitrum One, a
+dry run, then live:
+
+```bash
+cd ~/projects/jdl-production-core && bash scripts/golive.sh
+```
+
+It stops and tells you exactly what it needs when it is waiting on you — the wallet
+address to fund from the faucets, ETH on Arbitrum One, the remaining dry-run hours —
+and resumes where it stopped when you run it again. Every transaction still asks you
+to type the network name, and going live asks you to type `arbitrum-one live`.
+`bash scripts/golive.sh status` shows progress; `bash scripts/golive.sh stop` stops
+the engine. Full table of steps: [`README_FLASH.md`](README_FLASH.md#install).
+
 Prefer to do it by hand? The step-by-step blocks follow.
 
 ## Install in order — copy-paste each block
@@ -140,6 +157,7 @@ Every command above is a `jdl` subcommand (`jdl --help` lists them all):
 
 | Command | What it does |
 |---------|--------------|
+| `jdl golive` | Every go-live step in order, resumable (`scripts/golive.sh` also runs `jdl update` first) |
 | `jdl install` | Re-run setup: install deps, auto-wire `.env` (same as `bash setup.sh`) |
 | `jdl start flashloan` | Launch the interactive engine |
 | `jdl test system` | Run the full test suite; auto-heals `.env` and retries on failure |

@@ -31,6 +31,7 @@ Run:  jdl deploy mock-router [--withdraw]
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -309,11 +310,13 @@ def _resume_hint(router: str) -> int:
 
 
 def _print_next_steps(router: str) -> None:
+    if os.environ.get("JDL_GOLIVE"):
+        return  # `jdl golive` is driving and does these steps itself
     print("\nNext steps:")
     print(f"  1. TESTNET_MOCK_ROUTER={router} is in ~/jdl/.env")
     print("  2. jdl deploy receiver                       (wires the receiver to this router)")
     print("  3. add FLASH_CONTRACT_ADDRESS=<printed address> to ~/jdl/.env")
-    print("  4. python3 -m jdl_flash.test_testnet_flashloan (broadcasts a real test flash loan)")
+    print("  4. jdl testnet-flash                         (broadcasts a real test flash loan)")
 
 
 if __name__ == "__main__":

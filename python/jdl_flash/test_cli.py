@@ -66,6 +66,7 @@ def main():
         "update": cli.cmd_update,
         "integrate": cli.cmd_integrate,
         "testnet-flash": cli.cmd_testnet_flash,
+        "golive": cli.cmd_golive,
     }
     for name, expected_func in routing.items():
         args = parser.parse_args([name])

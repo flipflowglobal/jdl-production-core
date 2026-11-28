@@ -112,6 +112,18 @@ with no duplicated logic. Other verbs:
 
 Extra args pass through: `./start.sh setup --no-start`, `./start.sh test --quick`.
 
+### Go live — every step, one script
+
+```bash
+bash scripts/golive.sh      # update → self-test → wallet → RPC → Sepolia rehearsal →
+                            # mainnet receiver → dry run → live; resumable
+```
+
+Each step is checked, fixed through the normal `jdl` commands (every transaction still
+asks you to type the network name), and checked again. It stops with exit code 3 and
+says exactly what it needs when it is waiting on you (faucet funds, ETH, dry-run time) —
+re-run it and it resumes there. Details: [`README_FLASH.md`](README_FLASH.md#install).
+
 ## Quick Start (Termux)
 
 ```bash
@@ -148,6 +160,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl deploy mock-router [--withdraw]` | Arbitrum Sepolia: deploy/seed (or drain) the test swap router |
 | `jdl testnet-flash` | Arbitrum Sepolia: one real flash loan through your receiver, verified on-chain |
 | `jdl ready` | Go-live checklist — every precondition for live trading, with what's missing |
+| `jdl golive [status\|stop] [--from STEP] [--dry-run-hours H]` | Every go-live step in order, check → fix → re-check, resumable (`scripts/golive.sh` = `jdl update` + this) |
 | `jdl connectivity` | Prove each runtime reaches the chain and is on the right chain id |
 | `jdl status` | One-shot snapshot: daemon liveness, execution count, revenue |
 | `jdl show flashloans [--interval N] [--once]` | Stream live activity/logs (`--once` for a single snapshot) |
@@ -265,6 +278,7 @@ remappings = [
 
 | Command | What it does |
 |---------|--------------|
+| `bash scripts/golive.sh` | Every go-live step from a fresh device to live trading, resumable (`status`, `stop`, `--from STEP`, `--no-update`) |
 | `bash scripts/userland-setup.sh` | UserLAnd/glibc one command: setup → **interactive `.env` entry** → verify → start (`--no-apt`, `--no-start`, `-y`) |
 | `bash scripts/run-all-tests.sh` | Full cross-language test suite (python + rust + node + solidity), mirroring CI (`--quick`, `--strict`) |
 | `bash scripts/termux-install.sh` | One-command Termux install: packages → clone → setup → verify (bootstrap via `git clone`, since this repo is private) |

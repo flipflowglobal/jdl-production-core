@@ -101,25 +101,25 @@ def test_target_resolution(check):
     """The original target-resolution suite, unchanged."""
     os.environ.pop("SUPERVISOR_TARGET", None)
 
-    check(fs.resolve_target(None) == "jdl_flash.flash_loan_engine",
-          "no spec, no env var -> defaults to the legacy engine (unchanged behavior)")
-    check(fs.resolve_target("engine") == "jdl_flash.flash_loan_engine",
-          "'engine' resolves to the legacy engine module")
+    check(fs.resolve_target(None) == "jdl_flash.engine_daemon",
+          "no spec, no env var -> defaults to the headless engine daemon")
+    check(fs.resolve_target("engine") == "jdl_flash.engine_daemon",
+          "'engine' resolves to the headless engine daemon")
     check(fs.resolve_target("swarm") == "jdl_flash.swarm_daemon",
           "'swarm' resolves to the always-on swarm daemon module")
     check(fs.resolve_target("some.custom.module") == "some.custom.module",
           "a raw dotted module path passes through unchanged")
-    check(fs.resolve_target("garbage") == "jdl_flash.flash_loan_engine",
-          "an unrecognized, non-dotted spec falls back to the legacy engine, not a crash")
+    check(fs.resolve_target("garbage") == "jdl_flash.engine_daemon",
+          "an unrecognized, non-dotted spec falls back to the engine daemon, not a crash")
 
     os.environ["SUPERVISOR_TARGET"] = "swarm"
     check(fs.resolve_target(None) == "jdl_flash.swarm_daemon",
           "SUPERVISOR_TARGET env var is honored when no explicit spec is passed")
-    check(fs.resolve_target("engine") == "jdl_flash.flash_loan_engine",
+    check(fs.resolve_target("engine") == "jdl_flash.engine_daemon",
           "an explicit spec overrides the SUPERVISOR_TARGET env var")
     os.environ.pop("SUPERVISOR_TARGET", None)
 
-    check(fs.TARGETS == {"engine": "jdl_flash.flash_loan_engine", "swarm": "jdl_flash.swarm_daemon"},
+    check(fs.TARGETS == {"engine": "jdl_flash.engine_daemon", "swarm": "jdl_flash.swarm_daemon"},
           "TARGETS maps exactly the two supported keys")
 
 
@@ -591,6 +591,55 @@ def test_unreadable_ledger_is_never_zero(check):
               "the status line shows 'unavailable', not $0.00", line)
 
 
+def test_supervised_engine_runs_without_a_terminal(check):
+    """The supervisor's engine target must keep running with no TTY.
+
+    Regression: TARGETS['engine'] was the `flashloan` dashboard, which blocks on
+    input(). Under nohup / Termux:Boot / systemd stdin is not a terminal, so it
+    read EOF, printed "Goodbye." and exited in seconds; the supervisor restarted
+    it until MAX_RESTARTS and gave up — the automation loop never ran.
+    Runs the real target in a scratch $HOME with no key and no contract, so it
+    can only scan.
+    """
+    import subprocess
+    import time
+
+    home = Path(tempfile.mkdtemp(prefix="jdl_supervised_engine_"))
+    env = {k: v for k, v in os.environ.items()
+           if k not in DB_PATH_ENV_ALIASES and k not in (
+               "PRIVATE_KEY", "WALLET_PRIVATE_KEY", "FLASH_CONTRACT_ADDRESS", "CONTRACT_ADDRESS",
+               "LIVE_EXECUTION", "LIVE_EXEC", "LIVE_MODE", "SWARM_KEYS", "SWARM_CONTRACTS",
+               "JDL_TEST_DB_GUARD")}
+    env.update(HOME=str(home), FLASH_DB_PATH=str(home / "flash.db"), PYTHONUNBUFFERED="1",
+               PYTHONPATH=os.path.dirname(os.path.abspath(__file__)))
+    log = home / "daemon.log"
+    with open(log, "w") as out:
+        proc = subprocess.Popen([sys.executable, "-m", fs.TARGETS["engine"]], stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=subprocess.STDOUT, env=env,
+                                cwd=os.path.dirname(os.path.abspath(__file__)))
+    try:
+        deadline = time.time() + 90
+        while time.time() < deadline and "engine daemon:" not in log.read_text() and proc.poll() is None:
+            time.sleep(0.5)
+        started = "engine daemon:" in log.read_text()
+        time.sleep(6)  # the dashboard exited within ~6s of EOF; the daemon must not
+        alive = proc.poll() is None
+        text = log.read_text()
+        check(started, "the supervised engine starts its loop", text[-300:])
+        check(alive, "it is still running with stdin at EOF (no terminal)", f"exit={proc.poll()} {text[-300:]}")
+        check("Goodbye" not in text and "Select option" not in text,
+              "it never shows the interactive menu")
+        check("SCAN ONLY" in text, "with no contract it reports scan-only mode")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     passed = failed = 0
 
@@ -612,6 +661,7 @@ def main():
     test_unreadable_ledger_is_never_zero(check)
     test_production_import_does_not_arm_tripwire(check)
     test_env_override_wiring(check)
+    test_supervised_engine_runs_without_a_terminal(check)
 
     print(f"\nResults: {passed}/{passed + failed} passed")
     return 0 if failed == 0 else 1
