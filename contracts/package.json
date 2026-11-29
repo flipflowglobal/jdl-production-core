@@ -33,12 +33,15 @@
     "@openzeppelin/contracts": "^5.6.1"
   },
   "overrides": {
-    "adm-zip": ">=0.6.0",
+    "adm-zip": ">=0.6.1",
     "cookie": ">=0.7.0",
+    "diff": "^8.0.4",
+    "glob": "^14.0.6",
     "js-yaml": ">=4.3.2",
+    "minimatch": "^11.0.9",
     "serialize-javascript": ">=7.0.5",
     "tmp": ">=0.2.6",
-    "undici": ">=6.27.0 <7",
+    "undici": ">=6.29.1 <7",
     "uuid": ">=11.1.1",
     "ws": ">=8.21.0"
   }

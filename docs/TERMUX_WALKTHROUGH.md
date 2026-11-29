@@ -144,7 +144,8 @@ nano ~/jdl/.env
 ```
 
 `FLASH_CONTRACT_ADDRESS` is **optional** — the engine runs in scan mode without it.
-You only need it to execute live trades after deploying `FlashZeroGas.sol`.
+You need it to execute live trades: deploy your receiver with `jdl deploy receiver`
+and set it to the address that prints.
 
 > **Never commit `~/jdl/.env` or your private key anywhere.** It lives outside the repo
 > (`~/jdl/`) on purpose.
@@ -162,16 +163,19 @@ You get the interactive terminal dashboard. Menu options:
 
 | Key | Action |
 |-----|--------|
-| `[1]` | Start automation engine |
-| `[2]` | Scan for opportunities |
-| `[3]` | Gas strategy status |
-| `[4]` | Revenue log |
-| `[5]` | Algorithm dashboard |
+| `[1]` | Start the automation loop (quote → risk gate → simulate → execute) |
+| `[2]` | Scan now — best live round trip |
+| `[3]` | Execution route — DIRECT/GELATO, can it sign now, trades per route |
+| `[4]` | Revenue log — confirmed trades |
+| `[5]` | Live edge table — every fee-tier pair quoted now, losses included |
 | `[6]` | System status |
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
-| `[9]` | Discover flash loan protocols (live on-chain) |
+| `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
 | `[0]` | Exit |
+
+The full menu (`[c]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
+[`README_FLASH.md`](README_FLASH.md#run).
 
 Press **`[9]`** first to confirm live on-chain protocol discovery is working, then
 **`[2]`** to scan for opportunities.
@@ -263,19 +267,19 @@ bash scripts/security-audit.sh        # optional: quick secret/config audit afte
 
 ---
 
-## Zero-wallet-funding, explained
+## What you need to trade
 
-The engine borrows from already-deployed protocols, so your wallet needs **zero ETH**
-to start scanning:
+Scanning needs no funds: it only reads quotes (`eth_call`). Trading needs:
 
-- **Balancer V2** (`0xBA12...2C8`) — **0% fee**, best source
-- **Aave V3** (`0x794a...4aD`) — 0.09% fee
-- **Radiant Capital** (`0xF4B1...9E1`) — 0.09% fee
-- **Uniswap V3** — multiple pools, 0.05–0.30% fee
+- **A receiver you own.** `jdl deploy receiver` deploys `NexusFlashReceiver`; set
+  `FLASH_CONTRACT_ADDRESS` to the address it prints. It borrows from **Aave V3**
+  (`flashLoanSimple`, 0.05% premium) — the loan is repaid in the same transaction,
+  so no capital is needed for the loan itself.
+- **Gas, one of two ways.** `DIRECT` (default): the wallet pays in ETH and must hold
+  at least `MIN_GAS_ETH`. `GELATO_ENABLED=1`: Gelato pays and is reimbursed from each
+  trade's profit, so the wallet needs no ETH.
 
-Gas is covered by **Gelato Free Relay** (sponsors gas, deducts from output token) or
-**Flashbots PEG** (builder fee embedded in the flash callback, `gasPrice=0`). To execute
-live trades, set `FLASH_CONTRACT_ADDRESS` after deploying `FlashZeroGas.sol`.
+Rehearse the whole path on Arbitrum Sepolia first: [`docs/SEPOLIA_DRYRUN.md`](docs/SEPOLIA_DRYRUN.md).
 
 ---
 

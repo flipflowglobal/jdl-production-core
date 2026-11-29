@@ -43,6 +43,8 @@ _PACKAGED_TESTS = [
     "test_integrate.py",
     "test_broadcast_guard.py",
     "test_sepolia.py",
+    "test_wallet.py",
+    "test_golive.py",
     "test_cli.py",
     # The database-guard suite. Listed so `jdl test` (and therefore CI, which
     # runs exactly this list) actually executes it: it was missing here, which
@@ -117,6 +119,43 @@ def cmd_supervisor(args: argparse.Namespace) -> int:
     fs = _load_flash_supervisor()
     fs.FlashSupervisor(script=fs.resolve_target(args.target)).run()
     return 0
+
+
+def cmd_wallet(args: argparse.Namespace) -> int:
+    """`jdl wallet new` — create the owner key on this device; `jdl wallet address`
+    — show which address ~/jdl/.env's key controls. Neither ever prints a key."""
+    from jdl_flash import wallet
+
+    if args.action == "address":
+        address = wallet.configured_address()
+        if not address:
+            print("  No private key in ~/jdl/.env yet — create one with `jdl wallet new`.")
+            return 1
+        print(f"  {address}")
+        return 0
+    try:
+        result = wallet.create(replace=args.replace)
+    except wallet.WalletError as exc:
+        print(f"  ✗ {exc}")
+        return 1
+    for line in wallet.report(result):
+        print(f"  {line}" if line else "")
+    return 0
+
+
+def cmd_golive(argv) -> int:
+    """`jdl golive` — every step from a fresh device to live trading, each one
+    checked, fixed and re-checked; resumable. See jdl_flash/golive.py."""
+    from jdl_flash import golive
+
+    return golive.main(list(argv) if isinstance(argv, (list, tuple)) else [])
+
+
+def cmd_testnet_flash(_args: argparse.Namespace) -> int:
+    """`jdl testnet-flash` — broadcast one real flash loan on Arbitrum Sepolia
+    through your receiver and seeded MockV3Router, and verify it on-chain."""
+    from jdl_flash.test_testnet_flashloan import main as flash_main
+    return flash_main()
 
 
 def cmd_deploy(args: argparse.Namespace) -> int:
@@ -236,12 +275,11 @@ def cmd_show(args: argparse.Namespace) -> int:
 
     def _tick() -> None:
         nonlocal pos
-        tot = fs.total_profit()
-        ex = fs.exec_count()
+        execs, revenue = _ledger_summary(fs)
         alive = fs.PID_FILE.exists()
         pid = fs.PID_FILE.read_text().strip() if alive else None
         state = f"RUNNING (pid {pid})" if alive else "not running"
-        print(f"  [{time.strftime('%H:%M:%S')}] daemon={state}  execs={ex}  revenue=${tot:,.2f}")
+        print(f"  [{time.strftime('%H:%M:%S')}] daemon={state}  execs={execs}  revenue={revenue}")
         if log_file.exists():
             with log_file.open() as f:
                 f.seek(pos)
@@ -302,7 +340,7 @@ def _print_risk_status() -> None:
     try:
         from jdl_flash import flash_loan_engine as engine
 
-        for line in engine.CONFIG_ISSUES:
+        for line in engine.validate_env_config():
             print(f"  ⚠ config:          {line}")
 
         risk = engine.build_risk_governor().status()
@@ -324,15 +362,27 @@ def _print_risk_status() -> None:
         print(f"  Risk gate:         unavailable ({exc})")
 
 
+def _ledger_summary(fs) -> tuple[str, str]:
+    """(executions, revenue) as display strings from the supervisor's ledger reads.
+
+    An unreadable ledger is shown as unavailable with the reason — never as 0,
+    which would be indistinguishable from a bot that has earned nothing.
+    """
+    try:
+        return str(fs.exec_count()), f"${fs.total_profit():,.2f}"
+    except fs.LedgerUnavailable as exc:
+        unavailable = f"unavailable ({exc})"
+        return unavailable, unavailable
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     fs = _load_flash_supervisor()
-    tot = fs.total_profit()
-    ex = fs.exec_count()
+    execs, revenue = _ledger_summary(fs)
     alive = fs.PID_FILE.exists()
     pid = fs.PID_FILE.read_text().strip() if alive else None
     print(f"  Supervised daemon: {'RUNNING (pid ' + pid + ')' if alive else 'not running'}")
-    print(f"  Executions:        {ex}")
-    print(f"  Revenue:           ${tot:,.2f} / ${fs.THRESHOLD:,.0f} withdrawal threshold")
+    print(f"  Executions:        {execs}")
+    print(f"  Revenue:           {revenue}  (confirmed trades; profit is swept to the owner wallet each trade)")
     print(f"  Data dir:          {fs.DATA_DIR}")
     _print_risk_status()
     return 0
@@ -452,6 +502,25 @@ def build_parser() -> argparse.ArgumentParser:
                           help="mock-router only: return every seeded pool's test tokens to the wallet")
     p_deploy.set_defaults(func=cmd_deploy)
 
+    p_wallet = sub.add_parser("wallet", help="create the owner key on this device, or show its address")
+    p_wallet.add_argument("action", choices=["new", "address"],
+                          help="new: generate a key into ~/jdl/.env (prints only the address); "
+                               "address: show the address of the key already there")
+    p_wallet.add_argument("--replace", action="store_true",
+                          help="new only: back up ~/jdl/.env and replace an existing key")
+    p_wallet.set_defaults(func=cmd_wallet)
+
+    sub.add_parser(
+        "golive",
+        help="run every go-live step in order: self-test, wallet, RPC, Sepolia rehearsal, mainnet "
+             "deploy, dry run, live (`jdl golive --help`)",
+    ).set_defaults(func=cmd_golive)
+
+    sub.add_parser(
+        "testnet-flash",
+        help="Arbitrum Sepolia: broadcast one real flash loan through your receiver and verify it",
+    ).set_defaults(func=cmd_testnet_flash)
+
     sub.add_parser("status", help="one-shot snapshot: daemon liveness, execution count, revenue").set_defaults(
         func=cmd_status
     )
@@ -542,6 +611,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["golive"]:
+        # golive owns its options (--from, --dry-run-hours, …); hand them over whole.
+        return cmd_golive(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

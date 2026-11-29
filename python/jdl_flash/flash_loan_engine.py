@@ -12,15 +12,11 @@ import json
 import os
 import sys
 import time
-import math
 import hashlib
 import sqlite3
 import logging
 import threading
-import random
-import statistics
 import traceback
-from collections import deque
 from datetime   import datetime
 from pathlib    import Path
 from typing     import Dict, List, Optional, Tuple
@@ -177,11 +173,11 @@ PRIV_KEY    = _env('PRIVATE_KEY', 'WALLET_PRIVATE_KEY')
 WALLET      = _env('WALLET_ADDRESS', 'WALLET')
 ALCH_ARB    = _env('ALCHEMY_ARB_KEY', 'ALCHEMY_ARBITRUM_KEY')
 ALCH_ETH    = _env('ALCHEMY_ETH_KEY', 'ALCHEMY_ETHEREUM_KEY')
-FB_SECRET   = _env('FLASHBOTS_SECRET', 'FLASHBOTS_AUTH_KEY', 'FLASHBOTS_SIGNER_KEY')
 CONTRACT    = _env('FLASH_CONTRACT_ADDRESS', 'CONTRACT_ADDRESS')
-GELATO_KEY  = _env('GELATO_API_KEY')
-BICONOMY_K  = _env('BICONOMY_API_KEY')
-PAYMASTER   = _env('PAYMASTER_ADDRESS')
+# Only `jdl deploy gelato` needs this (a gasless deploy billed to Gelato
+# 1Balance). Trading through Gelato needs no key: callWithSyncFee is paid from
+# each trade's profit. Shown in the config menu so the operator can see it.
+GELATO_SPONSOR_KEY = _env('GELATO_SPONSOR_API_KEY', 'GELATO_API_KEY')
 CHAIN_ID    = env_int('CHAIN_ID', default=42161, minimum=1)
 # Multi-wallet swarm execution lanes (see wallet_lanes.py for why this needs one
 # deployed NexusFlashReceiver PER wallet, not a contract change): comma-separated
@@ -241,12 +237,8 @@ def _mask_rpc_url(url: str) -> str:
     url = re.sub(r'([?&](?:api[-_]?key|key)=)(\w{4})\w+', r'\1\2***', url, flags=re.IGNORECASE)
     return url
 
-FLASHBOTS_RELAY  = 'https://relay.flashbots.net'
-GELATO_RELAY     = 'https://relay.gelato.digital/relays/v2/call-with-sync-fee'
-MEV_SHARE_URL    = 'https://mev-share.flashbots.net'
 MIN_PROFIT_USD   = env_float('MIN_PROFIT_USD', default=0.50, minimum=0.0)
 MAX_LOAN_USD     = env_float('MAX_LOAN_USD', default=500_000.0, minimum=0.0)
-WITHDRAW_THRESH  = 1_000.0
 CYCLE_SEC        = 15
 
 # Live execution gate: when off, the engine builds real calldata but never broadcasts.
@@ -291,22 +283,17 @@ ZERO_ADDR  = '0x0000000000000000000000000000000000000000'
 #   protocol, pool, tokenIn, tokenOut, fee, minAmountOut, curveIndexIn, curveIndexOut, balancerPoolId
 _STEP_TUPLE = '(uint8,address,address,address,uint24,uint256,uint8,uint8,bytes32)'
 
-# Use real Uniswap V3 QuoterV2 prices instead of the simulated spread model.
-USE_REAL_QUOTES = env_bool('USE_REAL_QUOTES', 'REAL_QUOTES', default=False)
 REAL_LOAN_USD   = env_float('REAL_LOAN_USD', default=10_000.0, minimum=0.0)
 
-# ── Real-data-only policy ───────────────────────────────────────────────────
-# Simulated / sample / fabricated data (the OpportunityScanner spread model, fake
-# tx hashes, mock profit) is FORBIDDEN on any mainnet. It is permitted ONLY on
-# Arbitrum Sepolia (chainId 421614 — this system is Arbitrum-only, so that's the
-# relevant testnet, not Ethereum Sepolia's 11155111), where there is no real
-# money at stake.
+# ── Real data only ──────────────────────────────────────────────────────────
+# Every opportunity comes from live on-chain quotes; there is no simulated
+# scanner on any network. The scan routes are Arbitrum One pools (QuoterV2 and
+# the token addresses below), so on Arbitrum Sepolia (chainId 421614 — the
+# Arbitrum testnet, not Ethereum Sepolia's 11155111) the scanner reports that
+# rather than quoting addresses that hold no code there. Real Sepolia flash
+# loans run through `jdl testnet-flash` (docs/SEPOLIA_DRYRUN.md).
 SEPOLIA_CHAIN_ID = 421614
 IS_TESTNET  = CHAIN_ID == SEPOLIA_CHAIN_ID
-ALLOW_SIM   = IS_TESTNET                 # simulated paths reachable only on Arbitrum Sepolia
-# On mainnet, force live on-chain quotes regardless of the USE_REAL_QUOTES flag.
-if not ALLOW_SIM:
-    USE_REAL_QUOTES = True
 
 _SUPPORTED_CHAIN_IDS = (42161, SEPOLIA_CHAIN_ID)  # Arbitrum One, Arbitrum Sepolia
 
@@ -380,7 +367,11 @@ MAXIMISE_REVENUE = env_bool('MAXIMISE_REVENUE', 'MAX_REVENUE', default=False)
 # validate_env_config(), and live execution enabled, while config.ok() was
 # False. Any env_*() call added below this line reopens that hole.
 CONFIG_ISSUES = _config.issue_lines()   # operator-facing, empty when config is clean
-CONFIG_OK = _config.ok()
+# An unsupported CHAIN_ID parses fine but is just as unsafe to trade on: every
+# pool, token and quoter address here is an Arbitrum One / Sepolia address.
+# validate_env_config() reports it; this makes it close the gate as well.
+CHAIN_SUPPORTED = CHAIN_ID in _SUPPORTED_CHAIN_IDS
+CONFIG_OK = _config.ok() and CHAIN_SUPPORTED
 if not CONFIG_OK and LIVE_EXEC:
     LIVE_EXEC = False
 
@@ -418,13 +409,6 @@ PROTOCOLS: Dict[str, dict] = {
         'type':    'aave',
         'tokens':  ['USDC','WETH','WBTC','DAI','USDT','ARB'],
         'desc':    'Aave V3 Pool  (0.05% fee)',
-    },
-    'RADIANT': {
-        'address': '0xF4B1486DD74D07706052A33d31d7c0AAFD0659E1',
-        'fee_bps':  9,
-        'type':    'aave',
-        'tokens':  ['USDC','WETH','WBTC'],
-        'desc':    'Radiant Capital  (0.09% fee, Aave-fork)',
     },
     'UNI_V3_USDC_WETH_005': {
         'address': '0xC6962004f452bE9203591991D15f6b388e09E8D0',
@@ -617,32 +601,18 @@ def init_db():
             details      TEXT,
             found_at     TEXT
         );
-        CREATE TABLE IF NOT EXISTS pair_performance (
-            pair          TEXT PRIMARY KEY,
-            ema_weight    REAL DEFAULT 0.5,
-            scan_count    INTEGER DEFAULT 0,
-            opp_count     INTEGER DEFAULT 0,
-            total_profit  REAL DEFAULT 0.0,
-            last_seen     TEXT
-        );
-        CREATE TABLE IF NOT EXISTS ucb_state (
-            id      INTEGER PRIMARY KEY,
-            counts  TEXT,
-            rewards TEXT,
-            N       INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS q_table (
-            id   INTEGER PRIMARY KEY,
-            data TEXT
-        );
         CREATE TABLE IF NOT EXISTS config (
             key   TEXT PRIMARY KEY,
             value TEXT
         );
     """)
-    # Real-data-only: purge any legacy simulated/dry-run rows so revenue totals
-    # only ever reflect real on-chain executions. (Sepolia testnet rows are kept.)
-    con.execute("DELETE FROM executions WHERE tx_hash LIKE 'sim_%' OR tx_hash LIKE 'dry_%'")
+    # Real-data-only: purge legacy rows written by paths that no longer exist —
+    # simulated/dry-run executions, and the old Sepolia spread model's
+    # 'sepolia_testnet' rows and 'uni_v3+sushi' opportunities, none of which
+    # were ever on-chain. (Older databases may also still hold the retired
+    # ucb_state / q_table / pair_performance tables; nothing reads them.)
+    con.execute("DELETE FROM executions WHERE tx_hash LIKE 'sim_%' OR tx_hash LIKE 'dry_%' "
+                "OR tx_hash = 'sepolia_testnet'")
     con.execute("DELETE FROM opportunities WHERE protocol = 'uni_v3+sushi'")  # old simulated scanner
     con.commit()
     con.close()
@@ -663,50 +633,12 @@ def db_query(sql: str, params: tuple = ()) -> list:
         con.close()
 
 # ─────────────────────────────────────────────
-#  MATHEMATICAL ALGORITHMS
+#  PRICE SMOOTHING
 # ─────────────────────────────────────────────
 
-class EMAWeights:
-    ALPHA = 0.15
-    def __init__(self):  self._w: Dict[str,float] = {}
-    def update(self, pair: str, found: bool) -> float:
-        w = self._w.get(pair, 0.5)
-        self._w[pair] = self.ALPHA*(1.0 if found else 0.0) + (1-self.ALPHA)*w
-        return self._w[pair]
-    def get(self, pair: str) -> float: return self._w.get(pair, 0.5)
-    def ranked(self, pairs: list) -> list:
-        return sorted(pairs, key=lambda p: self.get(str(p)), reverse=True)
-
-
-class ZScoreDetector:
-    WINDOW = 20; THRESHOLD = 2.0
-    def __init__(self): self._h: Dict[str,deque] = {}
-    def update(self, key: str, v: float) -> float:
-        if key not in self._h: self._h[key] = deque(maxlen=self.WINDOW)
-        self._h[key].append(v)
-        h = list(self._h[key])
-        if len(h) < 3: return 0.0
-        mu = sum(h)/len(h)
-        sd = (sum((x-mu)**2 for x in h)/len(h))**0.5
-        return (v-mu)/sd if sd > 0 else 0.0
-    def is_anomaly(self, key: str, v: float) -> bool:
-        return abs(self.update(key, v)) > self.THRESHOLD
-
-
-class GARCH11:
-    def __init__(self, omega=1e-6, alpha=0.15, beta=0.80):
-        self.omega = omega; self.alpha = alpha; self.beta = beta
-        self.sigma2 = omega / max(1 - alpha - beta, 1e-9)
-    def update(self, ret: float) -> float:
-        self.sigma2 = max(self.omega + self.alpha*ret**2 + self.beta*self.sigma2, 1e-10)
-        return math.sqrt(self.sigma2)
-    def predict(self, h: int = 1) -> float:
-        lr = self.omega / max(1 - self.alpha - self.beta, 1e-9)
-        return math.sqrt(max(lr + (self.alpha+self.beta)**h*(self.sigma2-lr), 0))
-    def high_vol(self, pct: float = 4.0) -> bool: return self.predict()*100 > pct
-
-
 class KalmanPrice:
+    """Constant-velocity Kalman filter over the live pool price, so one noisy
+    QuoterV2 read does not jump the USD gas-cost estimate (PriceFeed.eth_price)."""
     def __init__(self, q=0.001, r=0.5):
         self.x=0.0; self.v=0.0; self.P=[[1,0],[0,1]]; self.Q=q; self.R=r; self._init=False
     def update(self, obs: float) -> float:
@@ -723,127 +655,6 @@ class KalmanPrice:
     @property
     def estimate(self): return self.x
 
-
-class OrnsteinUhlenbeck:
-    def __init__(self, theta=0.7, mu=0.0, sigma=0.02):
-        self.theta=theta; self.mu=mu; self.sigma=sigma; self.X=mu; self._obs: List[float]=[]
-    def update(self, x: float):
-        self._obs.append(x)
-        if len(self._obs) > 100: self._obs.pop(0)
-        if len(self._obs) >= 20:
-            self.mu = statistics.mean(self._obs)
-            n = len(self._obs)
-            cov = sum((self._obs[i]-self.mu)*(self._obs[i-1]-self.mu) for i in range(1,n))/(n-1)
-            var = statistics.variance(self._obs[:-1])
-            self.theta = max(0.01, -math.log(abs(cov)/max(var,1e-12)))
-        self.X = x
-    def half_life(self) -> float: return math.log(2)/max(self.theta,1e-6)
-    def reversion_prob(self, spread: float, horizon: int = 60) -> float:
-        decay = math.exp(-self.theta*horizon)
-        rem   = abs(spread-self.mu)*decay
-        denom = self.sigma*math.sqrt(max(1/(2*self.theta)*(1-math.exp(-2*self.theta*horizon)),1e-12))
-        z = rem/max(denom, 1e-9)
-        return max(0.0, 1.0 - z/4)
-
-
-class KellyCriterion:
-    REGIMES = {'BULL':1.2, 'NEUTRAL':1.0, 'BEAR':0.5}
-    def fraction(self, win_p: float, win_loss: float, regime: str = 'NEUTRAL') -> float:
-        p = min(max(win_p,0.01),0.99); b = max(win_loss,0.01); q = 1-p
-        raw = max(0.0,(p*b-q)/b/2)
-        return min(raw * self.REGIMES.get(regime,1.0), 0.20)
-
-
-class NewtonRaphsonAMM:
-    def __init__(self, iters=5): self.iters=iters
-    def out(self, rx, ry, ain, fee_bps=30) -> float:
-        af = ain*(1-fee_bps/10000); k=rx*ry
-        dy = af*ry/(rx+af)
-        for _ in range(self.iters):
-            fx = (rx+af)*(ry-dy)-k; dy -= fx/(-(rx+af)); dy=max(0.0,min(dy,ry-1e-9))
-        return dy
-    def impact_pct(self, rx, ry, ain, fee_bps=30) -> float:
-        spot=ry/max(rx,1e-12); ex=self.out(rx,ry,ain,fee_bps)/max(ain,1e-12)
-        return abs(spot-ex)/spot*100
-
-
-class BellmanFordArb:
-    def find(self, prices: Dict[Tuple,float], tokens: List[str]) -> Optional[List[str]]:
-        idx={t:i for i,t in enumerate(tokens)}; n=len(tokens)
-        dist=[float('inf')]*n; pred=[-1]*n; dist[0]=0.0
-        edges=[(idx[a],idx[b],-math.log(r)) for (a,b),r in prices.items() if r>0 and a in idx and b in idx]
-        for _ in range(n-1):
-            for u,v,w in edges:
-                if dist[u]+w < dist[v]: dist[v]=dist[u]+w; pred[v]=u
-        EPS = 1e-9
-        for u,v,w in edges:
-            if dist[u]!=float('inf') and dist[u]+w < dist[v]-EPS:
-                path=[]; vis=set(); ci=v
-                while ci not in vis: vis.add(ci); path.append(ci); ci=pred[ci]
-                path.append(ci); path.reverse()
-                return [tokens[i] for i in path]
-        return None
-
-
-class UCB1Bandit:
-    def __init__(self, n: int):
-        self.n=n; self.counts=[0]*n; self.rewards=[0.0]*n; self.N=0
-    def choose(self) -> int:
-        for i,c in enumerate(self.counts):
-            if c==0: return i
-        return max(range(self.n), key=lambda i:
-            self.rewards[i]/self.counts[i] + math.sqrt(2*math.log(self.N)/self.counts[i]))
-    def update(self, arm: int, r: float):
-        self.counts[arm]+=1; self.rewards[arm]+=r; self.N+=1
-    def best(self) -> int:
-        return max(range(self.n), key=lambda i: self.rewards[i]/max(self.counts[i],1))
-    def save(self):
-        db_exec('INSERT OR REPLACE INTO ucb_state VALUES(1,?,?,?)',
-                (json.dumps(self.counts), json.dumps(self.rewards), self.N))
-    def load(self):
-        row = db_query('SELECT counts,rewards,N FROM ucb_state WHERE id=1')
-        if row: self.counts=json.loads(row[0][0]); self.rewards=json.loads(row[0][1]); self.N=row[0][2]
-
-
-class QLearning:
-    NS=8; NA=7
-    def __init__(self, alpha=0.1, gamma=0.95, eps=0.2):
-        self.a=alpha; self.g=gamma; self.eps=eps
-        self.Q=[[0.0]*self.NA for _ in range(self.NS)]
-        self.ls=0; self.la=0
-    def encode(self, hv: bool, ws: bool, hg: bool) -> int: return int(hv)*4+int(ws)*2+int(hg)
-    def choose(self, s: int) -> int:
-        if random.random()<self.eps: return random.randint(0,self.NA-1)
-        return self.Q[s].index(max(self.Q[s]))
-    def update(self, r: float, ns: int):
-        td = r + self.g*max(self.Q[ns]) - self.Q[self.ls][self.la]
-        self.Q[self.ls][self.la] += self.a*td
-        self.eps = max(0.02, self.eps*0.9995)
-    def save(self):
-        db_exec('INSERT OR REPLACE INTO q_table VALUES(1,?)',
-                (json.dumps([v for row in self.Q for v in row]),))
-    def load(self):
-        row = db_query('SELECT data FROM q_table WHERE id=1')
-        if row:
-            flat=json.loads(row[0][0])
-            for i in range(self.NS): self.Q[i]=flat[i*self.NA:(i+1)*self.NA]
-
-
-class FourierCycle:
-    def __init__(self): self.prices: List[float]=[]
-    def add(self, p: float): self.prices.append(p); self.prices=self.prices[-256:]
-    def period_s(self, rate=CYCLE_SEC) -> Optional[float]:
-        n=len(self.prices)
-        if n<32: return None
-        mu=sum(self.prices)/n; x=[p-mu for p in self.prices]
-        mags=[]
-        for k in range(1,n//2):
-            re=sum(x[t]*math.cos(2*math.pi*k*t/n) for t in range(n))
-            im=sum(x[t]*math.sin(2*math.pi*k*t/n) for t in range(n))
-            mags.append((re**2+im**2,k))
-        if not mags: return None
-        _,kd=max(mags)
-        return (n/kd)*rate
 
 # ─────────────────────────────────────────────
 #  REVENUE TRACKER
@@ -953,6 +764,29 @@ class ProtocolFinder:
     def __init__(self, w3=None):
         self._w3 = w3 if w3 is not None else get_w3()
 
+    _GET_RESERVE_DATA = bytes.fromhex('35ea6a75')   # Aave V3 Pool.getReserveData(address)
+
+    def _aave_v3_atoken(self, pool: str, token_sym: str) -> Optional[str]:
+        """The aToken holding an Aave V3 reserve's liquidity, read from the Pool.
+
+        Aave keeps a reserve's underlying in its aToken contract, not in the
+        Pool, so the Pool's own balance says nothing about what can be borrowed.
+        getReserveData returns ReserveData(Legacy); aTokenAddress is word 8.
+        """
+        addr = _TOKEN_ADDR.get(token_sym)
+        if not (self._w3 and WEB3_OK and addr):
+            return None
+        try:
+            raw = bytes(_eth_call(self._w3, {'to': _w3_cs(pool),
+                                             'data': '0x' + (self._GET_RESERVE_DATA + _abi_w_addr(addr)).hex()},
+                                  'latest'))
+            if len(raw) < 9 * 32:
+                return None
+            atoken = '0x' + raw[8 * 32 + 12: 9 * 32].hex()
+            return None if int(atoken, 16) == 0 else _w3_cs(atoken)
+        except Exception:
+            return None
+
     def _token_balance(self, token_sym: str, holder: str) -> float:
         """Returns token balance of holder in human-readable units."""
         if not (self._w3 and WEB3_OK):
@@ -973,8 +807,9 @@ class ProtocolFinder:
         liq_score = min(usdc_liq / 1_000_000, 10.0) * 40.0
         return fee_score + liq_score
 
-    def discover(self, eth_price: float = 2000.0) -> List[dict]:
-        """Query each protocol and return results ranked by score (lower fee + higher liquidity)."""
+    def discover(self) -> List[dict]:
+        """Read each source's live liquidity and rank by score (lower fee + more
+        liquidity). Nothing is 'available' unless a live read shows liquidity."""
         results = []
         for name, cfg in PROTOCOLS.items():
             entry = {
@@ -985,13 +820,17 @@ class ProtocolFinder:
                 'address':      cfg['address'],
                 'tokens':       cfg['tokens'],
                 'liquidity':    {},
-                'available':    True,
+                'available':    False,
                 'live':         False,
             }
             usdc_liq = 0.0
             if self._w3 and WEB3_OK:
                 for sym in cfg['tokens'][:4]:
-                    bal = self._token_balance(sym, cfg['address'])
+                    holder = (self._aave_v3_atoken(cfg['address'], sym)
+                              if cfg['type'] == 'aave' else cfg['address'])
+                    if holder is None:
+                        continue
+                    bal = self._token_balance(sym, holder)
                     if bal >= 0:
                         entry['liquidity'][sym] = bal
                         entry['live'] = True
@@ -1003,18 +842,10 @@ class ProtocolFinder:
         results.sort(key=lambda x: x['score'], reverse=True)
         return results
 
-    def best(self, eth_price: float = 2000.0) -> dict:
-        sources = self.discover(eth_price)
-        return sources[0] if sources else PROTOCOLS['BALANCER_V2']
 
 # ─────────────────────────────────────────────
 #  OPPORTUNITY SCANNER
 # ─────────────────────────────────────────────
-GAS_STRATEGIES = [
-    'FLASHBOTS_PEG', 'MORPHO_0FEE', 'BALANCER_0FEE',
-    'GELATO_FREE',   'BICONOMY',    'RECURSIVE_FLASH', 'TWAP_LAG_ARB'
-]
-
 @dataclass
 class Opportunity:
     type:        str
@@ -1025,75 +856,8 @@ class Opportunity:
     buy_fee:     int
     sell_fee:    int
     dex_type:    int
-    vol:         float
-    kelly_frac:  float
+    source:      str            # which live quote produced it, e.g. 'UNI_V3_QUOTER'
     spread:      float = 0.0
-    source:      str   = 'BALANCER_V2'
-
-class OpportunityScanner:
-    def __init__(self, feed: PriceFeed):
-        self.feed    = feed
-        self.garch   = GARCH11()
-        self.ou      = OrnsteinUhlenbeck()
-        self.kelly   = KellyCriterion()
-        self.nr      = NewtonRaphsonAMM()
-        self.bf      = BellmanFordArb()
-        self.fourier = FourierCycle()
-        self.ema     = EMAWeights()
-        self.zscore  = ZScoreDetector()
-        self._last_eth = 0.0
-        self._scan_n   = 0
-
-    def scan(self) -> Optional[Opportunity]:
-        eth = self.feed.eth_price()
-        self.fourier.add(eth)
-        self._scan_n += 1
-        if self._last_eth > 0:
-            ret = (eth - self._last_eth) / self._last_eth
-            vol = self.garch.update(ret)
-        else:
-            vol = 0.01
-        self._last_eth = eth
-        if self.garch.high_vol(4.0):
-            return None
-        mispricing = 0.004 + random.gauss(0, 0.001)
-        zscore_val = self.zscore.update('WETH_USDC', mispricing)
-        if abs(zscore_val) < 0.5:
-            return None
-        loan_usdc = 100_000.0
-        rx_uni    = 5_000_000.0; ry_uni = rx_uni / max(eth, 1)
-        rx_su     = 4_980_000.0; ry_su  = rx_su  / max(eth*(1+mispricing), 1)
-        out_weth  = self.nr.out(rx_uni, ry_uni, loan_usdc, 5)
-        out_usdc  = self.nr.out(ry_su,  rx_su,  out_weth,  30)
-        gross     = out_usdc - loan_usdc
-        aave_fee  = loan_usdc * 0.0009
-        profit    = gross - aave_fee
-        if profit < MIN_PROFIT_USD:
-            return None
-        spread = profit / loan_usdc
-        self.ou.update(spread)
-        rev_p   = self.ou.reversion_prob(spread, 30)
-        kf      = self.kelly.fraction(min(0.75, rev_p), profit/max(loan_usdc*0.001,0.01))
-        sized   = min(loan_usdc * kf * 50, MAX_LOAN_USD)
-        s_prof  = profit * sized / loan_usdc
-        pair = 'USDC/WETH'
-        self.ema.update(pair, True)
-        db_exec("""
-            INSERT INTO opportunities(id,type,chain,protocol,profit_usd,status,details,found_at)
-            VALUES(?,?,?,?,?,?,?,?)""",
-            (hashlib.md5(f'{time.time()}{pair}'.encode()).hexdigest(),
-             'CROSS_DEX_SPOT','arbitrum','uni_v3+sushi',
-             round(s_prof,4),'pending',json.dumps({'spread':spread,'vol':vol}),
-             datetime.now().isoformat()))
-        return Opportunity(
-            type='CROSS_DEX_SPOT',
-            asset=USDC_NATIVE,
-            token_inter='0x82aF49447D8a07e3bd95BD0d56f35241523fBab1',
-            loan_usd=sized, profit_usd=s_prof,
-            buy_fee=500, sell_fee=3000, dex_type=1,
-            vol=vol, kelly_frac=kf, spread=spread,
-            source='BALANCER_V2'
-        )
 
 # ─────────────────────────────────────────────
 #  REAL UNISWAP V3 QUOTER  (live on-chain prices)
@@ -1125,33 +889,47 @@ class UniV3Quoter:
 class RealQuoteScanner:
     """Real cross-fee-tier arbitrage scan via QuoterV2:
     USDC --(feeA)--> WETH --(feeB)--> USDC.  profit = out - loan - aave_premium.
-    In efficient markets this is usually <= 0; that is the honest, correct result."""
+    In efficient markets this is usually <= 0; that is the honest, correct result.
+
+    The pools, tokens and QuoterV2 are Arbitrum One addresses, so the scanner is
+    not ready on any other chain — on Arbitrum Sepolia they hold no code and
+    every quote would come back empty, which looks exactly like "no edge".
+    """
     PAIRS = [(500,3000),(3000,500),(500,10000),(10000,500),(100,500),(500,100),(3000,10000),(10000,3000)]
+    NOT_ON_TESTNET = ("Arbitrum Sepolia: the scan routes are Arbitrum One pools (QuoterV2, native "
+                      "USDC, WETH), which have no code on Sepolia, so nothing is scanned here. "
+                      "Run a real Sepolia flash loan with `jdl testnet-flash` (docs/SEPOLIA_DRYRUN.md).")
     def __init__(self, feed: 'PriceFeed'):
         self.feed   = feed
         self.quoter = UniV3Quoter(feed._w3)
-        self.kelly  = KellyCriterion()
     def ready(self) -> bool:
-        return self.quoter.ready()
+        return CHAIN_ID == 42161 and self.quoter.ready()
     def best_roundtrip(self, loan_usdc: float):
         """Return (profit_base, buy_fee, sell_fee, usdc_out, weth_mid) for the best
         fee-tier pair, or None if no pool answered. profit_base may be negative."""
         if not self.quoter.ready():
             return None
-        amount_in = int(loan_usdc * 1e6)            # native USDC = 6 decimals
-        aave_fee  = amount_in * 5 // 10000          # Aave V3 flash premium = 0.05%
         best = None
         for buy_fee, sell_fee in self.PAIRS:
-            weth_out = self.quoter.quote(USDC_NATIVE, WETH_ARB_T, amount_in, buy_fee)
-            if not weth_out:
+            leg = self.roundtrip(loan_usdc, buy_fee, sell_fee)
+            if leg is None:
                 continue
-            usdc_out = self.quoter.quote(WETH_ARB_T, USDC_NATIVE, weth_out, sell_fee)
-            if not usdc_out:
-                continue
-            profit_base = usdc_out - amount_in - aave_fee
+            profit_base, usdc_out, weth_out = leg
             if best is None or profit_base > best[0]:
                 best = (profit_base, buy_fee, sell_fee, usdc_out, weth_out)
         return best
+    def roundtrip(self, loan_usdc: float, buy_fee: int, sell_fee: int):
+        """One live USDC->WETH->USDC quote: (profit_base, usdc_out, weth_out) in
+        base units after Aave's 0.05% premium, or None if either pool gave no quote."""
+        amount_in = int(loan_usdc * 1e6)            # native USDC = 6 decimals
+        aave_fee  = amount_in * 5 // 10000          # Aave V3 flash premium = 0.05%
+        weth_out = self.quoter.quote(USDC_NATIVE, WETH_ARB_T, amount_in, buy_fee)
+        if not weth_out:
+            return None
+        usdc_out = self.quoter.quote(WETH_ARB_T, USDC_NATIVE, weth_out, sell_fee)
+        if not usdc_out:
+            return None
+        return usdc_out - amount_in - aave_fee, usdc_out, weth_out
     def scan(self, loan_usdc: float = None) -> Optional[Opportunity]:
         loan_usdc = loan_usdc if loan_usdc is not None else REAL_LOAN_USD
         best = self.best_roundtrip(loan_usdc)
@@ -1162,7 +940,6 @@ class RealQuoteScanner:
         if profit_usd < MIN_PROFIT_USD:
             return None                              # no real edge (expected, efficient market)
         spread = profit_usd / max(loan_usdc, 1e-9)
-        kf = self.kelly.fraction(0.60, max(profit_usd, 0.01) / max(loan_usdc*0.0005, 0.01))
         db_exec("""
             INSERT INTO opportunities(id,type,chain,protocol,profit_usd,status,details,found_at)
             VALUES(?,?,?,?,?,?,?,?)""",
@@ -1175,7 +952,7 @@ class RealQuoteScanner:
             type='UNIV3_FEE_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
             loan_usd=loan_usdc, profit_usd=profit_usd,
             buy_fee=buy_fee, sell_fee=sell_fee, dex_type=0,
-            vol=0.0, kelly_frac=kf, spread=spread, source='UNI_V3_QUOTER')
+            spread=spread, source='UNI_V3_QUOTER')
 
 # ─────────────────────────────────────────────
 #  ADVANCED MODULE INTEGRATION  (real quotes only)
@@ -1273,63 +1050,6 @@ class AdvancedEngine:
                 series.append(out / 1e6)
         return series
 
-
-# ─────────────────────────────────────────────
-#  GAS SUBMITTER
-# ─────────────────────────────────────────────
-class FlashbotsPEG:
-    def submit(self, opp: Opportunity, eth_price: float) -> Optional[str]:
-        if not (PRIV_KEY and CONTRACT and WEB3_OK and requests):
-            return None
-        try:
-            from eth_account import Account
-            from eth_account.messages import encode_defunct
-            w3 = get_w3() or Web3(Web3.HTTPProvider(RPC_ARB, request_kwargs={'timeout':10}))
-            acc = Account.from_key(PRIV_KEY)
-            # A builder tip (e.g. 5% of opp.profit_usd converted to wei) is what a
-            # real Flashbots bundle needs to have any chance of inclusion on
-            # Ethereum L1 — via a coinbase transfer or a second tx in the bundle,
-            # neither of which this does. Left unimplemented rather than half-
-            # wired because this strategy is unreachable in this Arbitrum-only
-            # system anyway: `submit` only fires when CHAIN_ID == 1, and CHAIN_ID
-            # is validated elsewhere to be Arbitrum One/Sepolia only (Arbitrum's
-            # sequencer has no public mempool for a private relay to bypass in
-            # the first place — see NexusExecutor.simulate).
-            nonce = _nonce(w3, acc.address)
-            tx = {
-                'to': _w3_cs(CONTRACT),
-                'data': build_initiate_calldata(opp) or '0x',
-                'gas': 900_000, 'gasPrice': 0,
-                'nonce': nonce, 'chainId': CHAIN_ID, 'value': 0
-            }
-            signed  = acc.sign_transaction(tx)
-            raw_tx  = _raw_tx(signed)
-            raw     = raw_tx.hex() if raw_tx else '0x'
-            fb_acc  = Account.from_key(FB_SECRET) if FB_SECRET else acc
-            target  = _blk(w3) + 1
-            bundle  = {'jsonrpc':'2.0','id':1,'method':'eth_sendBundle',
-                       'params':[{'txs':[raw],'blockNumber':hex(target)}]}
-            body    = json.dumps(bundle)
-            msg     = encode_defunct(text='0x'+hashlib.sha256(body.encode()).hexdigest())
-            sig     = fb_acc.sign_message(msg).signature.hex()
-            hdr     = {'X-Flashbots-Signature':f'{fb_acc.address}:{sig}','Content-Type':'application/json'}
-            resp    = requests.post(FLASHBOTS_RELAY, data=body, headers=hdr, timeout=10)
-            return resp.json().get('result',{}).get('bundleHash')
-        except Exception as e:
-            logging.warning(f'FlashbotsPEG: {e}')
-            return None
-
-class GelatoSubmitter:
-    def submit(self, calldata: str = '0x') -> Optional[str]:
-        if not (CONTRACT and requests): return None
-        try:
-            r = requests.post(GELATO_RELAY, json={
-                'chainId':str(CHAIN_ID),'target':CONTRACT,
-                'data':calldata,'feeToken':'0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE'
-            }, timeout=10)
-            return r.json().get('taskId')
-        except Exception as e:
-            logging.warning(f'Gelato: {e}'); return None
 
 # ─────────────────────────────────────────────
 #  NEXUS FLASH RECEIVER — calldata builder + executor
@@ -1583,25 +1303,30 @@ def build_risk_governor():
 # ─────────────────────────────────────────────
 #  AUTOMATION DAEMON
 # ─────────────────────────────────────────────
+def execution_route() -> str:
+    """The one way this process puts a trade on-chain, fixed by configuration.
+
+    'GELATO' — initiateFlashLoanRelay through Gelato Relay; Gelato pays the gas
+               and is reimbursed from the trade's profit (GELATO_ENABLED=1).
+    'DIRECT' — initiateFlashLoan signed by PRIVATE_KEY; the wallet pays gas.
+
+    Recorded as `gas_method` on every execution row, so the ledger says how each
+    trade was actually sent.
+    """
+    return 'GELATO' if GELATO_ENABLED else 'DIRECT'
+
+
 class FlashDaemon:
     def __init__(self):
         self.feed    = PriceFeed()
-        self.scanner = OpportunityScanner(self.feed)
-        self.bandit  = UCB1Bandit(len(GAS_STRATEGIES))
-        self.qlearn  = QLearning()
-        self.peg     = FlashbotsPEG()
-        self.gelato  = GelatoSubmitter()
         self.nexus   = NexusExecutor()
         self.gelato_exec = GelatoExecutor()
         self.rqs     = RealQuoteScanner(self.feed)
-        self.finder  = ProtocolFinder(self.feed._w3)
         self.risk    = build_risk_governor()
         self.running = False
         self.cycle   = 0
         self.errors  = 0
         self.blocked = 0
-        self.bandit.load()
-        self.qlearn.load()
 
     def _optimal_loan(self) -> float:
         """Maximise-revenue sizing: largest real-profit loan via LoanOptimizer
@@ -1625,8 +1350,13 @@ class FlashDaemon:
         if self.rqs.ready():
             loan = self._optimal_loan() if MAXIMISE_REVENUE else REAL_LOAN_USD
             opp = self.rqs.scan(loan)              # real on-chain QuoterV2 prices only
-        elif ALLOW_SIM:
-            opp = self.scanner.scan()              # Sepolia testnet ONLY — simulated model
+        elif IS_TESTNET:
+            # Not a connection fault, so no reconnect: there is nothing on Sepolia
+            # for these routes to quote. Said every cycle rather than once, so a
+            # daemon left running on the wrong chain can't look like it's working.
+            if verbose:
+                print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} {RealQuoteScanner.NOT_ON_TESTNET}{C.RESET}")
+            return
         else:
             if verbose:
                 print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} no live RPC — refusing to "
@@ -1643,17 +1373,9 @@ class FlashDaemon:
         print(f"  {C.BGREEN}[{ts}]{C.RESET} {C.BOLD}EDGE FOUND{C.RESET}"
               f"  profit={C.BYELLOW}${opp.profit_usd:.3f}{C.RESET}"
               f"  loan={C.BCYAN}${opp.loan_usd:,.0f}{C.RESET}"
-              f"  vol={opp.vol*100:.2f}%"
-              f"  kelly={opp.kelly_frac*100:.1f}%"
+              f"  fees={opp.buy_fee}->{opp.sell_fee}"
               f"  src={C.DIM}{opp.source}{C.RESET}")
-        arm      = self.bandit.choose()
-        strategy = GAS_STRATEGIES[arm]
-        hv = self.scanner.garch.high_vol()
-        ws = opp.profit_usd > 5.0
-        hg = gas_g > 1.0
-        state = self.qlearn.encode(hv, ws, hg)
-        self.qlearn.ls = state; self.qlearn.la = arm
-        print(f"  {C.DIM}    strategy={strategy}  arm={arm}{C.RESET}")
+        route = execution_route()
         tx_hash = None
         mode    = 'SCAN'
         try:
@@ -1671,10 +1393,7 @@ class FlashDaemon:
                     # route the executor declined (costing nothing) is never
                     # confused with a broadcast that failed (costing gas).
                     broadcast = False
-                    if strategy == 'FLASHBOTS_PEG' and CHAIN_ID == 1:
-                        tx_hash = self.peg.submit(opp, eth_p)
-                        broadcast = bool(tx_hash)
-                    elif GELATO_ENABLED:
+                    if route == 'GELATO':
                         # Gasless: Gelato pays gas from profit and only returns a tx
                         # once it has waited for ExecSuccess, so the hash is already
                         # an on-chain-confirmed execution.
@@ -1717,13 +1436,13 @@ class FlashDaemon:
                         self.risk.record_success(opp.profit_usd, gas_usd, tx_hash)
                     elif broadcast:
                         tripped = self.risk.record_failure(
-                            gas_usd, f'{strategy} {opp.type} {opp.asset} — broadcast unconfirmed')
+                            gas_usd, f'{route} {opp.type} {opp.asset} — broadcast unconfirmed')
                         if not tripped.allowed:
                             print(f"  {C.RED}  ⏸ {tripped.reason}{C.RESET}")
                             logging.warning(f'risk: {tripped.reason}')
                     else:
                         self.risk.record_skip(
-                            f'{strategy} {opp.type} {opp.asset} — not broadcast '
+                            f'{route} {opp.type} {opp.asset} — not broadcast '
                             f'(pre-flight simulation or executor declined)')
             elif CONTRACT and WEB3_OK and not LIVE_EXEC:
                 build_initiate_calldata(opp)                 # prove calldata path, never broadcast
@@ -1731,30 +1450,21 @@ class FlashDaemon:
             else:
                 mode = 'SCAN'                                # no contract — observe real edge only
 
-            # Revenue is recorded ONLY for real on-chain executions. SIM/DRY/SCAN
-            # are never written as revenue on mainnet (real-data-only). Sepolia
-            # (ALLOW_SIM) may record testnet results for end-to-end testing.
-            record = ((mode == 'LIVE' and tx_hash)
-                      or (ALLOW_SIM and mode not in ('FAILED', 'BLOCKED', 'SKIPPED')))
-            if record:
+            # Revenue is recorded ONLY for a confirmed on-chain execution, with
+            # the route it actually took. DRY/SCAN/SKIPPED/BLOCKED/FAILED never are.
+            if mode == 'LIVE' and tx_hash:
                 net = RevenueTracker.log(
-                    opp.type, strategy, opp.asset,
-                    opp.loan_usd, opp.profit_usd, gas_usd,
-                    tx_hash or 'sepolia_testnet', 1 if tx_hash else 0)
-                reward = net if tx_hash else -gas_usd
-                self.bandit.update(arm, reward)
-                ns = self.qlearn.encode(self.scanner.garch.high_vol(), net>5.0, hg)
-                self.qlearn.update(reward, ns)
-                total = RevenueTracker.total(); pct = min(total/WITHDRAW_THRESH*100,100)
-                bar = int(pct/5); pbar = f"[{'#'*bar}{'.'*(20-bar)}]"
-                print(f"  {C.BGREEN}  ✓ {mode}{C.RESET}  hash={C.DIM}{(tx_hash or 'testnet')[:18]}...{C.RESET}  net={C.BYELLOW}${net:.3f}{C.RESET}")
-                print(f"  {C.CYAN}  revenue {pbar} ${total:,.2f}/${WITHDRAW_THRESH:,.0f} ({pct:.1f}%){C.RESET}")
+                    opp.type, route, opp.asset,
+                    opp.loan_usd, opp.profit_usd, gas_usd, tx_hash, 1)
+                total = RevenueTracker.total()
+                print(f"  {C.BGREEN}  ✓ LIVE via {route}{C.RESET}  hash={C.DIM}{tx_hash[:18]}...{C.RESET}  net={C.BYELLOW}${net:.3f}{C.RESET}")
+                print(f"  {C.CYAN}  revenue ${total:,.2f} recorded · profit swept to the owner wallet in this tx{C.RESET}")
             elif mode == 'BLOCKED':
                 print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
                       f"{C.DIM}not broadcast, not recorded{C.RESET}")
             elif mode == 'FAILED':
                 self.errors += 1
-                print(f"  {C.RED}  ✗ broadcast failed{C.RESET}  {strategy}")
+                print(f"  {C.RED}  ✗ broadcast failed{C.RESET}  via {route}")
             elif mode == 'SKIPPED':
                 print(f"  {C.DIM}  • not broadcast — pre-flight simulation says this "
                       f"route would revert (no gas spent){C.RESET}")
@@ -1767,9 +1477,6 @@ class FlashDaemon:
         except Exception as e:
             logging.error(f'cycle: {e}')
             self.errors += 1
-        finally:
-            self.bandit.save()
-            self.qlearn.save()
 
     async def start(self, interval: int = CYCLE_SEC, verbose: bool = True):
         self.running = True
@@ -1804,16 +1511,20 @@ def print_header():
     total  = RevenueTracker.total()
     execs  = RevenueTracker.count()
     opps   = db_query("SELECT COUNT(*) FROM opportunities")[0][0]
-    pct    = min(total/WITHDRAW_THRESH*100,100)
-    bar    = int(pct/5); pbar=f"{'#'*bar}{'.'*(20-bar)}"
-    status = f"{C.BGREEN}RUNNING{C.RESET}" if CONTRACT else f"{C.BYELLOW}SCAN MODE{C.RESET}"
+    # Padded to one width so the box's right edge never moves with the mode.
+    if not CONTRACT:
+        status = f"{C.BYELLOW}{'SCAN MODE':<9}{C.RESET}"
+    elif LIVE_EXEC:
+        status = f"{C.BGREEN}{'LIVE':<9}{C.RESET}"
+    else:
+        status = f"{C.BYELLOW}{'DRY-RUN':<9}{C.RESET}"
     print(f"""
 {C.CYAN}╔══════════════════════════════════════════════════════╗
-║{C.BWHITE}{C.BOLD}  FLASH LOAN ENGINE v1.0  ·  Zero-Gas Auto-Arb         {C.RESET}{C.CYAN}║
+║{C.BWHITE}{C.BOLD}  FLASH LOAN ENGINE v1.0  ·  Arbitrum Flash Arbitrage {C.RESET}{C.CYAN}║
 ╠══════════════════════════════════════════════════════╣
-║{C.RESET}  💰 Revenue: {C.BGREEN}${total:>10.4f}{C.RESET}  [{pbar}] {pct:.0f}%          {C.CYAN}║
-║{C.RESET}  🔍 Opps: {C.BYELLOW}{opps:>5}{C.RESET}  ✓ Execs: {C.BGREEN}{execs:>5}{C.RESET}  Status: {status}  {C.CYAN}║
-║{C.RESET}  📌 Contract: {C.DIM}{(CONTRACT or 'not set — scan mode only')[:40]:<40}{C.RESET}{C.CYAN}║
+║{C.RESET}  💰 Revenue: {C.BGREEN}${total:>10.4f}{C.RESET}  {C.DIM}(swept to owner per trade){C.RESET} {C.CYAN}║
+║{C.RESET}  🔍 Opps: {C.BYELLOW}{opps:>5}{C.RESET}  ✓ Execs: {C.BGREEN}{execs:>5}{C.RESET}  Status: {status}   {C.CYAN}║
+║{C.RESET}  📌 Contract: {C.DIM}{(CONTRACT[:12] + '…' + CONTRACT[-10:] if CONTRACT else 'not set — scan mode only'):<39}{C.RESET}{C.CYAN}║
 ╚══════════════════════════════════════════════════════╝{C.RESET}""")
     print(_chain_line())
 
@@ -1822,9 +1533,9 @@ def print_menu():
 {C.BOLD}  MAIN MENU{C.RESET}
   {C.CYAN}[1]{C.RESET} Start Automation Engine
   {C.CYAN}[2]{C.RESET} Scan for Opportunities
-  {C.CYAN}[3]{C.RESET} Gas Strategy Status
+  {C.CYAN}[3]{C.RESET} Execution Route (how trades are sent)
   {C.CYAN}[4]{C.RESET} Revenue Log
-  {C.CYAN}[5]{C.RESET} Algorithm Dashboard
+  {C.CYAN}[5]{C.RESET} Live Edge Table (every fee-tier pair, quoted now)
   {C.CYAN}[6]{C.RESET} System Status
   {C.CYAN}[7]{C.RESET} Configuration
   {C.CYAN}[8]{C.RESET} Run Tests
@@ -1845,17 +1556,21 @@ async def menu_run_daemon():
     print(f"\n{C.BOLD}{C.CYAN}  ─── AUTOMATION ENGINE ───{C.RESET}\n")
     print(_chain_line())
     print()
-    print(f"  {C.BYELLOW}Runs continuous scan + execute cycles with all algorithms.{C.RESET}")
-    print("  Gas strategies rotate via UCB1 bandit learning.")
-    print(f"  Profits auto-reinvest until ${WITHDRAW_THRESH:,.0f} threshold.")
+    print(f"  {C.BYELLOW}Each cycle quotes USDC→WETH→USDC across 8 Uniswap V3 fee-tier pairs on-chain,{C.RESET}")
+    print(f"  {C.BYELLOW}nets out Aave's 0.05% premium, and acts only on an edge above MIN_PROFIT_USD.{C.RESET}")
+    print(f"  Execution route: {execution_route()}  "
+          f"{C.DIM}({'Gelato pays gas from profit' if execution_route() == 'GELATO' else 'wallet pays gas'}){C.RESET}")
+    print("  Each trade's profit is swept to the owner wallet in the same transaction.")
+    if IS_TESTNET:
+        print(f"  {C.YELLOW}{RealQuoteScanner.NOT_ON_TESTNET}{C.RESET}")
     if not CONTRACT:
         print(f"  {C.YELLOW}No contract set — running in SCAN MODE (opportunities logged, not submitted).{C.RESET}")
     elif not LIVE_EXEC:
         print(f"  {C.YELLOW}LIVE_EXECUTION off — DRY-RUN: real calldata built, not broadcast.{C.RESET}")
     else:
         print(f"  {C.BGREEN}LIVE — broadcasting initiateFlashLoan txs to {CONTRACT[:12]}…{C.RESET}")
-    if USE_REAL_QUOTES:
-        print(f"  {C.BCYAN}Real Uniswap V3 quotes ON (loan ${REAL_LOAN_USD:,.0f}).{C.RESET}")
+    sizing = 'maximised per cycle (LoanOptimizer)' if MAXIMISE_REVENUE else f'${REAL_LOAN_USD:,.0f} (REAL_LOAN_USD)'
+    print(f"  {C.BCYAN}Loan size: {sizing}.{C.RESET}")
     print(f"  Press {C.BOLD}Ctrl+C{C.RESET} to stop.\n")
     try:
         raw = input(f"  Scan interval seconds [{CYCLE_SEC}]: ").strip()
@@ -1879,13 +1594,13 @@ async def menu_scan_now():
     rqs  = RealQuoteScanner(feed)
     print(_chain_line())
     if not rqs.ready():
-        if ALLOW_SIM:
-            print(f"\n  {C.YELLOW}Sepolia testnet: no live mainnet quoter — simulated scan.{C.RESET}")
+        if IS_TESTNET:
+            print(f"\n  {C.YELLOW}{RealQuoteScanner.NOT_ON_TESTNET}{C.RESET}")
         else:
             print(f"\n  {C.RED}No live RPC connection — cannot fetch real quotes.{C.RESET}")
             print(f"  {C.DIM}Set RPC_URL or ALCHEMY_ARB_KEY in ~/jdl/.env, then test with [c].{C.RESET}")
             print(f"  {C.DIM}Real-data-only: refusing to show fabricated opportunities.{C.RESET}")
-            input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
     eth_p = feed.eth_price(); gas_g = feed.gas_gwei()
     eth_s = f"${eth_p:,.2f}" if eth_p else f"{C.DIM}unavailable{C.RESET}"
     gas_s = f"{gas_g:.3f} gwei" if gas_g else f"{C.DIM}unavailable{C.RESET}"
@@ -1904,34 +1619,59 @@ async def menu_scan_now():
         print(f"  {C.DIM}No pool answered — RPC may be rate-limiting. No fabricated result shown.{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
-def menu_gas_strategies():
+def menu_execution_route():
+    """How trades are sent, whether that route can send right now, and what the
+    ledger says each route has actually done — all read live, nothing assumed."""
     clear()
-    daemon = FlashDaemon()
-    print(f"\n{C.BOLD}{C.CYAN}  ─── GAS STRATEGY STATUS ───{C.RESET}\n")
-    print(f"  {'#':<4} {'Strategy':<22} {'Tries':>6} {'Avg $':>8}  {'UCB Score':>10}")
-    print(f"  {'─'*4} {'─'*22} {'─'*6} {'─'*8}  {'─'*10}")
-    N = max(daemon.bandit.N, 1)
-    for i, name in enumerate(GAS_STRATEGIES):
-        c = daemon.bandit.counts[i]; r = daemon.bandit.rewards[i]
-        avg = r/max(c,1)
-        ucb = avg + math.sqrt(2*math.log(N)/max(c,1))
-        best = " <" if i == daemon.bandit.best() else ""
-        col  = C.BGREEN if best else C.RESET
-        print(f"  {C.CYAN}{i+1:<4}{C.RESET} {col}{name:<22}{C.RESET} {c:>6} {avg:>+8.3f}  {ucb:>10.4f}{best}")
-    print(f"\n  {C.DIM}UCB1: score = mean_reward + √(2·ln(N)/n)  Best arm marked <{C.RESET}")
+    print(f"\n{C.BOLD}{C.CYAN}  ─── EXECUTION ROUTE ───{C.RESET}\n")
+    route = execution_route()
+    if route == 'GELATO':
+        print(f"  Route:   {C.BGREEN}GELATO{C.RESET}  initiateFlashLoanRelay via Gelato Relay (callWithSyncFee)")
+        print("  Gas:     paid by Gelato, reimbursed from the trade's profit in the loan asset")
+        cap = (f"${GELATO_MAX_FEE_USD6 / 1e6:,.2f} (GELATO_MAX_FEE_USD6)" if GELATO_MAX_FEE_USD6
+               else "half the projected profit, at least $0.20")
+        print(f"  Fee cap: {cap}, owner-signed, so the fee can never exceed the profit")
+    else:
+        print(f"  Route:   {C.BGREEN}DIRECT{C.RESET}  initiateFlashLoan signed by PRIVATE_KEY")
+        print(f"  Gas:     paid by the wallet in ETH (floor MIN_GAS_ETH={MIN_GAS_ETH})")
+        owner = None
+        if PRIV_KEY and WEB3_OK:
+            try:
+                from eth_account import Account
+                owner = Account.from_key(PRIV_KEY).address
+            except Exception as ex:
+                print(f"  Wallet:  {C.RED}PRIVATE_KEY unusable ({ex}){C.RESET}")
+        w3 = get_w3() if owner else None
+        if owner and w3:
+            bal = _balance(w3, owner) / 1e18
+            ok = bal >= MIN_GAS_ETH
+            note = "" if ok else f"  {C.RED}below MIN_GAS_ETH — broadcasts will be skipped{C.RESET}"
+            print(f"  Wallet:  {owner}  {C.BGREEN if ok else C.RED}{bal:.6f} ETH{C.RESET}{note}")
+        elif owner:
+            print(f"  Wallet:  {owner}  {C.DIM}balance unavailable (no live RPC){C.RESET}")
+        elif not PRIV_KEY:
+            print(f"  Wallet:  {C.YELLOW}PRIVATE_KEY not set — this route cannot sign{C.RESET}")
+    print(f"  Switch:  set GELATO_ENABLED={'0' if route == 'GELATO' else '1'} in ~/jdl/.env")
+    print(f"\n  {C.BOLD}Confirmed trades by route{C.RESET}  {C.DIM}(executions.gas_method){C.RESET}")
+    rows = db_query(f"SELECT gas_method, COUNT(*), COALESCE(SUM(net_usd),0) FROM executions "
+                    f"WHERE {_REAL_REVENUE_CLAUSE} GROUP BY gas_method ORDER BY 2 DESC")
+    for method, n, net in rows:
+        print(f"    {method or '-':<16} {n:>6} trades   net ${net:,.4f}")
+    if not rows:
+        print(f"    {C.DIM}none yet{C.RESET}")
+    if any(method not in ('DIRECT', 'GELATO') for method, _, _ in rows):
+        print(f"  {C.DIM}Labels other than DIRECT/GELATO come from older versions, which recorded a")
+        print(f"  strategy name rather than the route the trade was actually sent through.{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
 def menu_revenue():
     clear()
     print(f"\n{C.BOLD}{C.CYAN}  ─── REVENUE LOG ───{C.RESET}\n")
     total = RevenueTracker.total()
-    pct   = min(total/WITHDRAW_THRESH*100,100)
-    bar   = int(pct/5); pbar=f"[{'#'*bar}{'.'*(20-bar)}]"
-    print(f"  Total net profit: {C.BGREEN}${total:,.4f}{C.RESET}")
-    print(f"  Threshold:        {C.CYAN}${WITHDRAW_THRESH:,.0f}{C.RESET}")
-    print(f"  Progress:         {C.BYELLOW}{pbar} {pct:.1f}%{C.RESET}")
-    if total >= WITHDRAW_THRESH:
-        print(f"  {C.BGREEN}{C.BOLD}→ WITHDRAWAL READY! Call withdrawToken() on contract.{C.RESET}")
+    print(f"  Total net profit: {C.BGREEN}${total:,.4f}{C.RESET}  ({RevenueTracker.count()} confirmed trades)")
+    print(f"  {C.DIM}Already in the owner wallet: the receiver sweeps each trade's profit in the")
+    print("  same transaction, so there is nothing to withdraw. Engine menu [r] checks the")
+    print(f"  contract for anything left behind by a partially failed sequence.{C.RESET}")
     print()
     rows = RevenueTracker.history(15)
     if rows:
@@ -1945,35 +1685,37 @@ def menu_revenue():
         print(f"  {C.DIM}No executions yet. Run the automation engine first.{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
-def menu_algorithms():
+def menu_edge_table():
+    """Every fee-tier round trip the engine evaluates, quoted live right now."""
     clear()
-    print(f"\n{C.BOLD}{C.CYAN}  ─── ALGORITHM DASHBOARD ───{C.RESET}\n")
-    feed = PriceFeed(); eth = feed.eth_price(); gas = feed.gas_gwei()
-    g = GARCH11(); g.update(0.002); g.update(-0.001); g.update(0.003)
-    print(f"  {C.BOLD}Market State{C.RESET}")
-    if feed.online:
-        print(f"    ETH/USDC:   {C.BYELLOW}${eth:,.2f}{C.RESET}")
-        print(f"    Gas:        {C.CYAN}{gas:.3f} gwei{C.RESET}")
-        print(f"    Gas cost:   {C.DIM}${feed.gas_usd():.4f} USD (500k gas){C.RESET}")
-    else:
-        print(f"    ETH/USDC:   {C.DIM}unavailable (no live RPC){C.RESET}")
-        print(f"    Gas:        {C.DIM}unavailable{C.RESET}")
-    print()
-    print(f"  {C.BOLD}GARCH(1,1){C.RESET}   σ²_t = ω + α·ε²_{{t-1}} + β·σ²_{{t-1}}")
-    print(f"    ω={g.omega:.1e}  α={g.alpha}  β={g.beta}")
-    print(f"    1-step vol: {C.CYAN}{g.predict(1)*100:.4f}%{C.RESET}  high_vol: {C.RED if g.high_vol() else C.BGREEN}{g.high_vol()}{C.RESET}")
-    print()
-    ou = OrnsteinUhlenbeck()
-    [ou.update(0.004 + random.gauss(0,0.001)) for _ in range(30)]
-    print(f"  {C.BOLD}Ornstein-Uhlenbeck{C.RESET}   θ={ou.theta:.4f}  μ={ou.mu:.6f}")
-    print(f"    half-life: {C.CYAN}{ou.half_life():.1f}s{C.RESET}   rev_prob: {C.CYAN}{ou.reversion_prob(0.005,60)*100:.1f}%{C.RESET} (60s)")
-    print()
-    k = KellyCriterion()
-    print(f"  {C.BOLD}Kelly Criterion{C.RESET}")
-    print(f"    BULL {C.BGREEN}{k.fraction(0.65,2.5,'BULL')*100:.2f}%{C.RESET}   NEUTRAL {C.CYAN}{k.fraction(0.65,2.5,'NEUTRAL')*100:.2f}%{C.RESET}   BEAR {C.RED}{k.fraction(0.65,2.5,'BEAR')*100:.2f}%{C.RESET}")
-    print()
-    print(f"  {C.BOLD}Active:{C.RESET} GARCH ✓  Kalman ✓  OU ✓  UCB1 ✓  Q-Learn ✓  Newton-Raphson ✓")
-    print("          Bellman-Ford ✓  Kelly ✓  Fourier ✓  EMA ✓  Z-Score ✓")
+    print(f"\n{C.BOLD}{C.CYAN}  ─── LIVE EDGE TABLE ───{C.RESET}\n")
+    feed = PriceFeed(); rqs = RealQuoteScanner(feed)
+    print(_chain_line())
+    if not rqs.ready():
+        msg = RealQuoteScanner.NOT_ON_TESTNET if IS_TESTNET else "No live RPC connection — no quotes to show."
+        print(f"\n  {C.YELLOW}{msg}{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    loan = REAL_LOAN_USD
+    gas_usd = feed.gas_usd()                 # 0.0 when there is no live price: never invented
+    gas_s = f"${gas_usd:.4f} (500k gas at the live price)" if gas_usd else "unavailable"
+    print(f"\n  USDC→WETH→USDC on Uniswap V3, loan ${loan:,.0f}; net is after Aave's 0.05% premium.")
+    print(f"  Gas per trade ≈ {gas_s}; the engine acts when net ≥ MIN_PROFIT_USD (${MIN_PROFIT_USD:.2f}).\n")
+    print(f"  {'Buy fee':>8} {'Sell fee':>9} {'USDC back':>16} {'Net $':>12}")
+    print(f"  {'─'*8} {'─'*9} {'─'*16} {'─'*12}")
+    best = None
+    for buy_fee, sell_fee in rqs.PAIRS:
+        leg = rqs.roundtrip(loan, buy_fee, sell_fee)
+        if leg is None:
+            print(f"  {buy_fee/10000:>7.2f}% {sell_fee/10000:>8.2f}%  {C.DIM}no quote (pool missing or RPC refused){C.RESET}")
+            continue
+        net = leg[0] / 1e6
+        best = net if best is None else max(best, net)
+        col = C.BGREEN if net >= MIN_PROFIT_USD else (C.YELLOW if net > 0 else C.DIM)
+        print(f"  {buy_fee/10000:>7.2f}% {sell_fee/10000:>8.2f}% {leg[1]/1e6:>16,.4f} {col}{net:>+12.4f}{C.RESET}")
+    if best is None:
+        print(f"\n  {C.DIM}No pool answered — nothing to report.{C.RESET}")
+    elif best < MIN_PROFIT_USD:
+        print(f"\n  {C.DIM}Best ${best:+.4f}: below the floor, so no trade — an efficient market (honest result).{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
 def menu_status():
@@ -1994,11 +1736,11 @@ def menu_status():
     print(f"    Wallet:    {C.CYAN}{(WALLET[:16]+'...' if WALLET else 'not set')}{C.RESET}")
     print(f"    Contract:  {C.CYAN}{(CONTRACT[:16]+'...' if CONTRACT else 'not set — scan mode')}{C.RESET}")
     print(f"    RPC:       {C.DIM}{_mask_rpc_url(RPC_ARB)}{C.RESET}")
-    print(f"    Flashbots: {C.BGREEN if FB_SECRET else C.DIM}{'configured' if FB_SECRET else 'not set'}{C.RESET}")
     print(f"    Web3:      {C.BGREEN if WEB3_OK else C.RED}{'OK (v5 Termux-compat)' if WEB3_OK else 'not installed'}{C.RESET}")
     print(f"    Execution: {(C.BGREEN+'LIVE (broadcasting)') if LIVE_EXEC else (C.YELLOW+'dry-run (set LIVE_EXECUTION=1)')}{C.RESET}")
-    print(f"    Quotes:    {(C.BCYAN+'real Uniswap V3 QuoterV2') if USE_REAL_QUOTES else (C.YELLOW+'Sepolia testnet (sim allowed)')}{C.RESET}")
-    print(f"    Network:   {(C.BCYAN+'Sepolia TESTNET (sim ok)') if IS_TESTNET else (C.BGREEN+'mainnet — REAL-DATA-ONLY')}{C.RESET}")
+    print(f"    Route:     {C.BCYAN}{execution_route()}{C.RESET}  {C.DIM}(menu [3]){C.RESET}")
+    print(f"    Quotes:    {(C.BCYAN+'live Uniswap V3 QuoterV2') if not IS_TESTNET else (C.YELLOW+'none on Sepolia — use jdl testnet-flash')}{C.RESET}")
+    print(f"    Network:   {(C.BCYAN+'Arbitrum Sepolia TESTNET') if IS_TESTNET else (C.BGREEN+'mainnet — REAL-DATA-ONLY')}{C.RESET}")
     print(f"    Sizing:    {(C.BCYAN+'maximise (LoanOptimizer)') if MAXIMISE_REVENUE else (C.DIM+f'fixed ${REAL_LOAN_USD:,.0f} (set MAXIMISE_REVENUE=1)')}{C.RESET}")
     print(f"    Min profit:{C.CYAN} ${MIN_PROFIT_USD}{C.RESET}  {C.DIM}(lower = small-revenue gathering){C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
@@ -2015,10 +1757,8 @@ def menu_config():
         ('PRIVATE_KEY',           '***' if PRIV_KEY else '', 'Wallet private key (required to execute)'),
         ('WALLET_ADDRESS',        WALLET,      'Auto-derived from PRIVATE_KEY if blank'),
         ('RPC_URL / ALCHEMY_ARB_KEY', 'set' if RPC_USING_KEY else '', 'Arbitrum RPC (public fallback if blank)'),
-        ('FLASHBOTS_SECRET',      '***' if FB_SECRET else '', 'Flashbots signing key (a.k.a. FLASHBOTS_AUTH_KEY)'),
-        ('FLASH_CONTRACT_ADDRESS', CONTRACT,   'Deployed NexusFlashReceiver / FlashZeroGas (optional)'),
-        ('PAYMASTER_ADDRESS',     PAYMASTER,   'ProfitPaymaster.sol (optional)'),
-        ('GELATO_API_KEY',        '***' if GELATO_KEY else '', 'Gelato relay key (optional)'),
+        ('FLASH_CONTRACT_ADDRESS', CONTRACT,   'Deployed NexusFlashReceiver (jdl deploy receiver)'),
+        ('GELATO_SPONSOR_API_KEY', '***' if GELATO_SPONSOR_KEY else '', 'Only for jdl deploy gelato (gasless deploy)'),
     ]
     print(f"  {'Variable':<28} {'Set?':<5} {'Description'}")
     print(f"  {'─'*28} {'─'*5} {'─'*34}")
@@ -2027,7 +1767,7 @@ def menu_config():
         sym = f"{C.BGREEN}YES{C.RESET}" if ok else f"{C.YELLOW}NO {C.RESET}"
         print(f"  {C.CYAN}{var:<28}{C.RESET} {sym}  {C.DIM}{desc}{C.RESET}")
     exec_line = f"{C.BGREEN}LIVE{C.RESET}" if LIVE_EXEC else f"{C.YELLOW}dry-run{C.RESET}"
-    quote_line = f"{C.BCYAN}real{C.RESET}" if USE_REAL_QUOTES else f"{C.YELLOW}sepolia-sim{C.RESET}"
+    quote_line = f"{C.BCYAN}live{C.RESET}" if not IS_TESTNET else f"{C.YELLOW}none (use jdl testnet-flash){C.RESET}"
     net_line = f"{C.BCYAN}Sepolia testnet{C.RESET}" if IS_TESTNET else f"{C.BGREEN}mainnet (real-data-only){C.RESET}"
     print(f"\n  Network: {net_line}   LIVE_EXECUTION: {exec_line}   Quotes: {quote_line}   {C.DIM}(edit ~/jdl/.env){C.RESET}")
     print(f"  Edit: {C.CYAN}nano ~/jdl/.env{C.RESET}")
@@ -2049,36 +1789,41 @@ async def menu_protocols():
     print(_chain_line())
     print(f"\n  {C.DIM}Querying Arbitrum One for deployed flash loan sources…{C.RESET}\n")
     feed   = PriceFeed()
-    eth_p  = feed.eth_price()
     finder = ProtocolFinder(feed._w3)
 
-    sources = finder.discover(eth_p)
+    sources = finder.discover()
 
     print(f"  {'#':<3} {'Protocol':<30} {'Fee':>5} {'USDC Liq':>12} {'WETH Liq':>10} {'Score':>7} {'Live'}")
     print(f"  {'─'*3} {'─'*30} {'─'*5} {'─'*12} {'─'*10} {'─'*7} {'─'*4}")
     for i, s in enumerate(sources, 1):
-        usdc = s['liquidity'].get('USDC', 0.0)
-        weth = s['liquidity'].get('WETH', 0.0)
         fee_str = f"{s['fee_bps']/100:.2f}%" if s['fee_bps'] > 0 else f"{C.BGREEN}FREE{C.RESET}"
         live_sym = f"{C.BGREEN}✓{C.RESET}" if s['live'] else f"{C.DIM}?{C.RESET}"
         avail_col = C.BGREEN if s['available'] else C.DIM
-        usdc_str = f"${usdc:>10,.0f}" if usdc > 0 else f"{C.DIM}{'unknown':>10}{C.RESET}"
-        weth_str = f"{weth:>9.2f}" if weth > 0 else f"{C.DIM}{'unknown':>9}{C.RESET}"
+        # A live read (even 0) is shown as read; '—' = the source doesn't hold
+        # that token; 'unknown' = the read failed. Never conflated.
+        def _liq(sym, fmt, width):
+            if sym in s['liquidity']:
+                return fmt(s['liquidity'][sym])
+            return f"{C.DIM}{('—' if sym not in s['tokens'] else 'unknown'):>{width}}{C.RESET}"
+        usdc_str = _liq('USDC', lambda v: f"${v:>10,.0f}", 11)
+        weth_str = _liq('WETH', lambda v: f"{v:>9.2f}", 9)
         print(f"  {C.CYAN}{i:<3}{C.RESET} {avail_col}{s['desc']:<30}{C.RESET} {fee_str:>5}  {usdc_str}  {weth_str}  {s['score']:>7.1f}  {live_sym}")
 
-    print(f"\n  {C.BOLD}Best source:{C.RESET} {C.BGREEN}{sources[0]['desc']}{C.RESET}  "
-          f"(fee {sources[0]['fee_bps']/100:.2f}%)")
-    print(f"  Address: {C.CYAN}{sources[0]['address']}{C.RESET}")
-    print(f"  Tokens:  {C.DIM}{', '.join(sources[0]['tokens'])}{C.RESET}")
-
+    aave = next((s for s in sources if s['name'] == 'AAVE_V3'), None)
+    aave_usdc = aave['liquidity'].get('USDC', 0.0) if aave else 0.0
+    aave_s = f"${aave_usdc:,.0f} USDC lendable" if aave_usdc > 0 else "liquidity unavailable (no live read)"
     print(f"""
-  {C.BOLD}How flash loans work without a funded wallet:{C.RESET}
-  {C.DIM}1. Borrow from protocol (e.g. Balancer V2 at 0% fee){C.RESET}
-  {C.DIM}2. Execute arbitrage swap — profit stays in the callback{C.RESET}
-  {C.DIM}3. Repay loan + fee from profit — net gain kept{C.RESET}
-  {C.DIM}4. Gas paid via Gelato relay (free) or embedded in profit (PEG){C.RESET}
-  {C.BYELLOW}  → Set FLASH_CONTRACT_ADDRESS in .env to go live.{C.RESET}
-  {C.BYELLOW}  → Until then, system runs in scan mode (logging opps).{C.RESET}
+  {C.BOLD}What this system borrows from:{C.RESET} Aave V3 only — NexusFlashReceiver calls
+  Pool.flashLoanSimple, premium 0.05%, {aave_s}.
+  {C.DIM}The other rows are shown for comparison; borrowing from them needs a different
+  receiver contract. Unknown means no live read, not zero.{C.RESET}
+
+  {C.BOLD}How a trade runs:{C.RESET}
+  {C.DIM}1. The receiver borrows USDC from Aave and swaps USDC→WETH→USDC in one transaction
+  2. If the round trip does not cover the loan + premium, the whole tx reverts
+     (only gas is lost); otherwise Aave is repaid and the profit goes to the owner
+  3. Gas: paid by the wallet (DIRECT) or by Gelato from the profit (GELATO_ENABLED=1){C.RESET}
+  {C.BYELLOW}  → `jdl deploy receiver`, set FLASH_CONTRACT_ADDRESS, then `jdl ready`.{C.RESET}
 """)
     input(f"  {C.DIM}Press ENTER…{C.RESET}")
 
@@ -2093,19 +1838,15 @@ def menu_build_calldata():
         print(f"  {C.RED}web3 unavailable — pip install -r python/requirements_flash.txt{C.RESET}")
         input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
     feed = PriceFeed()
-    if USE_REAL_QUOTES:
-        rqs = RealQuoteScanner(feed); opp = rqs.scan(REAL_LOAN_USD) if rqs.ready() else None
-        if not opp:
-            print(f"  {C.YELLOW}No profitable real-quote edge right now (efficient market). Nothing to build.{C.RESET}")
-            input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
-    else:
-        scanner = OpportunityScanner(feed); opp = None
-        for _ in range(30):
-            opp = scanner.scan()
-            if opp: break
-        if not opp:
-            print(f"  {C.YELLOW}No opportunity surfaced this pass — try again.{C.RESET}")
-            input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    rqs = RealQuoteScanner(feed)
+    if not rqs.ready():
+        msg = RealQuoteScanner.NOT_ON_TESTNET if IS_TESTNET else "No live RPC connection — no quotes to build from."
+        print(f"  {C.YELLOW}{msg}{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    opp = rqs.scan(REAL_LOAN_USD)
+    if not opp:
+        print(f"  {C.YELLOW}No profitable real-quote edge right now (efficient market). Nothing to build.{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
     amount = int(opp.loan_usd*1e6); premium = amount*5//10000
     steps  = build_swap_steps(opp); data = build_initiate_calldata(opp)
     print(f"  Target contract : {C.CYAN}{CONTRACT}{C.RESET}")
@@ -2351,7 +2092,7 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
                 type='SWARM', asset=ADV_TOKENS[path[0]][0], token_inter=ADV_TOKENS[mid][0],
                 loan_usd=loan_usd, profit_usd=float(opp.get('net_profit_usd', 0.0)),
                 buy_fee=int(fees[0]), sell_fee=int(fees[1]), dex_type=0,
-                vol=0.0, kelly_frac=0.0, source='UNISWAP_V3')
+                source='UNISWAP_V3')
             with lane_locks[lane_idx % len(lanes)]:
                 # Honor the lane's reserved nonce (nonce-lane safety) when supported.
                 if _send_takes_nonce:
@@ -2485,9 +2226,9 @@ async def main():
             print(f"\n  {C.BYELLOW}Goodbye.{C.RESET}\n"); break
         if   choice == '1': await menu_run_daemon()
         elif choice == '2': await menu_scan_now()
-        elif choice == '3': menu_gas_strategies()
+        elif choice == '3': menu_execution_route()
         elif choice == '4': menu_revenue()
-        elif choice == '5': menu_algorithms()
+        elif choice == '5': menu_edge_table()
         elif choice == '6': menu_status()
         elif choice == '7': menu_config()
         elif choice == '8': await menu_tests()
@@ -2520,7 +2261,7 @@ def menu_connection():
             if cs.get('balance_eth') is not None:
                 print(f"    Wallet:      {C.CYAN}{WALLET}{C.RESET}")
                 print(f"    ETH balance: {C.BGREEN}{cs['balance_eth']:.6f} ETH{C.RESET}  "
-                      f"{C.DIM}(zero is fine — PEG/Gelato pay gas){C.RESET}")
+                      f"{C.DIM}(zero only works with GELATO_ENABLED=1; DIRECT needs ≥ MIN_GAS_ETH){C.RESET}")
             else:
                 print(f"    Wallet:      {C.CYAN}{WALLET}{C.RESET}  {C.DIM}(balance read failed){C.RESET}")
         else:

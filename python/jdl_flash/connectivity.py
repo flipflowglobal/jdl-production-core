@@ -129,8 +129,8 @@ ETHEREUM = ChainSpec(
     required=False,
 )
 
-#: Arbitrum Sepolia — the only chain on which simulated/synthetic paths are
-#: reachable (``ALLOW_SIM = IS_TESTNET`` in the engine).
+#: Arbitrum Sepolia — the testnet for real flash-loan rehearsals
+#: (``jdl testnet-flash``, docs/SEPOLIA_DRYRUN.md).
 ARBITRUM_SEPOLIA = ChainSpec(
     key="arbitrum-sepolia",
     chain_id=421614,

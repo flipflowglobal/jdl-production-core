@@ -115,7 +115,7 @@ def main():
     # under test.
     clean = {k: v for k, v in os.environ.items()
              if k not in {"MIN_PROFIT_USD", "LIVE_EXECUTION", "MAXIMISE_REVENUE",
-                          "CHAIN_ID", "USE_REAL_QUOTES", "GELATO_ENABLED"}}
+                          "CHAIN_ID", "GELATO_ENABLED"}}
     for var, bad in (
         ("MIN_PROFIT_USD", "0.o1"),
         ("MAX_LOAN_USD", "not-a-number"),
@@ -123,7 +123,6 @@ def main():
         ("CHAIN_ID", "4216l"),
         ("GELATO_MAX_FEE_USD6", "1.5"),
         ("MAXIMISE_REVENUE", "ture"),
-        ("USE_REAL_QUOTES", "yep"),
         ("GELATO_ENABLED", "maybe"),
         ("MAX_CONSECUTIVE_FAILURES", "three"),
         ("RISK_COOLDOWN_SEC", "60s"),
@@ -136,6 +135,25 @@ def main():
         check(out.returncode == 0, f"a malformed {var} does not crash the import")
         check("DETECTED" in out.stdout, f"a malformed {var} is reported as a config issue")
         check("CLOSED" in out.stdout, f"a malformed {var} disables live execution (fails closed)")
+
+    # ── a well-formed but unsupported chain also closes the gate ──
+    # CHAIN_ID=1 parses cleanly, so it is no config *issue* — but every address
+    # the engine trades against is an Arbitrum address, so it must not trade.
+    chain_probe = (
+        "import jdl_flash.flash_loan_engine as e;"
+        "print('CLOSED' if not e.CONFIG_OK and not e.LIVE_EXEC else 'OPEN');"
+        "print('WARNED' if any('CHAIN_ID=1 ' in w for w in e.validate_env_config()) else 'SILENT')"
+    )
+    for chain_id, expect in (("1", "CLOSED"), ("100", "CLOSED"), ("42161", "OPEN"), ("421614", "OPEN")):
+        env = {**clean, "CHAIN_ID": chain_id, "LIVE_EXECUTION": "1", "PRIVATE_KEY": "0x" + "11" * 32}
+        out = subprocess.run([sys.executable, "-c", chain_probe], capture_output=True, text=True,
+                             env=env, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        check(expect in out.stdout,
+              f"CHAIN_ID={chain_id} leaves live execution {expect.lower()} ({out.stdout.split()[:1]})")
+    out = subprocess.run([sys.executable, "-c", chain_probe], capture_output=True, text=True,
+                         env={**clean, "CHAIN_ID": "1"},
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    check("WARNED" in out.stdout, "an unsupported CHAIN_ID is still reported to the operator")
 
     # ── the kill switch must survive a tilde ──
     # Path('~/jdl/HALT').exists() is always False, so an unexpanded HALT_FILE

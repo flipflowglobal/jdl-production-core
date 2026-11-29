@@ -1,6 +1,6 @@
 # Termux Quick-Start Guide
 
-Zero errors, zero ETH in wallet, works on Android mobile data.
+Runs on Android over mobile data. Scanning needs no ETH; trading needs either ETH for gas or the gasless Gelato route.
 
 > Want the long-form, step-by-step version with explanations, verification, and
 > per-step troubleshooting? See [`docs/TERMUX_WALKTHROUGH.md`](docs/TERMUX_WALKTHROUGH.md).
@@ -28,6 +28,23 @@ Then jump to step 4 below (`jdl integrate`).
 > **Cloning a private repo needs GitHub auth on the device:** a Personal Access Token
 > (repo scope) pasted at the HTTPS password prompt, `gh auth login`, or an SSH key with
 > the `git@github.com:…` URL. Once cloned, everything else is local and needs no token.
+
+## Go live — one script
+
+Once installed, one script takes you the rest of the way — self-test, a new wallet,
+RPC check, a real flash loan on Arbitrum Sepolia, your receiver on Arbitrum One, a
+dry run, then live:
+
+```bash
+cd ~/projects/jdl-production-core && bash scripts/golive.sh
+```
+
+It stops and tells you exactly what it needs when it is waiting on you — the wallet
+address to fund from the faucets, ETH on Arbitrum One, the remaining dry-run hours —
+and resumes where it stopped when you run it again. Every transaction still asks you
+to type the network name, and going live asks you to type `arbitrum-one live`.
+`bash scripts/golive.sh status` shows progress; `bash scripts/golive.sh stop` stops
+the engine. Full table of steps: [`README_FLASH.md`](README_FLASH.md#install).
 
 Prefer to do it by hand? The step-by-step blocks follow.
 
@@ -95,29 +112,33 @@ bash scripts/security-audit.sh
 ## Menu options
 | Key | Action |
 |-----|--------|
-| `[1]` | Start automation engine |
-| `[2]` | Scan for opportunities |
-| `[3]` | Gas strategy status |
-| `[4]` | Revenue log |
-| `[5]` | Algorithm dashboard |
+| `[1]` | Start the automation loop (quote → risk gate → simulate → execute) |
+| `[2]` | Scan now — best live round trip |
+| `[3]` | Execution route — DIRECT/GELATO, can it sign now, trades per route |
+| `[4]` | Revenue log — confirmed trades |
+| `[5]` | Live edge table — every fee-tier pair quoted now, losses included |
 | `[6]` | System status |
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
-| `[9]` | Discover flash loan protocols (live on-chain) |
+| `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
 | `[0]` | Exit |
 
-## Zero-wallet-funding explained
+The full menu (`[c]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
+[`README_FLASH.md`](README_FLASH.md#run).
 
-The engine borrows from already-deployed protocols:
-- **Balancer V2** (`0xBA12...2C8`) — **0% fee**, best source
-- **Aave V3** (`0x794a...4aD`) — 0.09% fee
-- **Radiant Capital** (`0xF4B1...9E1`) — 0.09% fee
+## What you need to trade
 
-Gas is paid by:
-1. **Gelato Free Relay** — Gelato sponsors gas, deducts from output token
-2. **Flashbots PEG** — builder fee embedded in flash callback, `gasPrice=0`
+Scanning needs no funds: it only reads quotes (`eth_call`). Trading needs:
 
-Your wallet needs **zero ETH** to start scanning. To execute live trades, set `FLASH_CONTRACT_ADDRESS` after deploying `FlashZeroGas.sol`.
+- **A receiver you own.** `jdl deploy receiver` deploys `NexusFlashReceiver`; set
+  `FLASH_CONTRACT_ADDRESS` to the address it prints. It borrows from **Aave V3**
+  (`flashLoanSimple`, 0.05% premium) — the loan is repaid in the same transaction,
+  so no capital is needed for the loan itself.
+- **Gas, one of two ways.** `DIRECT` (default): the wallet pays in ETH and must hold
+  at least `MIN_GAS_ETH`. `GELATO_ENABLED=1`: Gelato pays and is reimbursed from each
+  trade's profit, so the wallet needs no ETH.
+
+Rehearse the whole path on Arbitrum Sepolia first: [`docs/SEPOLIA_DRYRUN.md`](docs/SEPOLIA_DRYRUN.md).
 
 ## Troubleshooting
 
@@ -136,6 +157,7 @@ Every command above is a `jdl` subcommand (`jdl --help` lists them all):
 
 | Command | What it does |
 |---------|--------------|
+| `jdl golive` | Every go-live step in order, resumable (`scripts/golive.sh` also runs `jdl update` first) |
 | `jdl install` | Re-run setup: install deps, auto-wire `.env` (same as `bash setup.sh`) |
 | `jdl start flashloan` | Launch the interactive engine |
 | `jdl test system` | Run the full test suite; auto-heals `.env` and retries on failure |

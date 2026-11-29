@@ -17,9 +17,14 @@ there can't be used), and the Balancer slot holds the deployer's address as a
 non-zero placeholder: the constructor only requires non-zero, and the testnet
 round trip never routes through Balancer (protocol 2).
 
+With JDL_DEPLOY_RECORD=<path> set, a verified deployment is also written there
+as JSON (address, chain, owner, wiring, tx) so a caller such as `jdl golive`
+never has to scrape this output. Nothing is written unless read-back passed.
+
 Run:  python3 -m jdl_flash.deploy_receiver      (or: jdl deploy receiver)
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -159,20 +164,43 @@ def main() -> int:
         return _fail(f"Deployed at {address}, but read-back of {', '.join(mismatches)} does not match "
                      "what was sent — do not use this contract.")
 
+    record = os.environ.get("JDL_DEPLOY_RECORD", "").strip()
+    if record:
+        _write_record(Path(record).expanduser(), {
+            "address": address, "chain_id": chain, "owner": wiring.owner,
+            "aave_pool": wiring.aave_pool, "uniswap_router": wiring.uniswap_router,
+            "tx_hash": _hex(receipt.get("transactionHash")),
+        })
+
     print(f"\n✓ DEPLOYED NexusFlashReceiver at {address}")
     print("  owner, AAVE_POOL and UNISWAP_V3_ROUTER read back from the contract and verified.\n")
+    if os.environ.get("JDL_GOLIVE"):
+        return 0  # `jdl golive` is driving and does the next steps itself
     print("Next steps:")
     print(f"  1. Add to ~/jdl/.env:   FLASH_CONTRACT_ADDRESS={address}")
     if is_sepolia:
-        print("  2. Broadcast a real test flash loan through it:")
-        print("       python3 -m jdl_flash.test_testnet_flashloan")
+        print("  2. Broadcast a real test flash loan through it:   jdl testnet-flash")
         print("     (The live daemon's routes use Arbitrum One token addresses, so `jdl start`")
         print("      and LIVE_EXECUTION do not exercise this testnet receiver.)")
     else:
-        print("  2. Set:                 LIVE_EXECUTION=1")
-        print("  3. Keep a little ETH in the wallet for per-trade gas.")
-        print("  4. Run `jdl start flashloan` → [1] to start the live daemon.")
+        print("  2. `jdl ready` — everything but LIVE_EXECUTION should pass.")
+        print("  3. Dry-run with LIVE_EXECUTION=0 first; then set LIVE_EXECUTION=1 and run `jdl supervisor`.")
     return 0
+
+
+def _hex(value) -> str:
+    if value is None:
+        return ""
+    text = value.hex() if hasattr(value, "hex") else str(value)
+    return text if text.startswith("0x") else "0x" + text
+
+
+def _write_record(path: Path, data: dict) -> None:
+    """Write the verified deployment as JSON, atomically (no secrets in it)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
 
 
 if __name__ == "__main__":

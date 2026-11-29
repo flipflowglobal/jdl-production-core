@@ -51,18 +51,19 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │   contracts/  —  Solidity (Foundry + Hardhat)      │
 │   · NexusFlashReceiver.sol — Aave V3 flash loan    │
 │   · ArbitrageLib.sol — SwapStep + helpers          │
-│   · FlashZeroGas.sol — zero-upfront-gas variant    │
+│   · FlashZeroGas.sol — unwired, never deployed     │
 │   · ProfitPaymaster.sol — EIP-4337 paymaster       │
 │   26 files · offline 10/10 · mainnet-fork 7/7      │
 ├──────────────────────────────────────────────────┤
-│   revenue_system/  —  on-chain revenue tracking    │
 │   python/flash_supervisor.py — auto-restart daemon │
 └──────────────────────────────────────────────────┘
 ```
 
 ## Chains
 
-Arbitrum One (primary). Revenue monitor covers multiple chains.
+Arbitrum One for live trading. Arbitrum Sepolia for the full testnet rehearsal
+(real flash loans against Aave's Sepolia pool) — see
+[`docs/SEPOLIA_DRYRUN.md`](docs/SEPOLIA_DRYRUN.md).
 
 ## Get started
 
@@ -111,6 +112,18 @@ with no duplicated logic. Other verbs:
 
 Extra args pass through: `./start.sh setup --no-start`, `./start.sh test --quick`.
 
+### Go live — every step, one script
+
+```bash
+bash scripts/golive.sh      # update → self-test → wallet → RPC → Sepolia rehearsal →
+                            # mainnet receiver → dry run → live; resumable
+```
+
+Each step is checked, fixed through the normal `jdl` commands (every transaction still
+asks you to type the network name), and checked again. It stops with exit code 3 and
+says exactly what it needs when it is waiting on you (faucet funds, ETH, dry-run time) —
+re-run it and it resumes there. Details: [`README_FLASH.md`](README_FLASH.md#install).
+
 ## Quick Start (Termux)
 
 ```bash
@@ -140,8 +153,15 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl pro` | Launch the advanced 8-module integrator (same as `flashpro`) |
 | `jdl swarm` | Run the always-on parallel scanner in the foreground (unattended, no menu) |
 | `jdl supervisor [engine\|swarm]` | Run a target under the auto-restart supervisor (default: engine) |
-| `jdl deploy receiver` | Deploy `NexusFlashReceiver.sol` |
-| `jdl deploy gelato` | Deploy the Gelato relay integration |
+| `jdl wallet new` | Create the owner key on this device; prints only the address (`--replace` backs up first) |
+| `jdl wallet address` | Show the address of the key in `~/jdl/.env` |
+| `jdl deploy receiver` | Deploy `NexusFlashReceiver.sol` (wallet pays gas) |
+| `jdl deploy gelato` | Deploy it gaslessly via Gelato 1Balance |
+| `jdl deploy mock-router [--withdraw]` | Arbitrum Sepolia: deploy/seed (or drain) the test swap router |
+| `jdl testnet-flash` | Arbitrum Sepolia: one real flash loan through your receiver, verified on-chain |
+| `jdl ready` | Go-live checklist — every precondition for live trading, with what's missing |
+| `jdl golive [status\|stop] [--from STEP] [--dry-run-hours H]` | Every go-live step in order, check → fix → re-check, resumable (`scripts/golive.sh` = `jdl update` + this) |
+| `jdl connectivity` | Prove each runtime reaches the chain and is on the right chain id |
 | `jdl status` | One-shot snapshot: daemon liveness, execution count, revenue |
 | `jdl show flashloans [--interval N] [--once]` | Stream live activity/logs (`--once` for a single snapshot) |
 | `jdl integrate [--watch] [--interval N]` | Verify wiring: `.env`, RPC, contract, daemon (`--watch` loops) |
@@ -172,7 +192,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 
 | Command | What it does |
 |---------|--------------|
-| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (79/79) |
+| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (83/83) |
 | `python3 -m jdl_flash.test_swarm_runtime` | Swarm runtime suite |
 | `python3 -m jdl_flash.test_bot_swarm` | Bot swarm suite |
 | `python3 -m jdl_flash.test_wallet_lanes` | Wallet-lanes suite |
@@ -258,15 +278,14 @@ remappings = [
 
 | Command | What it does |
 |---------|--------------|
+| `bash scripts/golive.sh` | Every go-live step from a fresh device to live trading, resumable (`status`, `stop`, `--from STEP`, `--no-update`) |
 | `bash scripts/userland-setup.sh` | UserLAnd/glibc one command: setup → **interactive `.env` entry** → verify → start (`--no-apt`, `--no-start`, `-y`) |
 | `bash scripts/run-all-tests.sh` | Full cross-language test suite (python + rust + node + solidity), mirroring CI (`--quick`, `--strict`) |
 | `bash scripts/termux-install.sh` | One-command Termux install: packages → clone → setup → verify (bootstrap via `git clone`, since this repo is private) |
 | `bash scripts/termux-verify.sh` | Assured-execution doctor: proves the engine can run (`--fix`, `--run`, `--quick`) |
-| `bash scripts/deploy_termux.sh` | Universal Termux deployment for the revenue system |
 | `bash scripts/security-audit.sh` | Grep-based scan for hardcoded secrets, disabled CSP, sensitive logs |
 | `bash scripts/start-swarm-daemon.sh` | Foreground launcher for the swarm scanner, under supervision |
 | `bash scripts/termux-boot-swarm.sh` | Termux:Boot entry point that starts the swarm on device boot |
-| `bash scripts/push_revenue_system.sh` | Push revenue-system files to a deployment target |
 | `powershell -File scripts/setup.ps1` | Native Windows dependency installer (used by `jdl install`) |
 
 ## Risk controls
@@ -311,9 +330,9 @@ malformed values; see `config.py`.
 | Suite | Command | Result |
 |-------|---------|--------|
 | **Full suite (all languages, mirrors CI)** | `bash scripts/run-all-tests.sh` | python + rust + node + solidity |
-| Python engine | `python3 -m jdl_flash.test_flash_engine` | 79/79 |
+| Python engine | `python3 -m jdl_flash.test_flash_engine` | 83/83 |
 | Config readers | `python3 jdl_flash/test_config.py` | 62/62 |
-| Risk governor | `python3 jdl_flash/test_risk_limits.py` | 77/77 |
+| Risk governor | `python3 jdl_flash/test_risk_limits.py` | 224/224 |
 | Python (everything — same as CI) | `jdl test` | all suites |
 | Contracts (Foundry) | `forge test` | 7/7 fork |
 | Contracts (Hardhat, offline) | `npm run test:unit` | 10/10 |
@@ -323,19 +342,21 @@ On glibc platforms (UserLAnd / Ubuntu / WSL / macOS) `scripts/run-all-tests.sh` 
 suite in one shot — see [`docs/USERLAND.md`](docs/USERLAND.md). On Termux only the Python
 suite applies (Rust/Node/Foundry are skipped by design).
 
+## Revenue
+
+`NexusFlashReceiver` keeps nothing: every successful trade repays Aave and sweeps
+the profit to the owner wallet in the same transaction (`_sweep()`; on the Gelato
+relay path the relayer's fee, capped by your signed `maxFee`, comes out first), so
+revenue lands in your wallet per trade — there is no balance to withdraw later.
+
+| Where | What it shows |
+|-------|---------------|
+| `executions` (engine SQLite, `~/.flash_loan_engine/`) | Every trade with its tx hash, written by the engine only once it is confirmed on-chain (receipt `status == 1`, or Gelato `ExecSuccess`) |
+| `risk_events` (same database) | Every attempt — success, failure, risk-blocked — so gas burned on failures counts |
+| `jdl status` · engine menu `[4]` | Recorded net profit and execution history |
+| Engine menu `[r]` | Stuck-funds check: any non-dust token balance left in the receiver means a sequence failed part-way — recover it with `rescueTokens()` / `rescueETH()` |
+| Engine menu `[c]` · `jdl integrate` | Live RPC, chain-id and contract wiring check |
+
 ## License
 
 Proprietary — Copyright © 2026 Darcel King. All rights reserved.
-
----
-
-### Revenue Tracking & Monitoring
-
-On-chain revenue tracking, RPC health monitoring, and reconciliation reporting.
-
-**Key modules:**
-- `revenue_system/revenue_recording.py` — Record flash arbitrage trades to SQLite
-- `revenue_system/chain_monitor_fixed.py` — RPC health daemon (6 chains)
-- `revenue_system/revenue_reconciliation.py` — On-chain balance verification
-- `database/revenue_schema.sql` — Database schema (7 tables, auto-aggregation triggers)
-- `scripts/deploy_termux.sh` — Universal Termux deployment script

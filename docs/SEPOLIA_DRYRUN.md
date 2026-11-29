@@ -148,23 +148,29 @@ Put the deployed address in `~/jdl/.env.sepolia` as `FLASH_CONTRACT_ADDRESS=…`
 
 ## 4. Submit one relayed call and read the revert reason (validates the relay layer)
 
-Run a single dry cycle with `GELATO_ENABLED=1`. The engine will build
-`initiateFlashLoanRelay` calldata, sign the EIP-712 request, and submit it to Gelato:
+Submit one relayed call straight through the engine's own `GelatoExecutor` — the code
+path the daemon uses with `GELATO_ENABLED=1`. The engine's daemon does not scan on
+Sepolia (its routes are Arbitrum One pools), so this call is made deliberately: a $10
+USDC→WETH→USDC route that is **expected to revert**, because the revert reason Gelato
+records is what proves the relay layer works. It builds `initiateFlashLoanRelay`
+calldata, signs the EIP-712 request with your key and submits it:
 
 ```bash
 cd ~/jdl-production-core/python
 python3 -c "
-import asyncio
-from jdl_flash.flash_loan_engine import FlashDaemon
-d = FlashDaemon()
-asyncio.run(d.cycle_run())
+import logging; logging.basicConfig(level=logging.INFO, format='%(message)s')
+from jdl_flash import flash_loan_engine as e, sepolia
+opp = e.Opportunity(type='RELAY_SMOKE_TEST', asset=sepolia.USDC, token_inter=sepolia.WETH,
+                    loan_usd=10.0, profit_usd=0.0, buy_fee=500, sell_fee=3000,
+                    dex_type=0, source='manual relay smoke test')
+print('tx:', e.GelatoExecutor().send(opp))
 "
 ```
 
-Or just start the daemon normally and let it run one scan: `flashloan` → `[1]`, watch for
-the `Gelato: submitted relay task <id>` line, then stop it.
+It prints `Gelato: submitted relay task <id>` and then waits for a terminal state (`tx:
+None` is the expected result for a reverted task).
 
-Grab the `taskId` the engine logs (`Gelato: submitted relay task <id>`) and inspect it:
+Inspect the task with its `<id>`:
 
 ```bash
 curl -s https://api.gelato.digital/tasks/status/<taskId> | python3 -m json.tool
@@ -228,7 +234,7 @@ on-chain, not real-market profitability (the mainnet-fork suite covers that).
 jdl deploy mock-router                       # deploy + seed; writes TESTNET_MOCK_ROUTER to ~/jdl/.env
 jdl deploy receiver                          # receiver wired to Aave's Sepolia Pool + your router
 #   → put the printed FLASH_CONTRACT_ADDRESS in ~/jdl/.env
-python3 -m jdl_flash.test_testnet_flashloan  # one real flash loan, verified on-chain
+jdl testnet-flash                            # one real flash loan, verified on-chain
 ```
 
 Each script prints every transaction it is about to send and only broadcasts after you

@@ -65,6 +65,8 @@ def main():
         "install": cli.cmd_setup,
         "update": cli.cmd_update,
         "integrate": cli.cmd_integrate,
+        "testnet-flash": cli.cmd_testnet_flash,
+        "golive": cli.cmd_golive,
     }
     for name, expected_func in routing.items():
         args = parser.parse_args([name])
@@ -116,6 +118,15 @@ def main():
     check(args.target == "mock-router" and args.withdraw is False, "'deploy mock-router' routes correctly")
     args = parser.parse_args(["deploy", "mock-router", "--withdraw"])
     check(args.target == "mock-router" and args.withdraw is True, "'deploy mock-router --withdraw' sets withdraw")
+
+    import jdl_flash.test_testnet_flashloan as ttf
+    real_flash_main = ttf.main
+    try:
+        ttf.main = lambda: 2
+        check(cli.cmd_testnet_flash(SimpleNamespace()) == 2,
+              "cmd_testnet_flash runs the Sepolia flash-loan test and returns its exit code")
+    finally:
+        ttf.main = real_flash_main
 
     import jdl_flash.deploy_mock_router as dmr
     real_mock_main, seen = dmr.main, []
@@ -192,6 +203,23 @@ def main():
         check(any("pip" in str(c) for call in fake.calls for c in call), "pip was invoked")
     finally:
         cli._run_subprocess = real_runner
+
+    # ── jdl status / jdl show: an unreadable ledger is never shown as $0.00 ──
+    class Unreadable(RuntimeError):
+        pass
+
+    def _raise():
+        raise Unreadable("/data/flash.db: file is not a database")
+
+    readable = SimpleNamespace(LedgerUnavailable=Unreadable,
+                               exec_count=lambda: 12, total_profit=lambda: 1234.5)
+    check(cli._ledger_summary(readable) == ("12", "$1,234.50"),
+          "_ledger_summary formats a readable ledger")
+    broken = SimpleNamespace(LedgerUnavailable=Unreadable, exec_count=_raise, total_profit=_raise)
+    execs, revenue = cli._ledger_summary(broken)
+    check(revenue.startswith("unavailable") and "file is not a database" in revenue and "$" not in revenue,
+          "_ledger_summary reports an unreadable ledger as unavailable with the reason, not $0.00")
+    check(execs == revenue, "execution count is reported unavailable alongside revenue")
 
     # ── _PACKAGED_TESTS stays in sync with what actually exists on disk ──
     python_dir = cli._python_dir()

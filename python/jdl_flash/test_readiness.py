@@ -98,9 +98,7 @@ def make_engine(**overrides):
         MIN_GAS_ETH=0.05,
         MIN_PROFIT_USD=2.5,
         REAL_LOAN_USD=10_000.0,
-        ALLOW_SIM=False,
         IS_TESTNET=False,
-        USE_REAL_QUOTES=True,
     )
     for key, value in overrides.items():
         setattr(engine, key, value)
@@ -210,20 +208,18 @@ def main() -> int:
     check("rpc" in blocked_on(r), "missing connection attributed to rpc",
           f"blockers={blocked_on(r)}")
 
-    print("\n  ── Simulation must be impossible on mainnet ──")
+    print("\n  ── The daemon must have live routes to scan on this chain ──")
+    r = assess_readiness(ready_engine())
+    check(r.check("scan_routes").ok, "Arbitrum One has live scan routes")
     e = ready_engine()
-    e.ALLOW_SIM = True
-    e.IS_TESTNET = False
-    r = assess_readiness(e)
-    check(not r.ready, "ALLOW_SIM on mainnet is BLOCKED")
-    check("sim_policy" in blocked_on(r), "the invariant is attributed to sim_policy",
-          f"blockers={blocked_on(r)}")
-    e = ready_engine()
-    e.ALLOW_SIM = True
-    e.IS_TESTNET = True
     e.CHAIN_ID = 421614
+    e.IS_TESTNET = True
     r = assess_readiness(e)
-    check(r.check("sim_policy").ok, "simulation on Sepolia is allowed by design")
+    check("scan_routes" in blocked_on(r),
+          "Arbitrum Sepolia is BLOCKED for the daemon: its routes have no code there",
+          f"blockers={blocked_on(r)}")
+    check("testnet-flash" in r.check("scan_routes").remedy,
+          "the remedy points at the real Sepolia flash-loan command")
 
     print("\n  ── Readiness and the executor must measure funding identically ──")
     # The executor refuses to sign when balance < gas_limit*gas_price + headroom.
@@ -372,7 +368,7 @@ def main() -> int:
     e.W3 = FakeW3(ExplodingEth(balances={e.WALLET.lower(): 10**18}))
     r = assess_readiness(e)
     check(r.check("funding").ok, "funding read works with a broadcast-hostile eth")
-    check(r.check("sim_policy").ok, "sim policy is evaluated without any chain call")
+    check(r.check("scan_routes").ok, "scan routes are evaluated without any chain call")
 
     print("\n  ── Report shape ──")
     r = assess_readiness(ready_engine())

@@ -62,7 +62,7 @@ def make_opp():
         type="DEX_ARB", asset=E.USDC_NATIVE, token_inter=E.WETH_ARB_T,
         loan_usd=10_000.0, profit_usd=12.0,
         buy_fee=3000, sell_fee=3000, dex_type=2,
-        vol=0.01, kelly_frac=0.25, spread=0.001,
+        source="UNI_V3_QUOTER", spread=0.001,
     )
 
 

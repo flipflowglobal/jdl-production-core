@@ -231,6 +231,32 @@ def set_values(
     return sorted(to_write)
 
 
+def remove_keys(keys: Iterable[str], target: Path = CANONICAL_ENV) -> List[str]:
+    """Delete every assignment of `keys` from `target` (atomically, 0600).
+
+    For values that must not linger — a compromised API key, a receiver address
+    from another network — where leaving the line blank would still be read as
+    "set" by tools that only check for presence. Comments are kept. Returns the
+    sorted keys that were actually present.
+    """
+    target = Path(target)
+    if not target.is_file():
+        return []
+    drop = set(keys)
+    removed = set()
+    kept = []
+    for line in target.read_text().splitlines():
+        stripped = line.strip()
+        m = _LINE_RE.match(stripped) if stripped and not stripped.startswith("#") else None
+        if m and m.group(1) in drop:
+            removed.add(m.group(1))
+            continue
+        kept.append(line)
+    if removed:
+        _atomic_write(target, "\n".join(kept) + "\n")
+    return sorted(removed)
+
+
 def _write_back(target: Path, filled: Dict[str, tuple]) -> None:
     lines = target.read_text().splitlines()
     written = set()
@@ -249,5 +275,43 @@ def _write_back(target: Path, filled: Dict[str, tuple]) -> None:
     for key, (val, _src) in filled.items():
         if key not in written:
             out_lines.append(f"{key}={val}")
-    target.write_text("\n".join(out_lines) + "\n")
-    os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)  # keep 0o600 after rewrite
+    _atomic_write(target, "\n".join(out_lines) + "\n")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """os.write may write less than asked; loop until every byte is down."""
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _atomic_write(target: Path, text: str) -> None:
+    """Replace ``target`` with ``text`` so a reader only ever sees the old file
+    or the new one — never a truncated one.
+
+    This file holds the private key. An in-place rewrite that is killed half
+    way (Android reclaiming Termux, a full disk) would leave it truncated and
+    the key gone. The new content is written to a 0600 sibling, fsynced, then
+    renamed over the original, which POSIX makes atomic on the same filesystem.
+    """
+    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
+    try:
+        _write_all(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # O_CREAT mode is masked by umask
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:  # persist the rename itself; best effort where directories can't be opened
+        dfd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass

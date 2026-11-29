@@ -21,7 +21,6 @@ logs/
 
 *.egg-info/
 build/
-revenue_system/__pycache__/
 
 # Local Python virtualenvs (created by setup.sh / bootstrap-linux-env.sh)
 .venv/

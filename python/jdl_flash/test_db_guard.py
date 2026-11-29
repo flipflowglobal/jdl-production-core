@@ -14,11 +14,13 @@ and ``test_flash_engine.py`` called ``init_db()`` and then
 with ``success=1``. With no override in between, that row landed in the *live*
 revenue database at ``~/.flash_loan_engine/flash.db``.
 
-That is not a harmless scratch row. ``flash_supervisor.total_profit()`` runs
-``SELECT COALESCE(SUM(net_usd),0) FROM executions WHERE success=1`` over that
-same table, and the supervisor arms a real ``withdrawToken()`` once the total
-crosses $1000. Every ``jdl test`` therefore inflated *recorded real revenue* and
-could trigger a premature on-chain withdrawal of real money.
+That is not a harmless scratch row. ``flash_supervisor.total_profit()`` sums
+``net_usd`` over that same table for ``jdl status`` and the supervisor, so every
+``jdl test`` inflated *recorded real revenue* — the figure an operator uses to
+judge whether the bot is earning. (The supervisor also used to "arm" a
+``withdrawToken()`` at $1000; that threshold belonged to a contract this system
+never deploys and has been removed, since ``NexusFlashReceiver`` sweeps each
+trade's profit to the owner in the same transaction.)
 
 The cleanup could not save it either: ``init_db()`` only purges rows whose
 ``tx_hash`` matches ``'sim_%'`` or ``'dry_%'``. ``'0xhash123'`` matches neither,
