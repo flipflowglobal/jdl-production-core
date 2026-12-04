@@ -40,6 +40,22 @@ def main():
     for v in ["0xabc123", "https://example.com", "42161", "a-real-api-key-1234"]:
         check(not ew.is_placeholder(v), f"does not flag real value as placeholder: {v!r}")
 
+    # Key-entry template text that a previous install left in ~/jdl/.env. It was
+    # treated as a real key (so `jdl wallet new` refused and `wallet address`
+    # crashed) until the PASTE_ / _HERE markers were recognized.
+    for v in ["0xPASTE_A_FRESH_PRIVATE_KEY_HERE", "PASTE_KEY_HERE", "paste-your-key"]:
+        check(ew.is_placeholder(v), f"recognizes key-entry template: {v!r}")
+    check(not ew.is_placeholder("0x" + "ab" * 32), "does not flag a well-formed 0x+64-hex key as placeholder")
+
+    # ── is_valid_private_key ──
+    valid_key = "0x" + "ab" * 32
+    check(ew.is_valid_private_key(valid_key), "is_valid_private_key: accepts 0x + 64 hex")
+    check(ew.is_valid_private_key(f'  "{valid_key.upper().replace("0X", "0x")}"  '),
+          "is_valid_private_key: accepts upper-case hex digits with surrounding quotes/space")
+    for v in ["", "0x", "0x" + "ab" * 31, "0x" + "ab" * 33, "ab" * 32, "0X" + "ab" * 32,
+              "0xPASTE_A_FRESH_PRIVATE_KEY_HERE", "0x" + "zz" * 32, "0xabc123"]:
+        check(not ew.is_valid_private_key(v), f"is_valid_private_key: rejects {v[:12]!r}… (len {len(v)})")
+
     # ── parse_env_file ──
     tmp = Path(tempfile.mkdtemp(prefix="jdl_env_autowire_test_"))
     try:

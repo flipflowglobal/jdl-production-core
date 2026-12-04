@@ -78,6 +78,46 @@ def main():
         check(result.backup_path is None, "a placeholder key is replaced with no backup")
         check(env_autowire.parse_env_file(env)["CHAIN_ID"] == "421614", "other settings are kept")
 
+        # ── the key-entry template from a previous install is a placeholder too ─
+        env = tmp / "paste_template" / ".env"
+        env.parent.mkdir(parents=True)
+        env.write_text("PRIVATE_KEY=0xPASTE_A_FRESH_PRIVATE_KEY_HERE\nCHAIN_ID=42161\n")
+        result = wallet.create(env_path=env)
+        check(result.backup_path is None, "a 0xPASTE_… template key is replaced with no backup")
+        check(KEY_RE.fullmatch(env_autowire.parse_env_file(env)["PRIVATE_KEY"]) is not None,
+              "the 0xPASTE_… template is replaced by a well-formed key")
+
+        # ── configured_address: every state, never a traceback, never the key ──
+        def _addr_for(text: str):
+            p = tmp / "addr" / f"{abs(hash(text))}.env"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+            return p
+
+        check(wallet.configured_address(_addr_for("PRIVATE_KEY=0xPASTE_A_FRESH_PRIVATE_KEY_HERE\n")) is None,
+              "configured_address: template placeholder -> None (no key yet)")
+        check(wallet.configured_address(_addr_for("CHAIN_ID=42161\n")) is None,
+              "configured_address: no PRIVATE_KEY line -> None")
+        good_key = "0x" + format(0xC0FFEE, "064x")
+        check(wallet.configured_address(_addr_for(f"PRIVATE_KEY={good_key}\n")) == wallet.address_of(good_key),
+              "configured_address: valid key -> its address")
+        truncated = "0x" + "ab" * 31 + "a"
+        try:
+            wallet.configured_address(_addr_for(f"PRIVATE_KEY={truncated}\n"))
+            raised, msg = False, ""
+        except wallet.WalletError as exc:
+            raised, msg = True, str(exc)
+        check(raised and "0x + 64 hex" in msg and truncated not in msg and truncated[2:] not in msg,
+              "configured_address: truncated key -> WalletError naming the format, key not echoed")
+        out_of_range = "0x" + "f" * 64
+        try:
+            wallet.configured_address(_addr_for(f"PRIVATE_KEY={out_of_range}\n"))
+            raised, msg = False, ""
+        except wallet.WalletError as exc:
+            raised, msg = True, str(exc)
+        check(raised and "secp256k1" in msg and out_of_range not in msg,
+              "configured_address: 0xFF… (outside the curve order) -> WalletError, key not echoed")
+
         # ── an existing real key is never silently overwritten ──────────────
         old_key = "0x" + format(0xC0FFEE, "064x")
         old_address = wallet.address_of(old_key)

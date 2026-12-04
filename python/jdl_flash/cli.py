@@ -41,6 +41,9 @@ _PACKAGED_TESTS = [
     "test_env_autowire.py",
     "test_platform_detect.py",
     "test_integrate.py",
+    # The .env wiring contract: a real child interpreter proves the engine reads
+    # ~/jdl/.env, sentinels reach every knob, a bad key closes the live gate.
+    "test_env_wiring.py",
     "test_broadcast_guard.py",
     "test_sepolia.py",
     "test_wallet.py",
@@ -127,7 +130,11 @@ def cmd_wallet(args: argparse.Namespace) -> int:
     from jdl_flash import wallet
 
     if args.action == "address":
-        address = wallet.configured_address()
+        try:
+            address = wallet.configured_address()
+        except wallet.WalletError as exc:
+            print(f"  ✗ {exc}")
+            return 1
         if not address:
             print("  No private key in ~/jdl/.env yet — create one with `jdl wallet new`.")
             return 1
@@ -275,10 +282,11 @@ def cmd_show(args: argparse.Namespace) -> int:
 
     def _tick() -> None:
         nonlocal pos
+        from jdl_flash import integrate
+
         execs, revenue = _ledger_summary(fs)
-        alive = fs.PID_FILE.exists()
-        pid = fs.PID_FILE.read_text().strip() if alive else None
-        state = f"RUNNING (pid {pid})" if alive else "not running"
+        pid = integrate.live_daemon_pid(fs.PID_FILE)
+        state = f"RUNNING (pid {pid})" if pid is not None else "not running"
         print(f"  [{time.strftime('%H:%M:%S')}] daemon={state}  execs={execs}  revenue={revenue}")
         if log_file.exists():
             with log_file.open() as f:
@@ -377,10 +385,11 @@ def _ledger_summary(fs) -> tuple[str, str]:
 
 def cmd_status(_args: argparse.Namespace) -> int:
     fs = _load_flash_supervisor()
+    from jdl_flash import integrate
+
     execs, revenue = _ledger_summary(fs)
-    alive = fs.PID_FILE.exists()
-    pid = fs.PID_FILE.read_text().strip() if alive else None
-    print(f"  Supervised daemon: {'RUNNING (pid ' + pid + ')' if alive else 'not running'}")
+    pid = integrate.live_daemon_pid(fs.PID_FILE)
+    print(f"  Supervised daemon: {'RUNNING (pid ' + str(pid) + ')' if pid is not None else 'not running'}")
     print(f"  Executions:        {execs}")
     print(f"  Revenue:           {revenue}  (confirmed trades; profit is swept to the owner wallet each trade)")
     print(f"  Data dir:          {fs.DATA_DIR}")

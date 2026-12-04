@@ -9,13 +9,19 @@ run_checks().
 from __future__ import annotations
 
 import json
+import os
 import re
 import urllib.request
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from jdl_flash._paths import load_flash_supervisor
-from jdl_flash.env_autowire import CANONICAL_ENV, is_placeholder, parse_env_file
+from jdl_flash.env_autowire import (
+    CANONICAL_ENV,
+    is_placeholder,
+    is_valid_private_key,
+    parse_env_file,
+)
 
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 _ZERO_ADDR = "0x" + "0" * 40
@@ -39,7 +45,9 @@ def _own_endpoint_count(values: dict) -> int:
 
 def check_required_keys(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
     values = parse_env_file(env_path)
-    unresolved = [k for k in ("PRIVATE_KEY",) if is_placeholder(values.get(k, ""))]
+    unresolved: List[str] = []
+    if not is_valid_private_key(values.get("PRIVATE_KEY", "")):
+        unresolved.append("PRIVATE_KEY (must be 0x + 64 hex characters; `jdl wallet new` creates one)")
     if _own_endpoint_count(values) <= 0:
         # Any real source counts: RPC_URL, ALCHEMY_ARB_KEY, RPC_URLn, ALCHEMY_KEY_*.
         unresolved.append("an RPC source (RPC_URL / ALCHEMY_ARB_KEY / RPC_URLn / ALCHEMY_KEY_*)")
@@ -133,10 +141,42 @@ def check_rpc_endpoints(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
     return True, f"{len(eps)} endpoints ({own} of yours + public fallback) — failover ready"
 
 
+def live_daemon_pid(pid_file: Path) -> Optional[int]:
+    """PID recorded in ``pid_file`` if that process is running, else None.
+
+    A PID file is only a record: the supervisor deletes it on a clean stop, but a
+    crash or kill -9 leaves it behind. Existence alone therefore reports a dead
+    daemon as RUNNING. ``kill(pid, 0)`` sends no signal; it only asks the kernel
+    whether the PID exists. EPERM means it exists but belongs to another user, so
+    it still counts as running.
+    """
+    try:
+        raw = pid_file.read_text().strip()
+    except FileNotFoundError:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        return pid
+    return pid
+
+
 def check_daemon_liveness() -> Tuple[bool, str]:
     fs = load_flash_supervisor()
+    pid = live_daemon_pid(fs.PID_FILE)
+    if pid is not None:
+        return True, f"supervised daemon running (pid {pid})"
     if fs.PID_FILE.exists():
-        return True, f"supervised daemon running (pid {fs.PID_FILE.read_text().strip()})"
+        stale = fs.PID_FILE.read_text().strip()
+        return False, f"stale daemon.pid (pid {stale} is not running) — `jdl supervisor` to start one"
     return False, "no supervised daemon running — `jdl supervisor` to start one"
 
 

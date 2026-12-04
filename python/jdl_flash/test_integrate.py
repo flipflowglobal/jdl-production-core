@@ -48,7 +48,7 @@ def main():
         check("PRIVATE_KEY" in detail and "RPC_URL" in detail, "check_required_keys: names both unresolved keys")
 
         env_set = tmp / "set.env"
-        env_set.write_text("PRIVATE_KEY=0xabc123\nRPC_URL=https://example.com/rpc\n")
+        env_set.write_text("PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\nRPC_URL=https://example.com/rpc\n")
         ok, _ = ig.check_required_keys(env_set)
         check(ok is True, "check_required_keys: real values -> ok")
 
@@ -57,7 +57,7 @@ def main():
         # priority order — see flash_loan_engine.py's _build_rpc_endpoints) ──
         env_alchemy = tmp / "alchemy.env"
         env_alchemy.write_text(
-            "PRIVATE_KEY=0xabc123\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "RPC_URL=https://arb-mainnet.g.alchemy.com/v2/YOUR_ALCHEMY_KEY_HERE\n"
             "ALCHEMY_ARB_KEY=real-key-abc123\n"
         )
@@ -66,7 +66,7 @@ def main():
 
         env_neither = tmp / "neither.env"
         env_neither.write_text(
-            "PRIVATE_KEY=0xabc123\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "RPC_URL=https://arb-mainnet.g.alchemy.com/v2/YOUR_ALCHEMY_KEY_HERE\n"
         )
         ok, detail = ig.check_required_keys(env_neither)
@@ -79,7 +79,7 @@ def main():
               "check_rpc_endpoints: no real sources -> public-only, still ok (never fails)")
         env_multi = tmp / "multi.env"
         env_multi.write_text(
-            "PRIVATE_KEY=0xabc123\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "ALCHEMY_ARB_KEY=key-one\n"
             "ALCHEMY_KEY_2=key-two\n"
             "RPC_URL=https://my.rpc/one\n"
@@ -97,7 +97,7 @@ def main():
         #     engine's _env picks the first NON-EMPTY alias before validating it. ──
         env_shadow = tmp / "shadow.env"
         env_shadow.write_text(
-            "PRIVATE_KEY=0xabc\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "RPC_URL=https://arb-mainnet.g.alchemy.com/v2/YOUR_ALCHEMY_KEY_HERE\n"  # placeholder, non-empty
             "ARB_RPC_URL=https://real.rpc/x\n"                                       # ignored: RPC_URL won the group
         )
@@ -109,7 +109,7 @@ def main():
         #     real source — the redundancy report reflects usable endpoints only. ──
         env_alch_ph = tmp / "alch_ph.env"
         env_alch_ph.write_text(
-            "PRIVATE_KEY=0xabc\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "ALCHEMY_KEY_2=YOUR_ALCHEMY_KEY_HERE\n"   # placeholder -> filtered
         )
         ok, detail = ig.check_rpc_endpoints(env_alch_ph)
@@ -120,7 +120,7 @@ def main():
         #     lower-case template value is filtered, not counted as usable. ──
         env_lower = tmp / "lower.env"
         env_lower.write_text(
-            "PRIVATE_KEY=0xabc\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "RPC_URL=https://arb-mainnet.g.alchemy.com/v2/your_alchemy_key_here\n"  # lower-case placeholder
         )
         ok, detail = ig.check_rpc_endpoints(env_lower)
@@ -133,7 +133,7 @@ def main():
         # redundancy (mirrors the engine's own de-duplication) ──
         env_dup = tmp / "dup.env"
         env_dup.write_text(
-            "PRIVATE_KEY=0xabc\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "RPC_URL=https://dup.rpc/x\n"
             "RPC_URL2=https://dup.rpc/x\n"                 # exact duplicate of RPC_URL
             "RPC_URL3=https://arb1.arbitrum.io/rpc\n"      # equals the public fallback
@@ -153,7 +153,7 @@ def main():
         # counted as a second endpoint (matches the engine's _env) ──
         env_alias = tmp / "alias.env"
         env_alias.write_text(
-            "PRIVATE_KEY=0xabc\n"
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "RPC_URL=https://primary.rpc/a\n"
             "ARB_RPC_URL=https://ignored-alias.rpc/b\n"
         )
@@ -164,11 +164,11 @@ def main():
         # ── check_required_keys: a SECONDARY-only source satisfies the RPC
         # requirement (RPC_URL2-only / ALCHEMY_KEY_2-only), matching the engine ──
         env_secondary = tmp / "secondary.env"
-        env_secondary.write_text("PRIVATE_KEY=0xabc\nRPC_URL2=https://my.secondary/rpc\n")
+        env_secondary.write_text("PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\nRPC_URL2=https://my.secondary/rpc\n")
         ok, _ = ig.check_required_keys(env_secondary)
         check(ok is True, "check_required_keys: RPC_URL2-only satisfies the RPC requirement")
         env_alch2 = tmp / "alch2.env"
-        env_alch2.write_text("PRIVATE_KEY=0xabc\nALCHEMY_KEY_2=realkey\n")
+        env_alch2.write_text("PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\nALCHEMY_KEY_2=realkey\n")
         ok, _ = ig.check_required_keys(env_alch2)
         check(ok is True, "check_required_keys: ALCHEMY_KEY_2-only satisfies the RPC requirement")
 
@@ -197,7 +197,7 @@ def main():
         real_probe = ig._probe_chain_id
         try:
             env_two = tmp / "two.env"          # -> [user rpc, public]
-            env_two.write_text("PRIVATE_KEY=0xabc\nRPC_URL=https://user.rpc/x\n")
+            env_two.write_text("PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\nRPC_URL=https://user.rpc/x\n")
 
             # primary healthy -> ok via endpoint #1 (public never probed)
             ig._probe_chain_id = lambda url, timeout: 42161
@@ -225,7 +225,7 @@ def main():
             # CHAIN_ID drives the expected chain: a Sepolia endpoint on a Sepolia
             # config is reachable (not "wrong chain"), and a mainnet endpoint is not
             env_sep = tmp / "sepolia.env"
-            env_sep.write_text("PRIVATE_KEY=0xabc\nRPC_URL=https://sep.rpc/x\nCHAIN_ID=421614\n")
+            env_sep.write_text("PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\nRPC_URL=https://sep.rpc/x\nCHAIN_ID=421614\n")
             ig._probe_chain_id = lambda url, timeout: 421614
             ok, detail = ig.check_rpc_reachable(env_sep)
             check(ok is True and "endpoint #1" in detail,
@@ -236,6 +236,55 @@ def main():
                   "check_rpc_reachable: mainnet chain on a Sepolia config -> wrong chain")
         finally:
             ig._probe_chain_id = real_probe
+
+        # ── check_required_keys: a template or truncated key is NOT wired ──
+        env_paste = tmp / "paste.env"
+        env_paste.write_text("PRIVATE_KEY=0xPASTE_A_FRESH_PRIVATE_KEY_HERE\nRPC_URL=https://my.rpc/x\n")
+        ok, detail = ig.check_required_keys(env_paste)
+        check(ok is False and "PRIVATE_KEY" in detail,
+              "check_required_keys: 0xPASTE_… template key -> not wired (was a false 'wired' before)")
+        env_trunc = tmp / "trunc.env"
+        env_trunc.write_text("PRIVATE_KEY=0x" + "ab" * 31 + "a\nRPC_URL=https://my.rpc/x\n")
+        ok, detail = ig.check_required_keys(env_trunc)
+        check(ok is False and "PRIVATE_KEY" in detail, "check_required_keys: 63-hex-digit key -> not wired")
+        check(("ab" * 31) not in detail, "check_required_keys: the key value is never echoed in the detail")
+
+        # ── live_daemon_pid: a PID file is a record, not proof of a running daemon ──
+        pid_file = tmp / "daemon.pid"
+        check(ig.live_daemon_pid(pid_file) is None, "live_daemon_pid: no PID file -> None")
+        pid_file.write_text("not-a-pid\n")
+        check(ig.live_daemon_pid(pid_file) is None, "live_daemon_pid: garbage PID file -> None")
+        pid_file.write_text("0\n")
+        check(ig.live_daemon_pid(pid_file) is None, "live_daemon_pid: PID 0 is never treated as a daemon")
+        pid_file.write_text(f"{os.getpid()}\n")
+        check(ig.live_daemon_pid(pid_file) == os.getpid(), "live_daemon_pid: a running PID -> that PID")
+        import subprocess as _sp
+        dead = _sp.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        pid_file.write_text(f"{dead.pid}\n")
+        check(ig.live_daemon_pid(pid_file) is None,
+              "live_daemon_pid: PID of an exited process (stale PID file after a crash) -> None")
+
+        # ── check_daemon_liveness: stale PID file is reported as NOT running ──
+        real_loader = ig.load_flash_supervisor
+
+        class _SupervisorPaths:
+            PID_FILE = pid_file
+
+        ig.load_flash_supervisor = lambda: _SupervisorPaths
+        try:
+            ok, detail = ig.check_daemon_liveness()
+            check(ok is False and "stale" in detail,
+                  "check_daemon_liveness: stale daemon.pid -> not running, reported as stale")
+            pid_file.write_text(f"{os.getpid()}\n")
+            ok, detail = ig.check_daemon_liveness()
+            check(ok is True and str(os.getpid()) in detail,
+                  "check_daemon_liveness: live daemon.pid -> running, names the pid")
+            pid_file.unlink()
+            ok, _ = ig.check_daemon_liveness()
+            check(ok is False, "check_daemon_liveness: no PID file -> not running")
+        finally:
+            ig.load_flash_supervisor = real_loader
 
         # ── check_daemon_liveness: never raises, always returns a 2-tuple ──
         ok, detail = ig.check_daemon_liveness()

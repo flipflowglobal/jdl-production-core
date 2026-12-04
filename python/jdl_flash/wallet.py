@@ -147,11 +147,29 @@ def create(env_path: Optional[Path] = None, replace: bool = False,
 
 
 def configured_address(env_path: Optional[Path] = None) -> Optional[str]:
-    """Address of the key in ``env_path`` (default ~/jdl/.env), or None when unset."""
+    """Address of the key in ``env_path`` (default ~/jdl/.env), or None when no
+    usable key is set.
+
+    Raises WalletError when a non-placeholder PRIVATE_KEY is present but is not a
+    valid key. The message names the file and the problem, never the key material.
+    """
     env_path = Path(env_path or env_autowire.CANONICAL_ENV)
     values = env_autowire.parse_env_file(env_path) if env_path.is_file() else {}
     key = configured_key(values)
-    return address_of(key) if key else None
+    if key is None:
+        return None
+    if not env_autowire.is_valid_private_key(key):
+        raise WalletError(
+            f"PRIVATE_KEY in {env_path} is not a valid key (expected 0x + 64 hex characters). "
+            "Replace it with `jdl wallet new --replace`, which backs up the file first."
+        )
+    try:
+        return address_of(key)
+    except ValueError as exc:  # eth_account rejects keys outside the secp256k1 range
+        raise WalletError(
+            f"PRIVATE_KEY in {env_path} is not a usable secp256k1 key ({exc.__class__.__name__}). "
+            "Replace it with `jdl wallet new --replace`, which backs up the file first."
+        ) from None
 
 
 def report(result: NewWallet) -> List[str]:
