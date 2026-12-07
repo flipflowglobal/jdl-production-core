@@ -80,8 +80,15 @@ def _probe_chain_id(url: str, timeout: float) -> int:
     """POST eth_chainId to `url` and return the decoded chain id, or raise. Module
     level so tests can monkeypatch it instead of hitting the network."""
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}).encode()
+    # urllib's default User-Agent ("Python-urllib/x.y") is rejected with HTTP 403 by
+    # Cloudflare-fronted RPCs (incl. arb1.arbitrum.io), which made this probe report
+    # every endpoint unreachable while the engine — web3's HTTPProvider, which sends
+    # its own UA — connected fine. Send an explicit, generic client UA instead.
     req = urllib.request.Request(
-        url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "jdl-integrate/1.0"},
+        method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 — endpoints are user-configured, trusted
         return int(json.loads(resp.read())["result"], 16)
