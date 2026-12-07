@@ -47,7 +47,7 @@ def check_required_keys(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
     values = parse_env_file(env_path)
     unresolved: List[str] = []
     if not is_valid_private_key(values.get("PRIVATE_KEY", "")):
-        unresolved.append("PRIVATE_KEY (must be 0x + 64 hex characters; `jdl wallet new` creates one)")
+        unresolved.append("PRIVATE_KEY (must be 64 hex characters, optionally 0x-prefixed; `jdl wallet new` creates one)")
     if _own_endpoint_count(values) <= 0:
         # Any real source counts: RPC_URL, ALCHEMY_ARB_KEY, RPC_URLn, ALCHEMY_KEY_*.
         unresolved.append("an RPC source (RPC_URL / ALCHEMY_ARB_KEY / RPC_URLn / ALCHEMY_KEY_*)")

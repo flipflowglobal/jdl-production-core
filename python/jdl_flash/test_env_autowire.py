@@ -52,7 +52,10 @@ def main():
     check(ew.is_valid_private_key(valid_key), "is_valid_private_key: accepts 0x + 64 hex")
     check(ew.is_valid_private_key(f'  "{valid_key.upper().replace("0X", "0x")}"  '),
           "is_valid_private_key: accepts upper-case hex digits with surrounding quotes/space")
-    for v in ["", "0x", "0x" + "ab" * 31, "0x" + "ab" * 33, "ab" * 32, "0X" + "ab" * 32,
+    check(ew.is_valid_private_key("ab" * 32),
+          "is_valid_private_key: accepts a bare 64-hex key (MetaMask export format)")
+    check(ew.is_valid_private_key("0X" + "ab" * 32), "is_valid_private_key: accepts a 0X prefix")
+    for v in ["", "0x", "0x" + "ab" * 31, "0x" + "ab" * 33, "ab" * 31, "ab" * 33, "0xx" + "ab" * 32,
               "0xPASTE_A_FRESH_PRIVATE_KEY_HERE", "0x" + "zz" * 32, "0xabc123"]:
         check(not ew.is_valid_private_key(v), f"is_valid_private_key: rejects {v[:12]!r}… (len {len(v)})")
 

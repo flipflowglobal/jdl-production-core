@@ -367,14 +367,17 @@ MAXIMISE_REVENUE = env_bool('MAXIMISE_REVENUE', 'MAX_REVENUE', default=False)
 # LIVE_EXECUTION=1` produced CONFIG_OK=True, an empty CONFIG_ISSUES, a silent
 # validate_env_config(), and live execution enabled, while config.ok() was
 # False. Any env_*() call added below this line reopens that hole.
-# A PRIVATE_KEY that is set but is not 0x + 64 hex (a template paste, a truncated
-# copy) cannot sign. Record it so the gate closes before live execution is
-# attempted. The value is redacted: the issue line is printed to the operator.
-if PRIV_KEY and not is_valid_private_key(PRIV_KEY):
+# A PRIVATE_KEY that is set but is not 64 hex digits (a template paste, a
+# truncated copy) cannot sign. Record it so the gate closes before live execution
+# is attempted. The value is redacted: the issue line is printed to the operator.
+# Only when PRIVATE_KEY is the key that will sign: with SWARM_KEYS set,
+# build_lanes() signs with those keys and never reads PRIV_KEY, so an unused
+# template PRIVATE_KEY must not close the gate for a working swarm.
+if PRIV_KEY and not SWARM_KEYS.strip() and not is_valid_private_key(PRIV_KEY):
     _config.record_issue(_config.ConfigIssue(
         name='PRIVATE_KEY',
         value='<redacted>',
-        reason='is not a valid key (expected 0x + 64 hex characters)',
+        reason='is not a valid key (expected 64 hex characters, optionally 0x-prefixed)',
         hint='Create one with `jdl wallet new`, or fix the pasted value.',
         using='scan-only mode',
     ))

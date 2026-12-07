@@ -160,7 +160,7 @@ def configured_address(env_path: Optional[Path] = None) -> Optional[str]:
         return None
     if not env_autowire.is_valid_private_key(key):
         raise WalletError(
-            f"PRIVATE_KEY in {env_path} is not a valid key (expected 0x + 64 hex characters). "
+            f"PRIVATE_KEY in {env_path} is not a valid key (expected 64 hex characters, optionally 0x-prefixed). "
             "Replace it with `jdl wallet new --replace`, which backs up the file first."
         )
     try:

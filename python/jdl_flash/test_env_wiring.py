@@ -139,6 +139,36 @@ def main() -> int:
         check("0xPASTE" not in issues and "A_FRESH_PRIVATE_KEY" not in issues,
               "the config issue never echoes the key text", issues)
 
+        # ── 3b. swarm mode signs with SWARM_KEYS: an unused template PRIVATE_KEY
+        #        must not close the gate ──────────────────────────────────────
+        home = tmp / "swarm_template_key"
+        _write_env(
+            home,
+            "CHAIN_ID=42161\n"
+            "LIVE_EXECUTION=1\n"
+            "PRIVATE_KEY=<set-via-secrets-manager>\n"
+            f"SWARM_KEYS={_SENTINEL_KEY}\n"
+            "RPC_URL=https://sentinel.example/v2/SENTINELKEY123\n",
+        )
+        r = _resolve(home)
+        check(r["CONFIG_OK"] is True and not any("PRIVATE_KEY" in s for s in r["CONFIG_ISSUES"]),
+              "with SWARM_KEYS set, a template PRIVATE_KEY is not a config issue",
+              str(r["CONFIG_ISSUES"]))
+
+        # ── 3c. a bare 64-hex key (MetaMask export) is a valid signing key ────
+        home = tmp / "bare_key"
+        _write_env(
+            home,
+            "CHAIN_ID=42161\n"
+            "LIVE_EXECUTION=1\n"
+            f"PRIVATE_KEY={_SENTINEL_KEY[2:]}\n"
+            "RPC_URL=https://sentinel.example/v2/SENTINELKEY123\n",
+        )
+        r = _resolve(home)
+        check(r["CONFIG_OK"] is True and r["LIVE_EXEC"] is True,
+              "a PRIVATE_KEY without the 0x prefix keeps the gate open",
+              str(r["CONFIG_ISSUES"]))
+
         # ── 4. a malformed number is reported and falls back to its default ────
         home = tmp / "bad_number"
         _write_env(home, f"CHAIN_ID=42161\nMIN_PROFIT_USD=0.o1\nPRIVATE_KEY={_SENTINEL_KEY}\n")

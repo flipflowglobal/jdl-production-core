@@ -61,8 +61,10 @@ _SUBSTRING_PLACEHOLDER_RE = re.compile(
     r"your[_-]|change[_-]?me|replace[_-]?me|paste[_-]|[_-]here\b", re.IGNORECASE
 )
 
-# A secp256k1 private key as the engine reads it: "0x" then exactly 64 hex digits.
-_PRIVATE_KEY_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+# A secp256k1 private key: exactly 64 hex digits, with or without a 0x/0X prefix.
+# MetaMask and most wallets export the bare 64-hex form, and eth_account's
+# Account.from_key (the engine's signing path) accepts both.
+_PRIVATE_KEY_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{64}$")
 
 _LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
@@ -73,7 +75,7 @@ def is_placeholder(value: str) -> bool:
 
 
 def is_valid_private_key(value: str) -> bool:
-    """True only for ``0x`` followed by exactly 64 hex digits.
+    """True only for exactly 64 hex digits, optionally prefixed with ``0x``/``0X``.
 
     Pure format check: it does not prove the key is on the secp256k1 curve or
     controls any address (``wallet.address_of`` does that). Its job is to reject

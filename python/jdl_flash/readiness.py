@@ -293,9 +293,8 @@ def _check_signing_key(engine: Any) -> Check:
             return Check(
                 "signing_key", "Signing key usable", False, True,
                 f"PRIVATE_KEY is set but unusable: {problem}",
-                "create a key on this device with `jdl wallet new --replace` "
-                "(the file is backed up first), or set GELATO_ENABLED=1 for the "
-                "gasless relay",
+                "fix the pasted value, or create a key on this device with "
+                "`jdl wallet new --replace` (the file is backed up first)",
             )
         return Check(
             "signing_key", "Signing key present", True, True,
@@ -585,7 +584,7 @@ def _derive_address_checked(priv_key: str) -> tuple[str, str]:
     # reject, so DERIVING an address is not on its own proof that the value is a
     # well-formed key. This is the same rule the wallet and `jdl integrate` use.
     if not is_valid_private_key(priv_key):
-        return "", "the value is not a valid key (expected 0x + 64 hex characters)"
+        return "", "the value is not a valid key (expected 64 hex characters, optionally 0x-prefixed)"
     try:
         from eth_account import Account
     except ImportError:
