@@ -53,7 +53,18 @@ _FULL_PLACEHOLDER_RE = re.compile(r"^$|^0x0*$|^<.*>$|^xxx+$|^todo$", re.IGNORECA
 # default is `RPC_URL=https://arb-mainnet.g.alchemy.com/v2/YOUR_ALCHEMY_KEY_HERE`,
 # with the marker mid-string, not at position 0. Matches the same convention
 # flash_loan_engine.py already uses (`_valid_rpc`: `'YOUR_ALCHEMY' not in u`).
-_SUBSTRING_PLACEHOLDER_RE = re.compile(r"your[_-]|change[_-]?me|replace[_-]?me", re.IGNORECASE)
+#
+# `paste_` and `_here` cover the key-entry templates ("0xPASTE_A_FRESH_PRIVATE_KEY_HERE").
+# Neither can occur in a hex private key or a provider API key, so no real value is
+# flagged by them.
+_SUBSTRING_PLACEHOLDER_RE = re.compile(
+    r"your[_-]|change[_-]?me|replace[_-]?me|paste[_-]|[_-]here\b", re.IGNORECASE
+)
+
+# A secp256k1 private key: exactly 64 hex digits, with or without a 0x/0X prefix.
+# MetaMask and most wallets export the bare 64-hex form, and eth_account's
+# Account.from_key (the engine's signing path) accepts both.
+_PRIVATE_KEY_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{64}$")
 
 _LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
@@ -61,6 +72,18 @@ _LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 def is_placeholder(value: str) -> bool:
     v = value.strip().strip('"').strip("'")
     return bool(_FULL_PLACEHOLDER_RE.match(v) or _SUBSTRING_PLACEHOLDER_RE.search(v))
+
+
+def is_valid_private_key(value: str) -> bool:
+    """True only for exactly 64 hex digits, optionally prefixed with ``0x``/``0X``.
+
+    Pure format check: it does not prove the key is on the secp256k1 curve or
+    controls any address (``wallet.address_of`` does that). Its job is to reject
+    placeholders, truncated pastes and stray characters before the value is shown
+    as "wired".
+    """
+    v = value.strip().strip('"').strip("'")
+    return bool(_PRIVATE_KEY_RE.match(v))
 
 
 def _strip_value(raw: str) -> str:

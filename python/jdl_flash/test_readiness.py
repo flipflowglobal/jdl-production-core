@@ -192,6 +192,26 @@ def main() -> int:
         check(expected in names_blocked,
               f"{label}: '{expected}' is named as a blocker", f"blockers={names_blocked}")
 
+    # A key that is set but cannot be parsed is not "present". Before
+    # _derive_address_checked existed, readiness reported ok=True with the
+    # detail "address could not be derived locally"; only the config check kept
+    # the gate closed, so a caller reading signing_key alone saw a green light.
+    for label, key in [
+        ("template key", "0xPASTE_A_FRESH_PRIVATE_KEY_HERE"),
+        ("truncated key", "0x" + "ab" * 31 + "a"),
+        ("out-of-range key", "0x" + "f" * 64),
+    ]:
+        e = ready_engine()
+        e.PRIV_KEY = key
+        r = assess_readiness(e)
+        c = r.check("signing_key")
+        check(not r.ready and not c.ok and "signing_key" in blocked_on(r),
+              f"{label}: BLOCKED and the signing_key check itself is not ok")
+        check(key not in c.detail and key[2:] not in c.detail,
+              f"{label}: the value is never echoed in the check detail")
+        check("jdl wallet new" in c.remedy,
+              f"{label}: the remedy names the command that fixes it")
+
     print("\n  ── Chain / endpoint mismatch is caught ──")
     e = ready_engine()
     e.W3.eth.chain_id = 421614          # endpoint is Sepolia, config says mainnet

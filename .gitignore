@@ -10,6 +10,12 @@ target/
 __pycache__/
 *.pyc
 .env
+# Every other env variant too: .env.save / .env.bak-* / .env.sepolia are copies
+# that may hold a real RPC key or private key (the repo's .env.save did), and an
+# untracked copy is one `git add -A` away from being published. The documented
+# template stays tracked.
+.env.*
+!.env.template
 data/
 *.log
 .vscode/

@@ -46,7 +46,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from jdl_flash import env_autowire, paths, sepolia, wallet
+from jdl_flash import env_autowire, integrate, paths, sepolia, wallet
 
 EXIT_DONE, EXIT_FAILED, EXIT_WAITING = 0, 1, 3
 
@@ -469,16 +469,8 @@ def readiness() -> dict:
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(int(pid), 0)
-    except (OSError, ValueError):
-        return False
-    try:  # guard against PID reuse: it must still be our supervisor
-        return b"supervisor" in Path(f"/proc/{int(pid)}/cmdline").read_bytes()
-    except OSError:
-        return True
+    # One rule for "is the supervisor running", shared with `jdl status`.
+    return integrate.supervisor_pid_alive(pid)
 
 
 def start_supervisor(state: dict) -> int:

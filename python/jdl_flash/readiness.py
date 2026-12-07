@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from jdl_flash.connectivity import redact_endpoint
+from jdl_flash.env_autowire import is_valid_private_key
 
 log = logging.getLogger(__name__)
 
@@ -287,11 +288,17 @@ def _check_signing_key(engine: Any) -> Check:
     priv = getattr(engine, "PRIV_KEY", "") or ""
     gelato = bool(getattr(engine, "GELATO_ENABLED", False))
     if priv:
-        addr = _derive_address(priv)
-        shown = addr or "address could not be derived locally"
+        addr, problem = _derive_address_checked(priv)
+        if problem:
+            return Check(
+                "signing_key", "Signing key usable", False, True,
+                f"PRIVATE_KEY is set but unusable: {problem}",
+                "fix the pasted value, or create a key on this device with "
+                "`jdl wallet new --replace` (the file is backed up first)",
+            )
         return Check(
             "signing_key", "Signing key present", True, True,
-            f"PRIVATE_KEY set (address {shown})",
+            f"PRIVATE_KEY set (address {addr})",
         )
     if gelato:
         return Check(
@@ -562,21 +569,36 @@ def _active_endpoint(engine: Any) -> str:
     return redacted
 
 
-def _derive_address(priv_key: str) -> str:
-    """Derive the public address for a key, or '' if eth_account is unavailable.
+def _derive_address_checked(priv_key: str) -> tuple[str, str]:
+    """``(address, problem)`` for a configured key; ``problem`` is "" when usable.
 
-    Deliberately never returns the key itself, and never raises: a missing
-    eth_account should not turn a readiness report into a traceback.
+    The two failure modes are kept distinct because they call for different
+    operator action: a missing eth_account is an install problem, an invalid key
+    is a value problem. Collapsing both to "" is what let the readiness report
+    describe a key it could not derive as "present" and still mark it ok.
+    Never returns the key, and never raises: a preflight must not traceback.
     """
     if not priv_key:
-        return ""
+        return "", "no key is set"
+    # Format first: eth_account pads some short/odd-length inputs it should
+    # reject, so DERIVING an address is not on its own proof that the value is a
+    # well-formed key. This is the same rule the wallet and `jdl integrate` use.
+    if not is_valid_private_key(priv_key):
+        return "", "the value is not a valid key (expected 64 hex characters, optionally 0x-prefixed)"
     try:
         from eth_account import Account
+    except ImportError:
+        return "", "eth_account is not installed, so the key cannot be used"
+    try:
+        return Account.from_key(priv_key).address, ""
+    except Exception as exc:  # noqa: BLE001 — any parse failure means unusable
+        log.debug("could not derive address from key: %s", exc.__class__.__name__)
+        return "", "the value is not a valid secp256k1 private key"
 
-        return Account.from_key(priv_key).address
-    except Exception as exc:  # noqa: BLE001
-        log.debug("could not derive address from key: %s", exc)
-        return ""
+
+def _derive_address(priv_key: str) -> str:
+    """The public address for ``priv_key``, or '' when it is unset/unusable."""
+    return _derive_address_checked(priv_key)[0]
 
 
 # ---------------------------------------------------------------------------

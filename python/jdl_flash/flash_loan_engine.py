@@ -159,6 +159,7 @@ load_dotenv(os.path.expanduser('~/jdl/.env'))
 # report the problem. config.ok() then gates live execution off. See config.py.
 from jdl_flash.config import env_bool, env_float, env_int
 from jdl_flash import config as _config
+from jdl_flash.env_autowire import is_valid_private_key
 
 def _env(*names, default=''):
     """Return the first non-empty env var from the given aliases."""
@@ -366,6 +367,20 @@ MAXIMISE_REVENUE = env_bool('MAXIMISE_REVENUE', 'MAX_REVENUE', default=False)
 # LIVE_EXECUTION=1` produced CONFIG_OK=True, an empty CONFIG_ISSUES, a silent
 # validate_env_config(), and live execution enabled, while config.ok() was
 # False. Any env_*() call added below this line reopens that hole.
+# A PRIVATE_KEY that is set but is not 64 hex digits (a template paste, a
+# truncated copy) cannot sign. Record it so the gate closes before live execution
+# is attempted. The value is redacted: the issue line is printed to the operator.
+# Only when PRIVATE_KEY is the key that will sign: with SWARM_KEYS set,
+# build_lanes() signs with those keys and never reads PRIV_KEY, so an unused
+# template PRIVATE_KEY must not close the gate for a working swarm.
+if PRIV_KEY and not SWARM_KEYS.strip() and not is_valid_private_key(PRIV_KEY):
+    _config.record_issue(_config.ConfigIssue(
+        name='PRIVATE_KEY',
+        value='<redacted>',
+        reason='is not a valid key (expected 64 hex characters, optionally 0x-prefixed)',
+        hint='Create one with `jdl wallet new`, or fix the pasted value.',
+        using='scan-only mode',
+    ))
 CONFIG_ISSUES = _config.issue_lines()   # operator-facing, empty when config is clean
 # An unsupported CHAIN_ID parses fine but is just as unsafe to trade on: every
 # pool, token and quoter address here is an Arbitrum One / Sepolia address.
