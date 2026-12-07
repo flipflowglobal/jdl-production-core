@@ -61,4 +61,4 @@
 web3==6.20.4
 requests>=2.34.2
 python-dotenv>=1.0.0
-aiohttp>=3.14.3
+aiohttp>=3.14.5
