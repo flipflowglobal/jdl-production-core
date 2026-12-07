@@ -256,9 +256,19 @@ def main():
         check(ig.live_daemon_pid(pid_file) is None, "live_daemon_pid: garbage PID file -> None")
         pid_file.write_text("0\n")
         check(ig.live_daemon_pid(pid_file) is None, "live_daemon_pid: PID 0 is never treated as a daemon")
-        pid_file.write_text(f"{os.getpid()}\n")
-        check(ig.live_daemon_pid(pid_file) == os.getpid(), "live_daemon_pid: a running PID -> that PID")
         import subprocess as _sp
+        sup = _sp.Popen([sys.executable, "-c", "import time; time.sleep(60)", "supervisor"])
+        try:
+            pid_file.write_text(f"{sup.pid}\n")
+            check(ig.live_daemon_pid(pid_file) == sup.pid,
+                  "live_daemon_pid: a running supervisor PID -> that PID")
+        finally:
+            sup.kill()
+            sup.wait()
+        if Path(f"/proc/{os.getpid()}/cmdline").is_file():
+            pid_file.write_text(f"{os.getpid()}\n")
+            check(ig.live_daemon_pid(pid_file) is None,
+                  "live_daemon_pid: a live PID reused by a non-supervisor process -> None")
         dead = _sp.Popen([sys.executable, "-c", "pass"])
         dead.wait()
         pid_file.write_text(f"{dead.pid}\n")
@@ -276,10 +286,15 @@ def main():
             ok, detail = ig.check_daemon_liveness()
             check(ok is False and "stale" in detail,
                   "check_daemon_liveness: stale daemon.pid -> not running, reported as stale")
-            pid_file.write_text(f"{os.getpid()}\n")
-            ok, detail = ig.check_daemon_liveness()
-            check(ok is True and str(os.getpid()) in detail,
-                  "check_daemon_liveness: live daemon.pid -> running, names the pid")
+            sup = _sp.Popen([sys.executable, "-c", "import time; time.sleep(60)", "supervisor"])
+            try:
+                pid_file.write_text(f"{sup.pid}\n")
+                ok, detail = ig.check_daemon_liveness()
+                check(ok is True and str(sup.pid) in detail,
+                      "check_daemon_liveness: live daemon.pid -> running, names the pid")
+            finally:
+                sup.kill()
+                sup.wait()
             pid_file.unlink()
             ok, _ = ig.check_daemon_liveness()
             check(ok is False, "check_daemon_liveness: no PID file -> not running")

@@ -141,14 +141,43 @@ def check_rpc_endpoints(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
     return True, f"{len(eps)} endpoints ({own} of yours + public fallback) — failover ready"
 
 
+def supervisor_pid_alive(pid: Optional[int]) -> bool:
+    """True if ``pid`` is a running process that is still the JDL supervisor.
+
+    ``kill(pid, 0)`` sends no signal; it only asks the kernel whether the PID
+    exists (EPERM: it exists but belongs to another user). That alone is not
+    enough: after a crash or a reboot the stale PID is often reused by an
+    unrelated process, so /proc/<pid>/cmdline must still name the supervisor
+    (``jdl_flash.cli supervisor`` or ``flash_supervisor.py``). Where /proc
+    cannot be read the kernel answer stands.
+    """
+    try:
+        pid = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        return b"supervisor" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return True
+
+
 def live_daemon_pid(pid_file: Path) -> Optional[int]:
     """PID recorded in ``pid_file`` if that process is running, else None.
 
     A PID file is only a record: the supervisor deletes it on a clean stop, but a
     crash or kill -9 leaves it behind. Existence alone therefore reports a dead
-    daemon as RUNNING. ``kill(pid, 0)`` sends no signal; it only asks the kernel
-    whether the PID exists. EPERM means it exists but belongs to another user, so
-    it still counts as running.
+    daemon as RUNNING, and so does a PID since reused by another process; see
+    ``supervisor_pid_alive``.
     """
     try:
         raw = pid_file.read_text().strip()
@@ -158,15 +187,7 @@ def live_daemon_pid(pid_file: Path) -> Optional[int]:
         pid = int(raw)
     except ValueError:
         return None
-    if pid <= 0:
-        return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return None
-    except PermissionError:
-        return pid
-    return pid
+    return pid if supervisor_pid_alive(pid) else None
 
 
 def check_daemon_liveness() -> Tuple[bool, str]:
