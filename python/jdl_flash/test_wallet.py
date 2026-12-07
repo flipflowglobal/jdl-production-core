@@ -107,7 +107,7 @@ def main():
             raised, msg = False, ""
         except wallet.WalletError as exc:
             raised, msg = True, str(exc)
-        check(raised and "0x + 64 hex" in msg and truncated not in msg and truncated[2:] not in msg,
+        check(raised and "64 hex characters" in msg and truncated not in msg and truncated[2:] not in msg,
               "configured_address: truncated key -> WalletError naming the format, key not echoed")
         out_of_range = "0x" + "f" * 64
         try:
