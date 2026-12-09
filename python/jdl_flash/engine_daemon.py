@@ -30,7 +30,7 @@ def describe() -> list:
         mode = f"DRY-RUN — calldata built for {e.CONTRACT}, nothing broadcast"
     return [
         f"chain {e.CHAIN_ID} · route {e.execution_route()} · {mode}",
-        f"loan {'maximised (LoanOptimizer)' if e.MAXIMISE_REVENUE else f'${e.REAL_LOAN_USD:,.0f}'}"
+        f"loan {f'sized up to ${e.MAX_LOAN_USD:,.0f}' if e.MAXIMISE_REVENUE else f'${e.REAL_LOAN_USD:,.0f}'}"
         f" · profit floor ${e.MIN_PROFIT_USD:.2f} · cycle {e.CYCLE_SEC}s · db {e.DB_PATH}",
     ]
 

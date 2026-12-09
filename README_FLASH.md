@@ -138,7 +138,7 @@ seen anywhere else is compromised: create a new one and move the funds.
 | `LIVE_EXECUTION` | `0` | `0` dry run (real quotes and calldata, nothing sent) · `1` broadcast |
 | `MIN_PROFIT_USD` | `0.50` | Minimum projected profit after the Aave premium |
 | `REAL_LOAN_USD` | `10000` | Loan size per trade |
-| `MAXIMISE_REVENUE` | `0` | `1` = size each loan with LoanOptimizer up to `MAX_LOAN_USD` |
+| `MAXIMISE_REVENUE` | `0` | `1` = size each loan to its most profitable amount, $100 up to `MAX_LOAN_USD` |
 | `MAX_LOAN_USD` | `500000` | Hard per-loan ceiling (also enforced by the risk gate) |
 | `MIN_GAS_ETH` | `0.05` | DIRECT route: wallet ETH floor checked before signing |
 | `GELATO_ENABLED` | `0` | `1` = gasless route (Gelato pays gas from profit) |

@@ -350,9 +350,9 @@ def validate_env_config() -> list:
         )
     return warnings
 
-# Maximum-revenue mode: when set, the daemon sizes each loan with LoanOptimizer
-# (ternary search up to MAX_LOAN_USD) instead of the fixed REAL_LOAN_USD, to
-# capture the largest real profit a pool will fill. Small-revenue mode is just a
+# Maximum-revenue mode: when set, the daemon sizes each loan per fee pair
+# (RealQuoteScanner.best_sized, $100 up to MAX_LOAN_USD) instead of the fixed
+# REAL_LOAN_USD, to capture the largest real profit the pools will fill. Small-revenue mode is just a
 # low MIN_PROFIT_USD + small REAL_LOAN_USD. Both use real quotes only.
 MAXIMISE_REVENUE = env_bool('MAXIMISE_REVENUE', 'MAX_REVENUE', default=False)
 
@@ -595,7 +595,9 @@ def init_db():
             gas_cost_usd REAL,
             net_usd      REAL,
             tx_hash      TEXT,
-            success      INTEGER DEFAULT 1
+            success      INTEGER DEFAULT 1,
+            realized     INTEGER DEFAULT 0,
+            projected_usd REAL
         );
         CREATE TABLE IF NOT EXISTS revenue_log (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -621,6 +623,16 @@ def init_db():
             value TEXT
         );
     """)
+    # Ledgers created before realised-profit accounting lack these two columns.
+    # realized=1: profit_usd is what the owner actually received on-chain and
+    # gas_cost_usd is the receipt's real fee. realized=0: the receipt could not
+    # be read, so both are the quote-time projection. projected_usd always
+    # holds the quote-time figure, so the two can be compared per trade.
+    have = {r[1] for r in con.execute('PRAGMA table_info(executions)')}
+    if 'realized' not in have:
+        con.execute('ALTER TABLE executions ADD COLUMN realized INTEGER DEFAULT 0')
+    if 'projected_usd' not in have:
+        con.execute('ALTER TABLE executions ADD COLUMN projected_usd REAL')
     # Real-data-only: purge legacy rows written by paths that no longer exist —
     # simulated/dry-run executions, and the old Sepolia spread model's
     # 'sepolia_testnet' rows and 'uni_v3+sushi' opportunities, none of which
@@ -703,18 +715,26 @@ class RevenueTracker:
         )
         return float(row[0][0]) if row else 0.0
     @staticmethod
-    def log(strategy, gas_m, asset, loan, profit, gas_cost, tx_hash, success=1):
+    def log(strategy, gas_m, asset, loan, profit, gas_cost, tx_hash, success=1,
+            realized=False, projected=None):
+        """Ledger one execution. `realized` says whether profit/gas_cost were
+        read from the confirmed receipt (True) or are the quote-time projection
+        (False); `projected` is the quote-time profit, kept for comparison."""
         net = profit - gas_cost
         db_exec(
-            'INSERT INTO executions(ts,strategy,gas_method,asset,loan_usd,profit_usd,gas_cost_usd,net_usd,tx_hash,success) '
-            'VALUES(?,?,?,?,?,?,?,?,?,?)',
-            (time.time(),strategy,gas_m,asset,loan,profit,gas_cost,net,tx_hash,success)
+            'INSERT INTO executions(ts,strategy,gas_method,asset,loan_usd,profit_usd,gas_cost_usd,'
+            'net_usd,tx_hash,success,realized,projected_usd) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            (time.time(),strategy,gas_m,asset,loan,profit,gas_cost,net,tx_hash,success,
+             1 if realized else 0, profit if projected is None else projected)
         )
         return net
     @staticmethod
     def history(limit=20) -> list:
+        """Rows of (ts, strategy, gas_method, loan_usd, profit_usd, net_usd,
+        tx_hash, success, realized)."""
         return db_query(
-            'SELECT ts,strategy,gas_method,loan_usd,profit_usd,net_usd,tx_hash,success '
+            'SELECT ts,strategy,gas_method,loan_usd,profit_usd,net_usd,tx_hash,success,realized '
             f'FROM executions WHERE {_REAL_REVENUE_CLAUSE} ORDER BY ts DESC LIMIT ?', (limit,)
         )
     @staticmethod
@@ -945,11 +965,92 @@ class RealQuoteScanner:
         if not usdc_out:
             return None
         return usdc_out - amount_in - aave_fee, usdc_out, weth_out
+    # Smallest size the sizer probes, and the search's stopping width (the larger
+    # of this many dollars or SIZE_TOL_FRAC of the upper bracket).
+    SIZE_PROBE_USD = 100.0
+    SIZE_TOL_USD   = 10.0
+    SIZE_TOL_FRAC  = 0.005
+    _GOLDEN        = (5 ** 0.5 - 1) / 2         # 0.618…
+
+    def best_sized(self, lo_usdc: float, hi_usdc: float):
+        """Most profitable (loan_usdc, (profit_base, buy_fee, sell_fee, usdc_out,
+        weth_out)) over every fee-tier pair and every size in [lo, hi], or None
+        if no pool answered.
+
+        Why probing at `lo` is enough to rule a pair out: an exact-input swap's
+        output is concave in its input (each extra unit fills at a worse price),
+        so the round trip out(s) is concave with out(0) = 0, and net(s) =
+        out(s) - s*(1 + premium) is concave through the origin. Hence net(s)/s
+        never rises with s: a pair that loses at `lo` loses at every larger size.
+        In the normal no-edge case this costs one quote pair per fee pair (16
+        eth_calls) — the old ternary search made ~256 every cycle, searched only
+        upward from REAL_LOAN_USD (losses grow with size, so the best size was
+        usually below its range), and only ever sized the 500->3000 pair.
+
+        For a pair that is profitable at `lo`, concavity also makes net(s)
+        unimodal on [lo, hi], so a golden-section search finds its best size.
+        """
+        if not self.quoter.ready() or hi_usdc <= 0:
+            return None
+        lo_usdc = max(min(lo_usdc, hi_usdc), 1e-6)
+        best = None
+        for buy_fee, sell_fee in self.PAIRS:
+            leg = self.roundtrip(lo_usdc, buy_fee, sell_fee)
+            if leg is None:
+                continue
+            cand = (lo_usdc, (leg[0], buy_fee, sell_fee, leg[1], leg[2]))
+            if leg[0] > 0 and hi_usdc > lo_usdc:
+                cand = self._golden_size(lo_usdc, hi_usdc, buy_fee, sell_fee, cand)
+            if best is None or cand[1][0] > best[1][0]:
+                best = cand
+        return best
+
+    def _golden_size(self, lo: float, hi: float, buy_fee: int, sell_fee: int, best):
+        """Golden-section maximise net(s) on [lo, hi] for one fee pair. `best` is
+        the (size, result) already known (the probe); the best seen is returned,
+        so a pool that stops answering mid-search can only end it early."""
+        cache = {}
+        def net(s):
+            nonlocal best
+            if s not in cache:
+                leg = self.roundtrip(s, buy_fee, sell_fee)
+                cache[s] = None if leg is None else leg[0]
+                if leg is not None and leg[0] > best[1][0]:
+                    best = (s, (leg[0], buy_fee, sell_fee, leg[1], leg[2]))
+            return cache[s]
+        a, b = lo, hi
+        c, d = b - self._GOLDEN * (b - a), a + self._GOLDEN * (b - a)
+        while b - a > max(self.SIZE_TOL_USD, self.SIZE_TOL_FRAC * b):
+            fc, fd = net(c), net(d)
+            if fc is None or fd is None:
+                break
+            if fc >= fd:
+                b, d = d, c
+                c = b - self._GOLDEN * (b - a)
+            else:
+                a, c = c, d
+                d = a + self._GOLDEN * (b - a)
+        return best
+
+    def scan_sized(self, hi_usdc: float = None) -> Optional[Opportunity]:
+        """Like scan(), but at the most profitable size in
+        [SIZE_PROBE_USD, hi_usdc] (default MAX_LOAN_USD) instead of a fixed one."""
+        hi = MAX_LOAN_USD if hi_usdc is None else hi_usdc
+        found = self.best_sized(self.SIZE_PROBE_USD, hi)
+        if not found:
+            return None
+        loan_usdc, best = found
+        return self._opportunity(loan_usdc, best)
+
     def scan(self, loan_usdc: float = None) -> Optional[Opportunity]:
         loan_usdc = loan_usdc if loan_usdc is not None else REAL_LOAN_USD
         best = self.best_roundtrip(loan_usdc)
         if not best:
             return None
+        return self._opportunity(loan_usdc, best)
+
+    def _opportunity(self, loan_usdc: float, best) -> Optional[Opportunity]:
+        """An Opportunity for a quoted round trip that clears MIN_PROFIT_USD, else None."""
         profit_base, buy_fee, sell_fee, usdc_out, weth_mid = best
         profit_usd = profit_base / 1e6
         if profit_usd < MIN_PROFIT_USD:
@@ -1254,14 +1355,16 @@ class GelatoExecutor:
                 # We stopped watching; Gelato did not stop working. The task stays
                 # executable for ~24h, so this trade may still land on-chain with
                 # no revenue row against it. Resubmitting would race the abandoned
-                # task for the same userNonce, so we deliberately do not retry —
-                # the reconciler (revenue_reconciliation.py) is what recovers the
-                # trade if it does execute. Logged at WARNING because an operator
-                # needs to know a trade is in an unknown state.
+                # task for the same userNonce, so we deliberately do not retry.
+                # Nothing records the trade if it lands later — revenue_reconciliation.py
+                # only checks the contract for stuck balances, it does not backfill
+                # the ledger — so the operator must look the task up. Logged at
+                # WARNING because a trade is in an unknown state.
                 logging.warning(
                     f'GelatoExecutor: task {task_id} still pending after polling gave up — '
                     f'it may yet execute on-chain. NOT resubmitting (would race the same '
-                    f'userNonce); reconcile revenue from chain rather than from this run.')
+                    f'userNonce). If it executes it will NOT be in the revenue ledger; '
+                    f'check the task on Gelato and the owner wallet.')
                 return None
             logging.info(f'GelatoExecutor: task {task_id} ended {state}')
             return None
@@ -1289,6 +1392,118 @@ def _receipt_status(tx_hash, timeout: int = 180) -> Optional[int]:
     except Exception as ex:
         logging.warning(f'receipt confirmation failed for {tx_hash}: {ex}')
         return None
+
+
+# ─────────────────────────────────────────────
+#  REALISED PROFIT  (what the owner actually received)
+#  The scan's profit_usd is a quote-time projection: by the time the tx lands
+#  the pools have moved, and on the Gelato route the relay fee comes out of the
+#  profit too. The receipt says what really happened — NexusFlashReceiver ends
+#  every trade by sweeping its whole balance of the loan asset to the owner, so
+#  the ERC-20 Transfer(contract -> owner) logs in the receipt are, to the unit,
+#  the profit that reached the owner wallet.
+# ─────────────────────────────────────────────
+_TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+
+# Loan assets whose base units convert to USD 1:1, by lowercase address -> decimals.
+# Every route this engine builds borrows USDC; the others are here so a swarm
+# lane borrowing another stable is still valued. Anything else is not realised
+# (no USD price is assumed for it) and falls back to the projection.
+_USD_STABLES = {ADV_TOKENS[s][0].lower(): ADV_TOKENS[s][1] for s in ('USDC', 'USDT', 'DAI')}
+
+
+def _rget(obj, key):
+    """Field from a web3 AttributeDict or a plain dict."""
+    return obj.get(key) if hasattr(obj, 'get') else getattr(obj, key, None)
+
+
+def _hexstr(v) -> str:
+    """Lowercase 0x-hex string from HexBytes/bytes or a str."""
+    if isinstance(v, (bytes, bytearray)):
+        return '0x' + bytes(v).hex()
+    s = str(v).lower()
+    return s if s.startswith('0x') else '0x' + s
+
+
+def _fetch_receipt(tx_hash, timeout: int = 180):
+    """The mined receipt for `tx_hash`, or None. Like _receipt_status it reads
+    only the cached web3 singleton, so it never opens a connection in tests."""
+    if not (WEB3_OK and tx_hash and _W3_SINGLETON is not None):
+        return None
+    try:
+        return _wait_receipt(_W3_SINGLETON, tx_hash, timeout)
+    except Exception as ex:
+        logging.warning(f'receipt read failed for {tx_hash}: {ex}')
+        return None
+
+
+def realized_outcome(rcpt, asset: str, contract: str, owner: str,
+                     route: str, eth_usd: float) -> Optional[Tuple[float, Optional[float]]]:
+    """(profit_usd, gas_cost_usd) a confirmed trade actually realised, or None.
+
+    profit_usd   — sum of Transfer(asset, from=contract, to=owner) in the receipt:
+                   the sweep, i.e. what landed in the owner wallet. On the Gelato
+                   route the relay fee is paid to Gelato's collector before the
+                   sweep, so it is already excluded.
+    gas_cost_usd — DIRECT: gasUsed * effectiveGasPrice (Arbitrum's figure already
+                   includes the L1 data fee) at `eth_usd`; None if either is
+                   unknown, so the caller keeps its estimate. GELATO: 0.0 — the
+                   owner spent no ETH; the fee came out of the profit above.
+
+    None when there is no receipt, it did not succeed, or the asset has no 1:1
+    USD value here — the caller then records the projection, flagged as such.
+
+    The sweep forwards the contract's whole balance, so a stray amount of the
+    asset already sitting in the contract (sent to it by mistake) would be
+    counted too. Engine menu [r] reports any such balance between trades.
+    """
+    if rcpt is None or _rget(rcpt, 'status') != 1:
+        return None
+    dec = _USD_STABLES.get(str(asset).lower())
+    if dec is None:
+        return None
+    a, c, o = str(asset).lower(), str(contract).lower(), str(owner).lower()
+    received = 0
+    for log in _rget(rcpt, 'logs') or []:
+        if str(_rget(log, 'address') or '').lower() != a:
+            continue
+        topics = [_hexstr(t) for t in (_rget(log, 'topics') or [])]
+        if len(topics) != 3 or topics[0] != _TRANSFER_TOPIC:
+            continue
+        if '0x' + topics[1][-40:] != c or '0x' + topics[2][-40:] != o:
+            continue
+        data = _hexstr(_rget(log, 'data') or b'')
+        received += int(data, 16) if len(data) > 2 else 0
+    profit_usd = received / (10 ** dec)
+
+    if route == 'GELATO':
+        return profit_usd, 0.0
+    gas_used = _rget(rcpt, 'gasUsed')
+    price = _rget(rcpt, 'effectiveGasPrice')
+    if gas_used is None or price is None or not eth_usd or eth_usd <= 0:
+        return profit_usd, None
+    return profit_usd, int(gas_used) * int(price) / 1e18 * float(eth_usd)
+
+
+def realize_execution(tx_hash: str, route: str, opp: 'Opportunity', priv_key: str,
+                      contract: str, est_gas_usd: float, eth_usd: float) -> Tuple[float, float, bool]:
+    """(profit_usd, gas_cost_usd, realized) to ledger for a confirmed trade.
+
+    realized=True when the receipt was read; otherwise the quote-time projection
+    and the gas estimate, flagged realized=False so the ledger never passes a
+    projection off as money received."""
+    try:
+        from eth_account import Account
+        owner = Account.from_key(priv_key).address if priv_key else None
+    except Exception:
+        owner = None
+    if owner and contract:
+        out = realized_outcome(_fetch_receipt(tx_hash), opp.asset, contract,
+                               owner, route, eth_usd)
+        if out is not None:
+            profit, gas = out
+            return profit, (est_gas_usd if gas is None else gas), True
+    return opp.profit_usd, est_gas_usd, False
 
 def build_risk_governor():
     """The RiskGovernor this process trades under, wired from module config.
@@ -1343,19 +1558,6 @@ class FlashDaemon:
         self.errors  = 0
         self.blocked = 0
 
-    def _optimal_loan(self) -> float:
-        """Maximise-revenue sizing: largest real-profit loan via LoanOptimizer
-        (ternary search REAL_LOAN_USD..MAX_LOAN_USD against live quotes). Falls
-        back to REAL_LOAN_USD if the optimizer finds no positive-net size."""
-        try:
-            if ADV_MODULES_OK:
-                r = AdvancedEngine(self.feed).optimal_loan_size(REAL_LOAN_USD, MAX_LOAN_USD)
-                if r.get('size_usd', 0) > 0 and r.get('net_usd', 0) > 0:
-                    return float(r['size_usd'])
-        except Exception:
-            pass
-        return REAL_LOAN_USD
-
     async def cycle_run(self, verbose: bool = True):
         self.cycle += 1
         ts      = datetime.now().strftime('%H:%M:%S')
@@ -1363,8 +1565,11 @@ class FlashDaemon:
         gas_g   = self.feed.gas_gwei()
         gas_usd = self.feed.gas_usd()
         if self.rqs.ready():
-            loan = self._optimal_loan() if MAXIMISE_REVENUE else REAL_LOAN_USD
-            opp = self.rqs.scan(loan)              # real on-chain QuoterV2 prices only
+            # Real on-chain QuoterV2 prices only. MAXIMISE_REVENUE sizes every fee
+            # pair from SIZE_PROBE_USD up to MAX_LOAN_USD; otherwise a fixed
+            # REAL_LOAN_USD.
+            opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
+                   else self.rqs.scan(REAL_LOAN_USD))
         elif IS_TESTNET:
             # Not a connection fault, so no reconnect: there is nothing on Sepolia
             # for these routes to quote. Said every cycle rather than once, so a
@@ -1423,9 +1628,7 @@ class FlashDaemon:
                         # the tx can still revert. Await the receipt and only keep
                         # tx_hash (→ record revenue) if it mined with status==1. A
                         # revert/timeout nulls it, so mode becomes FAILED and nothing
-                        # is recorded. (profit_usd remains the PROJECTED quote-time
-                        # figure pending on-chain reconciliation — see
-                        # revenue_reconciliation.py.)
+                        # is recorded.
                         broadcast = bool(tx_hash)
                         if tx_hash and _receipt_status(tx_hash) != 1:
                             logging.warning(f'cycle: broadcast {tx_hash} did not confirm '
@@ -1448,7 +1651,11 @@ class FlashDaemon:
                     # trip it every three cycles and reach MAX_DAILY_LOSS_USD
                     # within the hour, on a bot that had spent nothing at all.
                     if tx_hash:
-                        self.risk.record_success(opp.profit_usd, gas_usd, tx_hash)
+                        # What the trade actually made, read from its receipt —
+                        # not the quote-time projection (see realize_execution).
+                        real_profit, real_gas, realized = realize_execution(
+                            tx_hash, route, opp, PRIV_KEY, CONTRACT, gas_usd, eth_p)
+                        self.risk.record_success(real_profit, real_gas, tx_hash)
                     elif broadcast:
                         tripped = self.risk.record_failure(
                             gas_usd, f'{route} {opp.type} {opp.asset} — broadcast unconfirmed')
@@ -1470,9 +1677,12 @@ class FlashDaemon:
             if mode == 'LIVE' and tx_hash:
                 net = RevenueTracker.log(
                     opp.type, route, opp.asset,
-                    opp.loan_usd, opp.profit_usd, gas_usd, tx_hash, 1)
+                    opp.loan_usd, real_profit, real_gas, tx_hash, 1,
+                    realized=realized, projected=opp.profit_usd)
                 total = RevenueTracker.total()
-                print(f"  {C.BGREEN}  ✓ LIVE via {route}{C.RESET}  hash={C.DIM}{tx_hash[:18]}...{C.RESET}  net={C.BYELLOW}${net:.3f}{C.RESET}")
+                basis = 'realised' if realized else 'PROJECTED — receipt unreadable'
+                print(f"  {C.BGREEN}  ✓ LIVE via {route}{C.RESET}  hash={C.DIM}{tx_hash[:18]}...{C.RESET}  "
+                      f"net={C.BYELLOW}${net:.3f}{C.RESET} {C.DIM}({basis}; quoted ${opp.profit_usd:.3f}){C.RESET}")
                 print(f"  {C.CYAN}  revenue ${total:,.2f} recorded · profit swept to the owner wallet in this tx{C.RESET}")
             elif mode == 'BLOCKED':
                 print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
@@ -1584,7 +1794,7 @@ async def menu_run_daemon():
         print(f"  {C.YELLOW}LIVE_EXECUTION off — DRY-RUN: real calldata built, not broadcast.{C.RESET}")
     else:
         print(f"  {C.BGREEN}LIVE — broadcasting initiateFlashLoan txs to {CONTRACT[:12]}…{C.RESET}")
-    sizing = 'maximised per cycle (LoanOptimizer)' if MAXIMISE_REVENUE else f'${REAL_LOAN_USD:,.0f} (REAL_LOAN_USD)'
+    sizing = f'sized per cycle, up to ${MAX_LOAN_USD:,.0f}' if MAXIMISE_REVENUE else f'${REAL_LOAN_USD:,.0f} (REAL_LOAN_USD)'
     print(f"  {C.BCYAN}Loan size: {sizing}.{C.RESET}")
     print(f"  Press {C.BOLD}Ctrl+C{C.RESET} to stop.\n")
     try:
@@ -1695,7 +1905,11 @@ def menu_revenue():
         for r in rows:
             ts = datetime.fromtimestamp(r[0]).strftime('%H:%M:%S') if r[0] else '-'
             ok = f"{C.BGREEN}✓{C.RESET}" if r[7] else f"{C.RED}✗{C.RESET}"
-            print(f"  {ts:<10} {r[1]:<22} {r[3]:>10,.0f} {r[4]:>+8.3f} {C.BYELLOW}{r[5]:>+8.3f}{C.RESET}  {ok}")
+            basis = '' if r[8] else f"  {C.DIM}projected{C.RESET}"
+            print(f"  {ts:<10} {r[1]:<22} {r[3]:>10,.0f} {r[4]:>+8.3f} {C.BYELLOW}{r[5]:>+8.3f}{C.RESET}  {ok}{basis}")
+        if any(not r[8] for r in rows):
+            print(f"\n  {C.DIM}'projected' rows: the receipt could not be read when the trade was")
+            print(f"  recorded, so profit and gas are the quote-time estimates, not what was received.{C.RESET}")
     else:
         print(f"  {C.DIM}No executions yet. Run the automation engine first.{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
@@ -1756,7 +1970,7 @@ def menu_status():
     print(f"    Route:     {C.BCYAN}{execution_route()}{C.RESET}  {C.DIM}(menu [3]){C.RESET}")
     print(f"    Quotes:    {(C.BCYAN+'live Uniswap V3 QuoterV2') if not IS_TESTNET else (C.YELLOW+'none on Sepolia — use jdl testnet-flash')}{C.RESET}")
     print(f"    Network:   {(C.BCYAN+'Arbitrum Sepolia TESTNET') if IS_TESTNET else (C.BGREEN+'mainnet — REAL-DATA-ONLY')}{C.RESET}")
-    print(f"    Sizing:    {(C.BCYAN+'maximise (LoanOptimizer)') if MAXIMISE_REVENUE else (C.DIM+f'fixed ${REAL_LOAN_USD:,.0f} (set MAXIMISE_REVENUE=1)')}{C.RESET}")
+    print(f"    Sizing:    {(C.BCYAN+f'sized per cycle, up to ${MAX_LOAN_USD:,.0f}') if MAXIMISE_REVENUE else (C.DIM+f'fixed ${REAL_LOAN_USD:,.0f} (set MAXIMISE_REVENUE=1)')}{C.RESET}")
     print(f"    Min profit:{C.CYAN} ${MIN_PROFIT_USD}{C.RESET}  {C.DIM}(lower = small-revenue gathering){C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
@@ -1922,21 +2136,26 @@ def menu_optimal_size():
     """Find the loan size that maximises real net profit (maximise profits / highest limits)."""
     clear()
     print(f"\n{C.BOLD}{C.CYAN}  ─── OPTIMAL LOAN SIZING (real QuoterV2) ───{C.RESET}\n")
-    if not ADV_MODULES_OK:
-        print(f"  {C.RED}Advanced modules unavailable: {_ADV_IMPORT_ERR}{C.RESET}")
+    rqs = RealQuoteScanner(PriceFeed())
+    if not rqs.ready():
+        print(f"  {C.YELLOW}Need a live Arbitrum One RPC connection for real quotes (option [c]).{C.RESET}")
         input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
-    adv = AdvancedEngine()
-    if not adv.ready():
-        print(f"  {C.YELLOW}Need a live RPC connection for real quotes (option [c]).{C.RESET}")
+    lo = RealQuoteScanner.SIZE_PROBE_USD
+    print(f"  {C.DIM}Sizing every fee pair USDC→WETH→USDC from ${lo:,.0f} to ${MAX_LOAN_USD:,.0f}…{C.RESET}\n")
+    found = rqs.best_sized(lo, MAX_LOAN_USD)
+    if not found:
+        print(f"  {C.YELLOW}No pools answered (RPC rate-limit?). Try a keyed RPC.{C.RESET}")
         input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
-    print(f"  {C.DIM}Ternary-searching USDC→WETH→USDC for max net profit…{C.RESET}\n")
-    res = adv.optimal_loan_size(lo_usd=1_000.0, hi_usd=MAX_LOAN_USD)
-    col = C.BGREEN if res['net_usd'] > 0 else C.YELLOW
-    print(f"  Optimal loan:  {C.BCYAN}${res['size_usd']:,.2f}{C.RESET}")
-    print(f"  Net profit:    {col}${res['net_usd']:,.4f}{C.RESET}")
-    print(f"  Gross out:     {C.CYAN}${res['gross_usd']:,.2f}{C.RESET}")
-    if res['net_usd'] <= 0:
-        print(f"\n  {C.DIM}No positive edge at any size — efficient market (honest result).{C.RESET}")
+    size, (profit_base, buy_fee, sell_fee, usdc_out, _) = found
+    net = profit_base / 1e6
+    col = C.BGREEN if net > 0 else C.YELLOW
+    print(f"  Best pair:     {C.CYAN}{buy_fee}->{sell_fee}{C.RESET}")
+    print(f"  Optimal loan:  {C.BCYAN}${size:,.2f}{C.RESET}")
+    print(f"  Net profit:    {col}${net:,.4f}{C.RESET}  {C.DIM}(after the Aave premium, before gas){C.RESET}")
+    print(f"  Gross out:     {C.CYAN}${usdc_out / 1e6:,.2f}{C.RESET}")
+    if net <= 0:
+        print(f"\n  {C.DIM}Every pair loses even at ${lo:,.0f}, so it loses at every larger size —")
+        print(f"  no positive edge at any size (honest result).{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
 def menu_triangular():
@@ -2003,7 +2222,20 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
     quoter = UniV3Quoter(getattr(feed, '_w3', None))
     if not quoter.ready():
         return None
-    gas_usd = 0.5  # Arbitrum L2 gas is sub-cent; conservative floor for net calc
+    # Live gas cost of one trade (and the ETH price realised gas is valued at).
+    # The old fixed $0.50 was ~30x Arbitrum's real cost, which made the hot-path
+    # filter discard every edge worth less than that. $0.50 remains only the
+    # fallback for when the feed has no live read.
+    eth_usd = 0.0
+    gas_usd = 0.0
+    if feed is not None:
+        try:
+            eth_usd = float(feed.eth_price() or 0.0)
+            gas_usd = float(feed.gas_usd() or 0.0)
+        except Exception as e:
+            logging.warning(f'swarm: live gas read failed, using fallback: {e}')
+    if gas_usd <= 0:
+        gas_usd = 0.5
 
     def quote_edges_fn(route):
         base, mid = route['base'], route['mid']
@@ -2137,12 +2369,17 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
             # charged exactly once and this caller agrees with cycle_run, which
             # passes a pre-gas figure.
             gross_profit_usd = o.profit_usd + gas_usd
-            risk.record_success(gross_profit_usd, gas_usd, tx_hash)
-            # profit_usd is the PROJECTED quote-time figure pending on-chain
-            # reconciliation (revenue_reconciliation.py).
+            # Then replace the projection with what the receipt says the owner
+            # actually received (falls back to it, flagged, if unreadable).
+            o.profit_usd = gross_profit_usd
+            real_profit, real_gas, realized = realize_execution(
+                tx_hash, 'GELATO' if GELATO_ENABLED else 'DIRECT', o,
+                lane.priv_key, lane.contract, gas_usd, eth_usd)
+            risk.record_success(real_profit, real_gas, tx_hash)
             try:
                 RevenueTracker.log('SWARM', 'SWARM', o.asset, o.loan_usd,
-                                   gross_profit_usd, gas_usd, tx_hash, 1)
+                                   real_profit, real_gas, tx_hash, 1,
+                                   realized=realized, projected=gross_profit_usd)
             except Exception as _log_err:
                 logging.warning(f'swarm revenue log failed: {_log_err}')
             return tx_hash
