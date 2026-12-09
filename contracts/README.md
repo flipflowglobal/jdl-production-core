@@ -5,12 +5,41 @@ Both **Foundry** and **Hardhat** are supported — use whichever fits your machi
 
 | Contract | Purpose |
 |----------|---------|
-| `contracts/NexusFlashReceiver.sol` | Aave V3 flash-loan executor (Uniswap V3 / Curve / Balancer routing, profit-or-revert) |
+| `contracts/NexusFlashReceiver.sol` | Aave V3 flash-loan executor (Uniswap V3 router / Curve / Balancer / direct swaps on any Uniswap-V3-style pool — Uniswap, SushiSwap, PancakeSwap, Camelot; profit-or-revert) |
 | `contracts/ArbitrageLib.sol` | SwapStep struct + encoding/quoting/EIP-712 helpers |
 | `contracts/FlashZeroGas.sol` | Zero-upfront-gas (PEG) flash-loan variant |
 | `contracts/ProfitPaymaster.sol` | EIP-4337 paymaster — sponsors gas only when projected profit ≥ gas cost |
 
 Compiler: solc **0.8.20**, optimizer `runs=200`, `via_ir = true` (identical in both toolchains).
+
+### Swap step protocols (`ArbitrageLib.SwapStep.protocol`)
+
+| id | Route | `pool` field |
+|----|-------|--------------|
+| 0 | Uniswap V3 `SwapRouter.exactInputSingle` at `fee` | unused |
+| 1 | Curve `exchange` | the Curve pool |
+| 2 | Balancer V2 `swap` | unused (`balancerPoolId`) |
+| 3 | Direct `swap` on a Uniswap-V3-style pool — Uniswap V3, SushiSwap V3, PancakeSwap V3, Algebra/Camelot | the pool |
+
+Protocol 3 pays through the pool's callback (`uniswapV3SwapCallback`,
+`pancakeV3SwapCallback`, `algebraSwapCallback`). The receiver pays only the pool
+it is swapping on, at most the step's input, once; every other call reverts
+`UnexpectedSwapCallback`. `supportsPoolSwaps()` returns true on receivers that
+have it, so the engine can tell them from older deployments (which revert).
+
+### Deploy artifact
+
+`python/jdl_flash/artifacts/NexusFlashReceiver.json` is what `jdl deploy receiver`
+broadcasts. Hardhat cannot run on Termux, so rebuild it with
+`node scripts/build-deploy-artifact.js`: the same solc 0.8.20 build and settings
+as `hardhat.config.js` (including Hardhat's `paris` EVM target), byte-identical output.
+
+### Fork tests need the Cancun EVM
+
+`foundry.toml` sets `evm_version = "cancun"`: Aave's current Arbitrum pool uses
+Cancun opcodes, and on an older EVM every `flashLoanSimple` in a fork test
+reverts with `NotActivated` before reaching the receiver, which a bare
+`expectRevert` would accept. `test/PoolSwap.t.sol` checks the exact error instead.
 
 ---
 
@@ -35,6 +64,8 @@ forge install OpenZeppelin/openzeppelin-contracts@v5.0.2   # OR reuse npm (see n
 forge build
 ARB_RPC_URL=https://arb1.arbitrum.io/rpc \
   forge test --match-path test/NexusFlashReceiver.t.sol -vv     # 9 example + 1 fuzz, mainnet-fork
+ARB_RPC_URL=https://arb1.arbitrum.io/rpc \
+  forge test --match-path test/PoolSwap.t.sol -vv               # 11: protocol 3 on real pools, callback guard
 ```
 
 ### Deploy

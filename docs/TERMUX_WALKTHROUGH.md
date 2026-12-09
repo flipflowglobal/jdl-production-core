@@ -167,7 +167,7 @@ You get the interactive terminal dashboard. Menu options:
 | `[2]` | Scan now — best live round trip |
 | `[3]` | Execution route — DIRECT/GELATO, can it sign now, trades per route |
 | `[4]` | Revenue log — confirmed trades |
-| `[5]` | Live edge table — every fee-tier pair quoted now, losses included |
+| `[5]` | Live edge table — each pool's best round trip, quoted now, losses included |
 | `[6]` | System status |
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |

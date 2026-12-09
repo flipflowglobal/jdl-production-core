@@ -566,67 +566,11 @@ def test_init_db_migrates_old_ledger():
         _engine.DB_PATH = saved
 
 
-class _ConcaveQuoter:
-    """A two-pool round trip with real-shaped (concave) price impact.
-
-    Pool `fee` turns x USDC into WETH as y = R*x/(L+x) (constant product,
-    so output is concave in input). The 3000 pool overpays for WETH, so
-    selling into it is profitable; buying from the 10000 pool costs more,
-    which makes 500->3000 the single best pair."""
-    def __init__(self):
-        self.calls = 0
-        self.price = {100: 3000.0, 500: 3000.0, 3000: 3000.0, 10000: 3010.0}
-    def ready(self): return True
-    def quote(self, ti, to, amt, fee):
-        self.calls += 1
-        L = 5_000_000 * 10**6          # $5M USDC depth per pool
-        p = self.price[fee]
-        if ti == USDC_NATIVE:          # USDC -> WETH at 1/p, with impact
-            x = amt
-            return int((L / p * 1e12) * x / (L + x))
-        x_usdc = amt / 1e12 * (3040.0 if fee == 3000 else 3000.0)   # 3000 pool overpays
-        return int(L * x_usdc / (L + x_usdc))
-
-
 async def test_loan_sizing():
-    """Each fee pair is sized; losing pairs cost one probe; the best size is found."""
-    section('Loan Sizing (best_sized)')
-    rqs = _engine.RealQuoteScanner(_Feed())
-    q = _ConcaveQuoter()
-    rqs.quoter = q
-    found = rqs.best_sized(100.0, 500_000.0)
-    check('a size is found', found is not None)
-    size, best = found
-    check('the profitable pair (500->3000) is chosen', best[1:3] == (500, 3000), str(best[1:3]))
-
-    # Brute-force the true optimum on a fine grid for comparison.
-    def net(s):
-        leg = rqs.roundtrip(s, 500, 3000)
-        return leg[0]
-    grid = [100.0 + i * 500.0 for i in range(1000)]
-    true_best = max(net(s) for s in grid)
-    check('found profit is within 0.5% of the true optimum',
-          best[0] >= true_best * 0.995, f'{best[0]/1e6:.2f} vs {true_best/1e6:.2f}')
-    check('optimum lies strictly inside the range (not pinned to an end)',
-          100.0 < size < 500_000.0, f'${size:,.0f}')
-
-    # A market with no edge at all: one probe per pair, nothing else.
-    q2 = _ConcaveQuoter()
-    q2.price[3000] = 3000.0
-    def no_edge(ti, to, amt, fee, _q=q2):
-        _q.calls += 1
-        L = 5_000_000 * 10**6
-        if ti == USDC_NATIVE:
-            return int((L / 3000.0 * 1e12) * amt / (L + amt))
-        x = amt / 1e12 * 3000.0
-        return int(L * x / (L + x))
-    q2.quote = no_edge
-    rqs.quoter = q2
-    found = rqs.best_sized(100.0, 500_000.0)
-    check('no edge: best result is a loss', found is not None and found[1][0] < 0, str(found))
-    check('no edge: exactly one quote pair per fee pair (16 calls)',
-          q2.calls == 2 * len(_engine.RealQuoteScanner.PAIRS), f'{q2.calls} calls')
-
+    """The daemon sizes loans when MAXIMISE_REVENUE is on, and uses the fixed
+    REAL_LOAN_USD otherwise. (The sizing itself — pruning, the two-quotes-per-
+    pool cost and the optimum — is tested against a fake market in test_venues.py.)"""
+    section('Loan Sizing (daemon wiring)')
     # The daemon uses the sized scan when MAXIMISE_REVENUE is on.
     saved = _engine.MAXIMISE_REVENUE
     seen = []
