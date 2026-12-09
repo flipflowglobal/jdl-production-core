@@ -222,6 +222,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | Command | What it does |
 |---------|--------------|
 | `npm run compile` | `hardhat compile` (solc 0.8.20) |
+| `node scripts/build-deploy-artifact.js` | Rebuild `python/jdl_flash/artifacts/NexusFlashReceiver.json` (what `jdl deploy receiver` broadcasts) without Hardhat — works on Termux, byte-identical to Hardhat's output |
 | `npm test` | `hardhat test` |
 | `npm run test:unit` | Offline contract suite — receiver profitable path + testnet mocks (10/10, no RPC) |
 | `npm run test:fork` | Run `test/fork-flash.test.js` against a mainnet fork (7/7) — refuses to run without `ARB_RPC_URL` |

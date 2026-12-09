@@ -10,6 +10,7 @@ import "./interfaces/IAaveV3Pool.sol";
 import "./interfaces/IUniswapV3Router.sol";
 import "./interfaces/ICurvePool.sol";
 import "./interfaces/IBalancerVault.sol";
+import "./interfaces/IV3StylePool.sol";
 import "./ArbitrageLib.sol";
 
 /**
@@ -75,6 +76,10 @@ abstract contract GelatoRelayERC2771Context {
  *   protocol=0  Uniswap V3 exactInputSingle
  *   protocol=1  Curve exchange (get_dy / exchange)
  *   protocol=2  Balancer V2 batchSwap
+ *   protocol=3  Direct swap on a Uniswap-V3-style pool at `step.pool`: Uniswap V3,
+ *               SushiSwap V3, PancakeSwap V3 or Algebra (Camelot V3). The pool
+ *               calls back for payment; only the pool being swapped is paid,
+ *               at most the step's input, once.
  *
  * Security:
  *   - ReentrancyGuard on executeOperation
@@ -93,6 +98,8 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
     error ZeroLoanAmount();
     error InvalidStepCount(uint256 count);
     error SlippageExceeded(uint256 received, uint256 minimum);
+    error UnexpectedSwapCallback(address caller);
+    error SwapCallbackOverpay(uint256 owed, uint256 maxIn);
 
     // ─── Events ───────────────────────────────────────────────────────────────
     event ArbitrageExecuted(
@@ -115,8 +122,23 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
     uint8 private constant PROTOCOL_UNISWAP_V3 = 0;
     uint8 private constant PROTOCOL_CURVE      = 1;
     uint8 private constant PROTOCOL_BALANCER   = 2;
+    uint8 private constant PROTOCOL_V3_POOL    = 3;
     uint256 private constant MAX_STEPS         = 8;
     uint256 private constant AAVE_PREMIUM_BPS  = 5; // 0.05% = 5 basis points
+
+    // TickMath price bounds (the same in Uniswap V3, PancakeSwap V3 and Algebra),
+    // one step inside: no price limit, the swap fills as far as liquidity allows.
+    uint160 private constant MIN_SQRT_PRICE_LIMIT = 4295128739 + 1;
+    uint160 private constant MAX_SQRT_PRICE_LIMIT =
+        1461446703485210103287273052203988822378723970342 - 1;
+
+    // Set only while a protocol-3 pool.swap is in flight. The pool's payment
+    // callback must come from exactly this pool, may take at most _activeMaxIn
+    // of _activeTokenIn, and clears _activePool so it can be paid only once.
+    // Outside a swap _activePool is zero, so every callback is refused.
+    address private _activePool;
+    address private _activeTokenIn;
+    uint256 private _activeMaxIn;
 
     // `_owner` is explicit (not msg.sender) so the contract can be deployed by a
     // Gelato relayer or a CREATE2 factory while ownership still lands on the operator.
@@ -225,6 +247,8 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
             amountOut = _swapCurve(step, amountIn);
         } else if (step.protocol == PROTOCOL_BALANCER) {
             amountOut = _swapBalancer(step, amountIn);
+        } else if (step.protocol == PROTOCOL_V3_POOL) {
+            amountOut = _swapV3Pool(step, amountIn);
         } else {
             revert UnsupportedProtocol(step.protocol);
         }
@@ -301,6 +325,69 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
         amountOut = IBalancerVault(BALANCER_VAULT).swap(
             singleSwap, funds, step.minAmountOut, block.timestamp + 60
         );
+    }
+
+    /// @dev Exact-input swap directly on the V3-style pool `step.pool`. Output is
+    ///      measured as this contract's balance change in `tokenOut`, the same way
+    ///      the Curve path does, so it holds for every pool flavour.
+    function _swapV3Pool(
+        ArbitrageLib.SwapStep memory step,
+        uint256 amountIn
+    ) internal returns (uint256 amountOut) {
+        require(amountIn <= uint256(type(int256).max), "amountIn too large");
+        bool zeroForOne = step.tokenIn < step.tokenOut;   // pools order token0 < token1
+        uint256 balBefore = IERC20(step.tokenOut).balanceOf(address(this));
+
+        _activePool    = step.pool;
+        _activeTokenIn = step.tokenIn;
+        _activeMaxIn   = amountIn;
+        // slither-disable-next-line unused-return,calls-loop
+        IV3StylePool(step.pool).swap(
+            address(this),
+            zeroForOne,
+            int256(amountIn),
+            zeroForOne ? MIN_SQRT_PRICE_LIMIT : MAX_SQRT_PRICE_LIMIT,
+            ""
+        );
+        _activePool = address(0);   // cleared here too, in case the pool never called back
+
+        // slither-disable-next-line calls-loop
+        amountOut = IERC20(step.tokenOut).balanceOf(address(this)) - balBefore;
+    }
+
+    /// @notice Payment callback for Uniswap V3 and SushiSwap V3 pools.
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
+        _payActivePool(amount0Delta, amount1Delta);
+    }
+
+    /// @notice Payment callback for PancakeSwap V3 pools.
+    function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
+        _payActivePool(amount0Delta, amount1Delta);
+    }
+
+    /// @notice Payment callback for Algebra pools (Camelot V3).
+    function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
+        _payActivePool(amount0Delta, amount1Delta);
+    }
+
+    /// @dev Pay the pool this contract is swapping on — and nothing else. Any other
+    ///      caller (or any call outside a swap, when _activePool is zero) reverts,
+    ///      so these public callbacks cannot be used to pull funds.
+    function _payActivePool(int256 amount0Delta, int256 amount1Delta) private {
+        address pool = _activePool;
+        if (pool == address(0) || msg.sender != pool) revert UnexpectedSwapCallback(msg.sender);
+        // Exact input: the positive delta is what the pool is owed, in tokenIn.
+        require(amount0Delta > 0 || amount1Delta > 0, "nothing owed");
+        uint256 owed = amount0Delta > 0 ? uint256(amount0Delta) : uint256(amount1Delta);
+        if (owed > _activeMaxIn) revert SwapCallbackOverpay(owed, _activeMaxIn);
+        _activePool = address(0);   // one payment per swap
+        IERC20(_activeTokenIn).safeTransfer(pool, owed);
+    }
+
+    /// @notice Lets off-chain code tell this build (protocol 3, direct pool swaps)
+    ///         from earlier deployments, which revert on this call.
+    function supportsPoolSwaps() external pure returns (bool) {
+        return true;
     }
 
     // ─── Owner Functions ──────────────────────────────────────────────────────

@@ -16,8 +16,8 @@ library ArbitrageLib {
     uint256 private constant AAVE_PREMIUM_BPS = 5; // 0.05%
 
     struct SwapStep {
-        uint8   protocol;        // 0=UniV3, 1=Curve, 2=Balancer
-        address pool;            // pool or router address
+        uint8   protocol;        // 0=UniV3 router, 1=Curve, 2=Balancer, 3=V3-style pool (direct)
+        address pool;            // pool address (protocols 1 and 3); unused for 0 and 2
         address tokenIn;
         address tokenOut;
         uint24  fee;             // Uniswap V3 fee tier (500/3000/10000)

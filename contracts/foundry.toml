@@ -7,6 +7,13 @@ solc_version = "0.8.20"
 optimizer = true
 optimizer_runs = 200
 via_ir = true
+# The fork tests run real Aave flash loans, and Aave's current Arbitrum pool
+# implementation uses Cancun opcodes (Arbitrum has supported Cancun since ArbOS
+# 20). On an older EVM every flashLoanSimple reverts with NotActivated before the
+# receiver is even called — so a revert-expecting test would pass for the wrong
+# reason. Foundry builds are for tests only; the deploy artifact is built by
+# Hardhat (solc 0.8.20, its default `paris` target), unaffected by this.
+evm_version = "cancun"
 # Allow tests to read ARB_RPC_URL from the environment for forking.
 fs_permissions = [{ access = "read", path = "./" }]
 
