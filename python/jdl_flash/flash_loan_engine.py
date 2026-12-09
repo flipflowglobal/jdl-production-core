@@ -160,6 +160,7 @@ load_dotenv(os.path.expanduser('~/jdl/.env'))
 from jdl_flash.config import env_bool, env_float, env_int
 from jdl_flash import config as _config
 from jdl_flash.env_autowire import is_valid_private_key
+from jdl_flash import venues
 
 def _env(*names, default=''):
     """Return the first non-empty env var from the given aliases."""
@@ -891,8 +892,19 @@ class Opportunity:
     buy_fee:     int
     sell_fee:    int
     dex_type:    int
-    source:      str            # which live quote produced it, e.g. 'UNI_V3_QUOTER'
+    source:      str            # which live quote produced it, e.g. 'POOL_QUOTERS'
     spread:      float = 0.0
+    # The pool each leg swaps on directly (receiver protocol 3). None sends that
+    # leg through the receiver's Uniswap V3 router at buy_fee/sell_fee
+    # (protocol 0) — the only route a receiver deployed before direct pool
+    # swaps can take.
+    buy_pool:    Optional[str] = None
+    sell_pool:   Optional[str] = None
+    route:       str = ''       # e.g. 'sushi-500 -> uniswap-500'
+
+    @property
+    def route_label(self) -> str:
+        return self.route or f'{self.buy_fee}->{self.sell_fee}'
 
 # ─────────────────────────────────────────────
 #  REAL UNISWAP V3 QUOTER  (live on-chain prices)
@@ -921,50 +933,173 @@ class UniV3Quoter:
         except Exception:
             return None
 
-class RealQuoteScanner:
-    """Real cross-fee-tier arbitrage scan via QuoterV2:
-    USDC --(feeA)--> WETH --(feeB)--> USDC.  profit = out - loan - aave_premium.
-    In efficient markets this is usually <= 0; that is the honest, correct result.
+# Does the configured receiver trade pools directly? Cached per address: the
+# answer is a property of the deployed bytecode, so it cannot change.
+_SUPPORTS_POOL_SWAPS = bytes.fromhex('869cc533')   # supportsPoolSwaps()
+_POOL_SWAP_SUPPORT: Dict[str, bool] = {}
 
-    The pools, tokens and QuoterV2 are Arbitrum One addresses, so the scanner is
+
+def contract_supports_pool_swaps(w3, contract: str) -> Optional[bool]:
+    """True if the receiver at `contract` has direct pool swaps (protocol 3),
+    False if it predates them (the call reverts), None if that can't be told
+    right now (no connection / transport error) — callers then assume False,
+    which is always safe: protocol 0 works on every receiver."""
+    if not contract:
+        return None
+    key = contract.lower()
+    if key in _POOL_SWAP_SUPPORT:
+        return _POOL_SWAP_SUPPORT[key]
+    if not (w3 and WEB3_OK):
+        return None
+    try:
+        raw = bytes(_eth_call(w3, {'to': _w3_cs(contract),
+                                   'data': '0x' + _SUPPORTS_POOL_SWAPS.hex()}, 'latest'))
+        ok = len(raw) >= 32 and int.from_bytes(raw[:32], 'big') == 1
+    except Exception as e:
+        try:
+            from web3.exceptions import ContractLogicError
+            reverted = isinstance(e, ContractLogicError)
+        except Exception:
+            reverted = 'revert' in str(e).lower()
+        if not reverted:
+            return None
+        ok = False
+    _POOL_SWAP_SUPPORT[key] = ok
+    return ok
+
+
+class RealQuoteScanner:
+    """Real cross-pool arbitrage scan over every USDC/WETH pool on Arbitrum One's
+    Uniswap-V3-style exchanges (venues.py: Uniswap V3, SushiSwap V3, PancakeSwap
+    V3, Camelot): USDC --(pool A)--> WETH --(pool B)--> USDC, priced by each
+    venue's own quoter. profit = out - loan - aave_premium. In efficient markets
+    this is usually <= 0; that is the honest, correct result.
+
+    Which pools are scanned follows what the receiver can trade: all of them if
+    it has direct pool swaps, only the Uniswap ones (through its router) if it
+    predates them, and all of them when no receiver is configured (observe-only).
+
+    The pools, tokens and quoters are Arbitrum One addresses, so the scanner is
     not ready on any other chain — on Arbitrum Sepolia they hold no code and
     every quote would come back empty, which looks exactly like "no edge".
     """
-    PAIRS = [(500,3000),(3000,500),(500,10000),(10000,500),(100,500),(500,100),(3000,10000),(10000,3000)]
-    NOT_ON_TESTNET = ("Arbitrum Sepolia: the scan routes are Arbitrum One pools (QuoterV2, native "
-                      "USDC, WETH), which have no code on Sepolia, so nothing is scanned here. "
-                      "Run a real Sepolia flash loan with `jdl testnet-flash` (docs/SEPOLIA_DRYRUN.md).")
-    def __init__(self, feed: 'PriceFeed'):
+    NOT_ON_TESTNET = ("Arbitrum Sepolia: the scan routes are Arbitrum One pools (Uniswap, SushiSwap, "
+                      "PancakeSwap and Camelot quoters; native USDC, WETH), which have no code on "
+                      "Sepolia, so nothing is scanned here. Run a real Sepolia flash loan with "
+                      "`jdl testnet-flash` (docs/SEPOLIA_DRYRUN.md).")
+    # Pools holding less USDC than this are dust: they quote terrible prices and
+    # only cost RPC calls (several Arbitrum USDC/WETH pools hold a few dollars).
+    MIN_POOL_USDC = 1_000.0
+
+    def __init__(self, feed: 'PriceFeed', pools=None, contract: Optional[str] = None):
         self.feed   = feed
         self.quoter = UniV3Quoter(feed._w3)
+        self._pools = list(pools) if pools is not None else None
+        self._contract = CONTRACT if contract is None else contract
+        self._direct: Optional[bool] = None
+
     def ready(self) -> bool:
         return CHAIN_ID == 42161 and self.quoter.ready()
-    def best_roundtrip(self, loan_usdc: float):
-        """Return (profit_base, buy_fee, sell_fee, usdc_out, weth_mid) for the best
-        fee-tier pair, or None if no pool answered. profit_base may be negative."""
-        if not self.quoter.ready():
+
+    # ── pools ────────────────────────────────────────────────────────────────
+    def trade_mode(self) -> Optional[str]:
+        """'direct' — the receiver swaps on any pool (protocol 3); 'router' — an
+        older receiver, Uniswap pools through its router only (protocol 0);
+        None — no receiver configured, every pool is watched (observe-only)."""
+        if not self._contract:
             return None
-        best = None
-        for buy_fee, sell_fee in self.PAIRS:
-            leg = self.roundtrip(loan_usdc, buy_fee, sell_fee)
-            if leg is None:
-                continue
-            profit_base, usdc_out, weth_out = leg
-            if best is None or profit_base > best[0]:
-                best = (profit_base, buy_fee, sell_fee, usdc_out, weth_out)
-        return best
-    def roundtrip(self, loan_usdc: float, buy_fee: int, sell_fee: int):
-        """One live USDC->WETH->USDC quote: (profit_base, usdc_out, weth_out) in
-        base units after Aave's 0.05% premium, or None if either pool gave no quote."""
+        if self._direct is None:
+            self._direct = contract_supports_pool_swaps(self.quoter._w3, self._contract)
+            if self._direct is None:
+                return 'router'          # unknown yet: the safe answer, asked again next time
+        return 'direct' if self._direct else 'router'
+
+    def pools(self) -> list:
+        """The pools this scanner prices — discovered on-chain on first use."""
+        if self._pools is None:
+            w3 = self.quoter._w3
+            if not (w3 and WEB3_OK):
+                return []
+            found = venues.discover_pools(
+                lambda tx: w3.eth.call(tx), USDC_NATIVE, WETH_ARB_T,
+                liquidity_token=USDC_NATIVE, min_liquidity_raw=int(self.MIN_POOL_USDC * 1e6))
+            if not found:
+                return []                # RPC trouble: try again next cycle
+            self._pools = found
+        if self.trade_mode() == 'router':
+            return [p for p in self._pools if p.router_tradable]
+        return list(self._pools)
+
+    def describe(self) -> str:
+        """One line on what is scanned, for the daemon header."""
+        pools = self.pools()
+        names = ', '.join(p.label for p in pools) or 'none found yet'
+        if self.trade_mode() == 'router':
+            return (f'{len(pools)} Uniswap V3 pools ({names}) — the receiver predates direct pool '
+                    f'swaps; redeploy it to also trade SushiSwap, PancakeSwap and Camelot')
+        return f'{len(pools)} pools: {names}'
+
+    def quote_pool(self, pool, token_in: str, token_out: str, amount_in: int) -> Optional[int]:
+        """Exact-input quote from `pool`'s own venue quoter, or None."""
+        w3 = self.quoter._w3
+        if not (w3 and WEB3_OK):
+            return None
+        try:
+            return venues.parse_quote(w3.eth.call(pool.quote_tx(token_in, token_out, int(amount_in))))
+        except Exception:
+            return None
+
+    # ── round trips ──────────────────────────────────────────────────────────
+    def roundtrip(self, loan_usdc: float, buy, sell):
+        """One live USDC->WETH (on `buy`) ->USDC (on `sell`) quote: (profit_base,
+        usdc_out, weth_out) in base units after Aave's 0.05% premium, or None if
+        either pool gave no quote."""
         amount_in = int(loan_usdc * 1e6)            # native USDC = 6 decimals
         aave_fee  = amount_in * 5 // 10000          # Aave V3 flash premium = 0.05%
-        weth_out = self.quoter.quote(USDC_NATIVE, WETH_ARB_T, amount_in, buy_fee)
+        weth_out = self.quote_pool(buy, USDC_NATIVE, WETH_ARB_T, amount_in)
         if not weth_out:
             return None
-        usdc_out = self.quoter.quote(WETH_ARB_T, USDC_NATIVE, weth_out, sell_fee)
+        usdc_out = self.quote_pool(sell, WETH_ARB_T, USDC_NATIVE, weth_out)
         if not usdc_out:
             return None
         return usdc_out - amount_in - aave_fee, usdc_out, weth_out
+
+    def _candidates(self, loan_usdc: float):
+        """For each sell pool, its best round trip at `loan_usdc`, plus the buy
+        quotes ranked: ([(profit_base, buy, sell, usdc_out, weth_out)],
+        [(weth_out, buy)] best first).
+
+        Two quotes per pool, not one per pair: a sell pool's USDC output only
+        grows with the WETH put in, so its best buy pool is simply the one (other
+        than itself) that turns the loan into the most WETH."""
+        amount_in = int(loan_usdc * 1e6)
+        aave_fee  = amount_in * 5 // 10000
+        pools = self.pools()
+        buys = []
+        for p in pools:
+            w = self.quote_pool(p, USDC_NATIVE, WETH_ARB_T, amount_in)
+            if w:
+                buys.append((w, p))
+        buys.sort(key=lambda x: x[0], reverse=True)
+        cands = []
+        for s in pools:
+            pick = next(((w, b) for w, b in buys if b != s), None)
+            if pick is None:
+                continue
+            w, b = pick
+            u = self.quote_pool(s, WETH_ARB_T, USDC_NATIVE, w)
+            if u:
+                cands.append((u - amount_in - aave_fee, b, s, u, w))
+        return cands, buys
+
+    def best_roundtrip(self, loan_usdc: float):
+        """(profit_base, buy_pool, sell_pool, usdc_out, weth_out) for the best pool
+        pair at `loan_usdc`, or None if no pool answered. profit_base may be negative."""
+        if not self.quoter.ready():
+            return None
+        cands, _ = self._candidates(loan_usdc)
+        return max(cands, key=lambda c: c[0]) if cands else None
+
     # Smallest size the sizer probes, and the search's stopping width (the larger
     # of this many dollars or SIZE_TOL_FRAC of the upper bracket).
     SIZE_PROBE_USD = 100.0
@@ -973,19 +1108,19 @@ class RealQuoteScanner:
     _GOLDEN        = (5 ** 0.5 - 1) / 2         # 0.618…
 
     def best_sized(self, lo_usdc: float, hi_usdc: float):
-        """Most profitable (loan_usdc, (profit_base, buy_fee, sell_fee, usdc_out,
-        weth_out)) over every fee-tier pair and every size in [lo, hi], or None
-        if no pool answered.
+        """Most profitable (loan_usdc, (profit_base, buy_pool, sell_pool,
+        usdc_out, weth_out)) over every pool pair and every size in [lo, hi], or
+        None if no pool answered.
 
         Why probing at `lo` is enough to rule a pair out: an exact-input swap's
         output is concave in its input (each extra unit fills at a worse price),
         so the round trip out(s) is concave with out(0) = 0, and net(s) =
         out(s) - s*(1 + premium) is concave through the origin. Hence net(s)/s
         never rises with s: a pair that loses at `lo` loses at every larger size.
-        In the normal no-edge case this costs one quote pair per fee pair (16
-        eth_calls) — the old ternary search made ~256 every cycle, searched only
-        upward from REAL_LOAN_USD (losses grow with size, so the best size was
-        usually below its range), and only ever sized the 500->3000 pair.
+        And since a sell pool's best buy partner at `lo` (see _candidates) beats
+        every other partner there, a sell pool whose best round trip loses at
+        `lo` loses with every buy pool at every size. In the normal no-edge case
+        the whole scan therefore costs two quotes per pool.
 
         For a pair that is profitable at `lo`, concavity also makes net(s)
         unimodal on [lo, hi], so a golden-section search finds its best size.
@@ -993,30 +1128,42 @@ class RealQuoteScanner:
         if not self.quoter.ready() or hi_usdc <= 0:
             return None
         lo_usdc = max(min(lo_usdc, hi_usdc), 1e-6)
-        best = None
-        for buy_fee, sell_fee in self.PAIRS:
-            leg = self.roundtrip(lo_usdc, buy_fee, sell_fee)
-            if leg is None:
+        cands, buys = self._candidates(lo_usdc)
+        if not cands:
+            return None
+        top = max(cands, key=lambda c: c[0])
+        best = (lo_usdc, top)
+        for profit, _b, s, _u, _w in cands:
+            if profit <= 0:
                 continue
-            cand = (lo_usdc, (leg[0], buy_fee, sell_fee, leg[1], leg[2]))
-            if leg[0] > 0 and hi_usdc > lo_usdc:
-                cand = self._golden_size(lo_usdc, hi_usdc, buy_fee, sell_fee, cand)
-            if best is None or cand[1][0] > best[1][0]:
-                best = cand
+            # Every buy pool that is still profitable into `s` at `lo`. Buys are
+            # ranked by WETH, so profit only falls along the list: stop at the
+            # first loss.
+            for _wb, b in buys:
+                if b == s:
+                    continue
+                leg = self.roundtrip(lo_usdc, b, s)
+                if leg is None or leg[0] <= 0:
+                    break
+                cand = (lo_usdc, (leg[0], b, s, leg[1], leg[2]))
+                if hi_usdc > lo_usdc:
+                    cand = self._golden_size(lo_usdc, hi_usdc, b, s, cand)
+                if cand[1][0] > best[1][0]:
+                    best = cand
         return best
 
-    def _golden_size(self, lo: float, hi: float, buy_fee: int, sell_fee: int, best):
-        """Golden-section maximise net(s) on [lo, hi] for one fee pair. `best` is
+    def _golden_size(self, lo: float, hi: float, buy, sell, best):
+        """Golden-section maximise net(s) on [lo, hi] for one pool pair. `best` is
         the (size, result) already known (the probe); the best seen is returned,
         so a pool that stops answering mid-search can only end it early."""
         cache = {}
         def net(s):
             nonlocal best
             if s not in cache:
-                leg = self.roundtrip(s, buy_fee, sell_fee)
+                leg = self.roundtrip(s, buy, sell)
                 cache[s] = None if leg is None else leg[0]
                 if leg is not None and leg[0] > best[1][0]:
-                    best = (s, (leg[0], buy_fee, sell_fee, leg[1], leg[2]))
+                    best = (s, (leg[0], buy, sell, leg[1], leg[2]))
             return cache[s]
         a, b = lo, hi
         c, d = b - self._GOLDEN * (b - a), a + self._GOLDEN * (b - a)
@@ -1051,24 +1198,31 @@ class RealQuoteScanner:
 
     def _opportunity(self, loan_usdc: float, best) -> Optional[Opportunity]:
         """An Opportunity for a quoted round trip that clears MIN_PROFIT_USD, else None."""
-        profit_base, buy_fee, sell_fee, usdc_out, weth_mid = best
+        profit_base, buy, sell, usdc_out, weth_mid = best
         profit_usd = profit_base / 1e6
         if profit_usd < MIN_PROFIT_USD:
             return None                              # no real edge (expected, efficient market)
         spread = profit_usd / max(loan_usdc, 1e-9)
+        # Router mode only ever scans Uniswap pools, whose fee tiers protocol 0 takes.
+        direct = self.trade_mode() != 'router'
+        route = f'{buy.label} -> {sell.label}'
         db_exec("""
             INSERT INTO opportunities(id,type,chain,protocol,profit_usd,status,details,found_at)
             VALUES(?,?,?,?,?,?,?,?)""",
             (hashlib.md5(f'{time.time()}rqs'.encode()).hexdigest(),
-             'UNIV3_FEE_ARB','arbitrum','uni_v3_quoter',
+             'CROSS_POOL_ARB','arbitrum','v3_pools',
              round(profit_usd,4),'pending',
-             json.dumps({'buy_fee':buy_fee,'sell_fee':sell_fee,'usdc_out':usdc_out}),
+             json.dumps({'route': route, 'buy_pool': buy.address, 'sell_pool': sell.address,
+                         'loan_usd': loan_usdc, 'usdc_out': usdc_out}),
              datetime.now().isoformat()))
         return Opportunity(
-            type='UNIV3_FEE_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
+            type='CROSS_POOL_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
             loan_usd=loan_usdc, profit_usd=profit_usd,
-            buy_fee=buy_fee, sell_fee=sell_fee, dex_type=0,
-            spread=spread, source='UNI_V3_QUOTER')
+            buy_fee=buy.fee, sell_fee=sell.fee, dex_type=3 if direct else 0,
+            spread=spread, source='POOL_QUOTERS',
+            buy_pool=buy.address if direct else None,
+            sell_pool=sell.address if direct else None,
+            route=route)
 
 # ─────────────────────────────────────────────
 #  ADVANCED MODULE INTEGRATION  (real quotes only)
@@ -1176,16 +1330,24 @@ def _selector(sig: str) -> bytes:
 
 def build_swap_steps(opp: 'Opportunity') -> list:
     """Build an ArbitrageLib.SwapStep[] round-trip route from an opportunity:
-    buy asset->intermediate, then sell intermediate->asset (both Uniswap V3)."""
+    buy asset->intermediate, then sell intermediate->asset.
+
+    A leg with a pool address (opp.buy_pool / opp.sell_pool) swaps directly on
+    that pool (protocol 3: any Uniswap-V3-style pool). A leg without one goes
+    through the receiver's fixed Uniswap V3 router at its fee tier (protocol 0),
+    which is all a receiver deployed before direct pool swaps understands."""
     amount     = int(opp.loan_usd * 1e6)            # USDC has 6 decimals
     premium    = amount * 5 // 10000                # Aave V3 flash fee = 0.05%
     min_profit = int(max(MIN_PROFIT_USD, 0.0) * 1e6)
     floor_out  = amount + premium + min_profit      # final leg must clear loan+premium+profit
     z = b'\x00' * 32
+    def leg(pool, fee, token_in, token_out, min_out):
+        if pool:
+            return (3, _w3_cs(pool), _w3_cs(token_in), _w3_cs(token_out), int(fee), min_out, 0, 0, z)
+        return (0, ZERO_ADDR, _w3_cs(token_in), _w3_cs(token_out), int(fee), min_out, 0, 0, z)
     return [
-        # protocol=0 (UniV3); pool unused for UniV3 (router fixed in contract)
-        (0, ZERO_ADDR, _w3_cs(opp.asset),       _w3_cs(opp.token_inter), int(opp.buy_fee),  0,         0, 0, z),
-        (0, ZERO_ADDR, _w3_cs(opp.token_inter), _w3_cs(opp.asset),       int(opp.sell_fee), floor_out, 0, 0, z),
+        leg(opp.buy_pool,  opp.buy_fee,  opp.asset,       opp.token_inter, 0),
+        leg(opp.sell_pool, opp.sell_fee, opp.token_inter, opp.asset,       floor_out),
     ]
 
 def build_initiate_calldata(opp: 'Opportunity') -> Optional[str]:
@@ -1557,6 +1719,7 @@ class FlashDaemon:
         self.cycle   = 0
         self.errors  = 0
         self.blocked = 0
+        self._announced = False     # pools line printed once, on the first live cycle
 
     async def cycle_run(self, verbose: bool = True):
         self.cycle += 1
@@ -1565,7 +1728,14 @@ class FlashDaemon:
         gas_g   = self.feed.gas_gwei()
         gas_usd = self.feed.gas_usd()
         if self.rqs.ready():
-            # Real on-chain QuoterV2 prices only. MAXIMISE_REVENUE sizes every fee
+            describe = getattr(self.rqs, 'describe', None)
+            if describe and not self._announced:
+                self._announced = True
+                line = describe()
+                logging.info(f'scanning {line}')
+                if verbose:
+                    print(f"  {C.CYAN}Scanning {line}{C.RESET}")
+            # Real on-chain quotes only. MAXIMISE_REVENUE sizes every fee
             # pair from SIZE_PROBE_USD up to MAX_LOAN_USD; otherwise a fixed
             # REAL_LOAN_USD.
             opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
@@ -1593,7 +1763,7 @@ class FlashDaemon:
         print(f"  {C.BGREEN}[{ts}]{C.RESET} {C.BOLD}EDGE FOUND{C.RESET}"
               f"  profit={C.BYELLOW}${opp.profit_usd:.3f}{C.RESET}"
               f"  loan={C.BCYAN}${opp.loan_usd:,.0f}{C.RESET}"
-              f"  fees={opp.buy_fee}->{opp.sell_fee}"
+              f"  route={opp.route_label}"
               f"  src={C.DIM}{opp.source}{C.RESET}")
         route = execution_route()
         tx_hash = None
@@ -1830,14 +2000,15 @@ async def menu_scan_now():
     eth_s = f"${eth_p:,.2f}" if eth_p else f"{C.DIM}unavailable{C.RESET}"
     gas_s = f"{gas_g:.3f} gwei" if gas_g else f"{C.DIM}unavailable{C.RESET}"
     print(f"\n  ETH/USDC: {C.BYELLOW}{eth_s}{C.RESET}   Gas: {C.CYAN}{gas_s}{C.RESET}")
-    print(f"  {C.DIM}Probing real USDC→WETH→USDC round-trips across fee tiers (loan ${REAL_LOAN_USD:,.0f})…{C.RESET}\n")
+    print(f"  {C.DIM}Scanning {rqs.describe()}{C.RESET}")
+    print(f"  {C.DIM}Probing real USDC→WETH→USDC round-trips across pools (loan ${REAL_LOAN_USD:,.0f})…{C.RESET}\n")
     best = rqs.best_roundtrip(REAL_LOAN_USD)
     if best:
-        profit_base, buy_fee, sell_fee, usdc_out, _ = best
+        profit_base, buy, sell, usdc_out, _ = best
         profit_usd = profit_base / 1e6
         col = C.BGREEN if profit_usd >= MIN_PROFIT_USD else C.YELLOW
         print(f"  Best real round-trip: {col}${profit_usd:+.4f}{C.RESET} net  "
-              f"(buy {buy_fee/10000:.2f}% → sell {sell_fee/10000:.2f}%)")
+              f"(buy on {buy.label} → sell on {sell.label})")
         if profit_usd < MIN_PROFIT_USD:
             print(f"  {C.DIM}Below MIN_PROFIT_USD (${MIN_PROFIT_USD}). No edge — efficient market (honest result).{C.RESET}")
     else:
@@ -1915,7 +2086,8 @@ def menu_revenue():
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
 def menu_edge_table():
-    """Every fee-tier round trip the engine evaluates, quoted live right now."""
+    """Each pool's best round trip, quoted live right now: for every pool the
+    engine sells on, the buy pool that pays most into it."""
     clear()
     print(f"\n{C.BOLD}{C.CYAN}  ─── LIVE EDGE TABLE ───{C.RESET}\n")
     feed = PriceFeed(); rqs = RealQuoteScanner(feed)
@@ -1927,23 +2099,21 @@ def menu_edge_table():
     loan = REAL_LOAN_USD
     gas_usd = feed.gas_usd()                 # 0.0 when there is no live price: never invented
     gas_s = f"${gas_usd:.4f} (500k gas at the live price)" if gas_usd else "unavailable"
-    print(f"\n  USDC→WETH→USDC on Uniswap V3, loan ${loan:,.0f}; net is after Aave's 0.05% premium.")
+    print(f"\n  USDC→WETH→USDC across {rqs.describe()}")
+    print(f"  Loan ${loan:,.0f}; net is after Aave's 0.05% premium.")
     print(f"  Gas per trade ≈ {gas_s}; the engine acts when net ≥ MIN_PROFIT_USD (${MIN_PROFIT_USD:.2f}).\n")
-    print(f"  {'Buy fee':>8} {'Sell fee':>9} {'USDC back':>16} {'Net $':>12}")
-    print(f"  {'─'*8} {'─'*9} {'─'*16} {'─'*12}")
-    best = None
-    for buy_fee, sell_fee in rqs.PAIRS:
-        leg = rqs.roundtrip(loan, buy_fee, sell_fee)
-        if leg is None:
-            print(f"  {buy_fee/10000:>7.2f}% {sell_fee/10000:>8.2f}%  {C.DIM}no quote (pool missing or RPC refused){C.RESET}")
-            continue
-        net = leg[0] / 1e6
-        best = net if best is None else max(best, net)
+    cands, _ = rqs._candidates(loan)
+    if not cands:
+        print(f"  {C.DIM}No pool answered — nothing to report.{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    print(f"  {'Buy on':<16} {'Sell on':<16} {'USDC back':>14} {'Net $':>12}")
+    print(f"  {'─'*16} {'─'*16} {'─'*14} {'─'*12}")
+    for profit_base, buy, sell, usdc_out, _ in sorted(cands, key=lambda c: c[0], reverse=True):
+        net = profit_base / 1e6
         col = C.BGREEN if net >= MIN_PROFIT_USD else (C.YELLOW if net > 0 else C.DIM)
-        print(f"  {buy_fee/10000:>7.2f}% {sell_fee/10000:>8.2f}% {leg[1]/1e6:>16,.4f} {col}{net:>+12.4f}{C.RESET}")
-    if best is None:
-        print(f"\n  {C.DIM}No pool answered — nothing to report.{C.RESET}")
-    elif best < MIN_PROFIT_USD:
+        print(f"  {buy.label:<16} {sell.label:<16} {usdc_out/1e6:>14,.4f} {col}{net:>+12.4f}{C.RESET}")
+    best = max(c[0] for c in cands) / 1e6
+    if best < MIN_PROFIT_USD:
         print(f"\n  {C.DIM}Best ${best:+.4f}: below the floor, so no trade — an efficient market (honest result).{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
@@ -2086,7 +2256,8 @@ def menu_build_calldata():
     print(f"  Aave premium    : {premium:,}  {C.DIM}(0.05%){C.RESET}")
     print(f"\n  {C.BOLD}Route ({len(steps)} hops){C.RESET}")
     for i,st in enumerate(steps):
-        print(f"    {i}: proto={st[0]}  {st[2][:8]}…→{st[3][:8]}…  fee={st[4]}  minOut={st[5]:,}")
+        where = f"pool={st[1][:10]}…" if st[0] == 3 else f"fee={st[4]}"
+        print(f"    {i}: proto={st[0]}  {st[2][:8]}…→{st[3][:8]}…  {where}  minOut={st[5]:,}")
     if data:
         print(f"\n  {C.BOLD}Encoded calldata{C.RESET} ({len(data)//2 - 1} bytes):")
         print(f"  {C.DIM}{data[:138]}…{C.RESET}")
@@ -2096,40 +2267,40 @@ def menu_build_calldata():
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
 def menu_real_quote():
+    """Every pool's live price both ways, from each venue's own quoter."""
     clear()
-    print(f"\n{C.BOLD}{C.CYAN}  ─── REAL QUOTE SCAN  (Uniswap V3 QuoterV2) ───{C.RESET}\n")
+    print(f"\n{C.BOLD}{C.CYAN}  ─── REAL QUOTE SCAN  (every pool's own quoter) ───{C.RESET}\n")
     print(_chain_line()); print()
     feed = PriceFeed(); rqs = RealQuoteScanner(feed)
     if not rqs.ready():
-        print(f"  {C.RED}QuoterV2 unavailable — need web3 + an RPC. Set ALCHEMY_ARB_KEY/RPC_URL.{C.RESET}")
+        print(f"  {C.RED}Quoters unavailable — need web3 + an Arbitrum One RPC. Set ALCHEMY_ARB_KEY/RPC_URL.{C.RESET}")
         input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
     loan = REAL_LOAN_USD
+    amount_in = int(loan * 1e6)
+    pools = rqs.pools()
     print(f"  Loan size : {C.BYELLOW}${loan:,.0f}{C.RESET} USDC   {C.DIM}(REAL_LOAN_USD){C.RESET}")
-    print("  Route     : USDC → WETH → USDC across fee tiers\n")
-    print(f"  {'buy':>5} {'sell':>5} {'WETH out':>16} {'USDC back':>14} {'net (incl 0.05% fee)':>22}")
-    print(f"  {'─'*5} {'─'*5} {'─'*16} {'─'*14} {'─'*22}")
-    amount_in = int(loan*1e6); aave_fee = amount_in*5//10000; any_q=False
-    for buy_fee, sell_fee in rqs.PAIRS:
-        weth = rqs.quoter.quote(USDC_NATIVE, WETH_ARB_T, amount_in, buy_fee)
-        if not weth:
-            print(f"  {buy_fee:>5} {sell_fee:>5} {C.DIM}{'no pool':>16}{C.RESET}"); continue
-        back = rqs.quoter.quote(WETH_ARB_T, USDC_NATIVE, weth, sell_fee)
-        if not back:
-            print(f"  {buy_fee:>5} {sell_fee:>5} {weth/1e18:>16.6f} {C.DIM}{'no pool':>14}{C.RESET}"); continue
-        any_q=True
-        net = (back - amount_in - aave_fee)/1e6
-        col = C.BGREEN if net > 0 else C.RED
-        print(f"  {buy_fee:>5} {sell_fee:>5} {weth/1e18:>16.6f} {back/1e6:>14,.2f} {col}{net:>+22,.4f}{C.RESET}")
-    print()
-    if any_q:
-        opp = rqs.scan(loan)
-        if opp:
-            print(f"  {C.BGREEN}{C.BOLD}EDGE: ${opp.profit_usd:,.4f} on {opp.buy_fee}/{opp.sell_fee}{C.RESET}  → build calldata via menu [x]")
-        else:
-            print(f"  {C.YELLOW}No profitable edge right now (net ≤ ${MIN_PROFIT_USD:.2f}).{C.RESET}")
-            print(f"  {C.DIM}Expected in efficient markets — real edges are brief and rare.{C.RESET}")
-    else:
+    print(f"  Pools     : {rqs.describe()}\n")
+    buys = {p: rqs.quote_pool(p, USDC_NATIVE, WETH_ARB_T, amount_in) for p in pools}
+    got = [w for w in buys.values() if w]
+    if not got:
         print(f"  {C.YELLOW}No pools answered (RPC rate-limit?). Try a keyed RPC.{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    weth_ref = max(got)                      # what the best pool buys; every pool sells it back
+    print(f"  {'Pool':<16} {'WETH for the loan':>18} {'USDC for ' + format(weth_ref / 1e18, '.4f') + ' WETH':>24}")
+    print(f"  {'─'*16} {'─'*18} {'─'*24}")
+    for p in pools:
+        w = buys[p]
+        back = rqs.quote_pool(p, WETH_ARB_T, USDC_NATIVE, weth_ref)
+        w_s = f"{w / 1e18:>18.6f}" if w else f"{C.DIM}{'no quote':>18}{C.RESET}"
+        b_s = f"{back / 1e6:>24,.2f}" if back else f"{C.DIM}{'no quote':>24}{C.RESET}"
+        print(f"  {p.label:<16} {w_s} {b_s}")
+    print()
+    opp = rqs.scan(loan)
+    if opp:
+        print(f"  {C.BGREEN}{C.BOLD}EDGE: ${opp.profit_usd:,.4f} on {opp.route_label}{C.RESET}  → build calldata via menu [x]")
+    else:
+        print(f"  {C.YELLOW}No profitable edge right now (net ≤ ${MIN_PROFIT_USD:.2f}).{C.RESET}")
+        print(f"  {C.DIM}Expected in efficient markets — real edges are brief and rare.{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
 def menu_optimal_size():
@@ -2141,15 +2312,16 @@ def menu_optimal_size():
         print(f"  {C.YELLOW}Need a live Arbitrum One RPC connection for real quotes (option [c]).{C.RESET}")
         input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
     lo = RealQuoteScanner.SIZE_PROBE_USD
-    print(f"  {C.DIM}Sizing every fee pair USDC→WETH→USDC from ${lo:,.0f} to ${MAX_LOAN_USD:,.0f}…{C.RESET}\n")
+    print(f"  {C.DIM}Sizing every pool pair USDC→WETH→USDC from ${lo:,.0f} to ${MAX_LOAN_USD:,.0f}…{C.RESET}")
+    print(f"  {C.DIM}Pools: {rqs.describe()}{C.RESET}\n")
     found = rqs.best_sized(lo, MAX_LOAN_USD)
     if not found:
         print(f"  {C.YELLOW}No pools answered (RPC rate-limit?). Try a keyed RPC.{C.RESET}")
         input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
-    size, (profit_base, buy_fee, sell_fee, usdc_out, _) = found
+    size, (profit_base, buy, sell, usdc_out, _) = found
     net = profit_base / 1e6
     col = C.BGREEN if net > 0 else C.YELLOW
-    print(f"  Best pair:     {C.CYAN}{buy_fee}->{sell_fee}{C.RESET}")
+    print(f"  Best pair:     {C.CYAN}{buy.label} -> {sell.label}{C.RESET}")
     print(f"  Optimal loan:  {C.BCYAN}${size:,.2f}{C.RESET}")
     print(f"  Net profit:    {col}${net:,.4f}{C.RESET}  {C.DIM}(after the Aave premium, before gas){C.RESET}")
     print(f"  Gross out:     {C.CYAN}${usdc_out / 1e6:,.2f}{C.RESET}")

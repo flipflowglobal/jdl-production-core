@@ -38,6 +38,9 @@ _PACKAGED_TESTS = [
     "test_risk_limits.py",
     "test_gelato_relay.py",
     "test_revenue_reconciliation.py",
+    # Pool discovery across Uniswap/SushiSwap/PancakeSwap/Camelot, the cross-pool
+    # scanner's routing, pruning and sizing, and the protocol-3 swap steps.
+    "test_venues.py",
     "test_env_autowire.py",
     "test_platform_detect.py",
     "test_integrate.py",

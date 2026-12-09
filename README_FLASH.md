@@ -30,9 +30,14 @@ every setting is one the code reads (`.env.template` lists them all).
 
 Each cycle the engine:
 
-1. Quotes **USDC → WETH → USDC** on Uniswap V3 across 8 fee-tier pairs, live, through
-   QuoterV2 (`eth_call`, no gas).
-2. Nets out Aave V3's **0.05%** flash-loan premium and keeps the best pair.
+1. Quotes **USDC → WETH → USDC** across every USDC/WETH pool holding at least $1,000
+   on Arbitrum's Uniswap-V3-style exchanges — Uniswap V3, SushiSwap V3,
+   PancakeSwap V3 and Camelot — buying on one pool and selling on another, live,
+   through each exchange's own quoter (`eth_call`, no gas). Pools are found
+   on-chain from each exchange's factory (`python/jdl_flash/venues.py`). The scan
+   costs two quotes per pool: a sell pool's best partner is simply the buy pool
+   that returns the most WETH.
+2. Nets out Aave V3's **0.05%** flash-loan premium and keeps the best pool pair.
 3. Stops unless that projected profit is at least `MIN_PROFIT_USD`.
 4. Passes the risk gate (kill switch, circuit breaker, daily loss cap, loan ceiling).
 5. Simulates the transaction with `eth_call`; a route that would revert is dropped,
@@ -40,6 +45,12 @@ Each cycle the engine:
 6. Broadcasts `NexusFlashReceiver.initiateFlashLoan` (or the Gelato relay variant),
    waits for the receipt, and records the trade **only if it confirmed**
    (`status == 1`).
+
+Trading on SushiSwap, PancakeSwap and Camelot pools needs a receiver with direct
+pool swaps (swap step protocol 3, `supportsPoolSwaps()`); receivers deployed
+before it can only reach Uniswap V3 pools through the router. The engine checks
+the configured receiver and, for an older one, scans Uniswap pools only and says
+so — redeploy (`jdl deploy receiver`) to trade every pool.
 
 On-chain, the receiver borrows USDC from Aave (`flashLoanSimple`), runs both swaps,
 and reverts the **whole transaction** if the result does not cover loan + premium —
@@ -203,7 +214,7 @@ jdl start flashloan          # interactive dashboard (same as: jdl run, flashloa
 | `[2]` | Scan now — best live round trip |
 | `[3]` | Execution route — DIRECT/GELATO, whether it can sign now, trades per route |
 | `[4]` | Revenue log — confirmed trades |
-| `[5]` | Live edge table — every fee-tier pair, quoted now, losses included |
+| `[5]` | Live edge table — each pool's best round trip, quoted now, losses included |
 | `[6]` | System status |
 | `[7]` | Configuration — which keys are set |
 | `[8]` | Run the engine test suite |
