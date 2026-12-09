@@ -181,12 +181,14 @@ its routes are Arbitrum One pools — and says so rather than pretending.
 ## 6. Deploy on Arbitrum One
 
 1. `CHAIN_ID=42161`, a working RPC, and ETH on Arbitrum One in the wallet for the
-   deploy gas (or a Gelato sponsor key for `jdl deploy gelato`).
+   deploy gas — about 0.00004 ETH at 0.02 gwei (≈1.7M gas); send ~0.0001 for headroom.
 2. Deploy:
    ```bash
    jdl deploy receiver        # wallet pays the deploy gas
-   # or: jdl deploy gelato    # gasless deploy via Gelato 1Balance (GELATO_SPONSOR_API_KEY)
    ```
+   `jdl deploy gelato` (gasless, via Gelato 1Balance) is currently unavailable — see
+   [the Gelato note](#gelato-status). It stops before asking for confirmation and
+   says so; nothing is sent or billed.
    The script checks every constructor address has code, shows the plan, asks you to
    type `arbitrum-one`, and after mining reads back `owner()`, `AAVE_POOL()` and
    `UNISWAP_V3_ROUTER()` to prove the contract is wired as intended.
@@ -286,6 +288,15 @@ The route is set by configuration and recorded on every trade (`gas_method`):
 | `DIRECT` | `GELATO_ENABLED=0` | Paid by the wallet in ETH | ETH ≥ `MIN_GAS_ETH` plus the tx's max fee, or the broadcast is skipped |
 | `GELATO` | `GELATO_ENABLED=1` | Paid by Gelato, reimbursed from that trade's profit | Nothing in the wallet; the fee is capped by an owner-signed `maxFee` (`GELATO_MAX_FEE_USD6`, default half the projected profit, min $0.20) so it can never exceed the profit |
 
+<a id="gelato-status"></a>
+**Gelato status (December 2026): use `DIRECT`.** The GELATO route and `jdl deploy
+gelato` call Gelato's legacy relay API (`api.gelato.digital`), which has been
+retired: the domain no longer resolves anywhere, and the older
+`relay.gelato.network` host's certificate expired in April 2025. Gelato now offers
+an ERC-4337 paymaster/bundler instead, a different interface this system does not
+implement. `jdl ready` blocks `GELATO_ENABLED=1` with this reason (`gelato_relay`
+check), rather than reporting READY for a setup that cannot send a trade.
+
 <a id="risk"></a>
 ## 10. Risk controls
 
@@ -349,7 +360,7 @@ A ledger that can't be read shows as `unavailable (reason)` — never as $0.00.
 | `DRY-RUN` and nothing sent | `LIVE_EXECUTION=0`, or a config problem disabled it — `jdl status` lists why |
 | `RISK BLOCK` | The reason is printed; `jdl status` shows the breaker, the daily P&L and the kill switch |
 | "not broadcast — pre-flight simulation says this route would revert" | The edge vanished between quote and send; nothing was spent |
-| DIRECT route skips with "short … ETH" | Fund the wallet above `MIN_GAS_ETH`, or switch to `GELATO_ENABLED=1` |
+| DIRECT route skips with "short … ETH" | Fund the wallet above `MIN_GAS_ETH` (the GELATO route is [unavailable](#gelato-status)) |
 | Receiver calls revert `OwnableUnauthorizedAccount` | `FLASH_CONTRACT_ADDRESS` is owned by another wallet — deploy your own receiver |
 
 <a id="security"></a>

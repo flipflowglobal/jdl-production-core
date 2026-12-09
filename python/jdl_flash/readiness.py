@@ -309,8 +309,39 @@ def _check_signing_key(engine: Any) -> Check:
         "signing_key", "Signing key present", False, True,
         "neither PRIVATE_KEY nor GELATO_ENABLED is set, so no transaction can "
         "be signed or relayed",
-        "set PRIVATE_KEY (and fund it), or set GELATO_ENABLED=1 for gasless "
-        "relay where the fee is reimbursed from trade profit",
+        "set PRIVATE_KEY and fund it with ETH on Arbitrum One (`jdl wallet new` "
+        "creates one on this device); the gasless GELATO route is unavailable",
+    )
+
+
+def _check_gelato_relay(engine: Any) -> Check:
+    """With GELATO_ENABLED, the relay that sends every trade must exist.
+
+    Gasless mode waives the funding requirement (see _check_funding), so without
+    this check a dry wallet plus GELATO_ENABLED=1 reads READY even when no trade
+    can be sent at all — which is exactly the state since Gelato retired its
+    legacy relay API (gelato_relay.relay_problem). The probe is taken from
+    ``engine.gelato_relay_problem`` when present, so tests stay offline."""
+    if not bool(getattr(engine, "GELATO_ENABLED", False)):
+        return Check(
+            "gelato_relay", "Gasless relay reachable", True, False,
+            "not used (GELATO_ENABLED is off; trades pay their own gas)",
+        )
+    probe = getattr(engine, "gelato_relay_problem", None)
+    if probe is None:
+        from jdl_flash import gelato_relay  # noqa: PLC0415
+        probe = gelato_relay.relay_problem
+    problem = probe()
+    if problem is None:
+        return Check(
+            "gelato_relay", "Gasless relay reachable", True, True,
+            "Gelato relay host resolves",
+        )
+    return Check(
+        "gelato_relay", "Gasless relay reachable", False, True,
+        problem,
+        "set GELATO_ENABLED=0 and fund the wallet with ETH on Arbitrum One so "
+        "trades pay their own gas (a trade costs cents)",
     )
 
 
@@ -450,8 +481,8 @@ def _check_funding(engine: Any, w3: Optional[Any]) -> Check:
         f"{detail} — short by {shortfall_wei / 1e18:.6f} ETH, so every "
         f"broadcast would be rejected for insufficient funds and scored as a "
         f"lost trade",
-        f"send at least {required_wei / 1e18:.6f} ETH to {addr} (Arbitrum One), "
-        f"or set GELATO_ENABLED=1 to trade gasless",
+        f"send at least {required_wei / 1e18:.6f} ETH to {addr} (Arbitrum One) "
+        f"(the gasless GELATO route is unavailable — see the gelato_relay check)",
     )
 
 
@@ -635,6 +666,7 @@ def assess_readiness(
         _check_chain_support,
         _check_rpc,
         _check_signing_key,
+        _check_gelato_relay,
         _check_receiver,
         _check_funding,
         _check_live_exec,

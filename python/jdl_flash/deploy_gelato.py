@@ -59,6 +59,16 @@ def main():
     # rehearsal into a sponsored mainnet deploy billed to the Gelato 1Balance.
     if not guard.require_clean_config():
         sys.exit(1)
+    # Before showing a plan or asking for confirmation: if the relay host does
+    # not even resolve, nothing can be sent, and the failure after confirming
+    # would wrongly blame the sponsor key / 1Balance funding.
+    problem = gr.relay_problem()
+    if problem:
+        print(f"✗ Gasless deploy unavailable: {problem}.")
+        print("  Nothing was sent and nothing was billed.")
+        print("  To deploy anyway: send ~0.0001 ETH on Arbitrum One to the owner wallet")
+        print(f"  ({owner}) and run `jdl deploy receiver` — it pays the gas itself.")
+        sys.exit(1)
 
     art = json.load(open(ARTIFACT))
     bytecode = art["bytecode"]
@@ -110,7 +120,9 @@ def main():
     print(f"    NexusFlashReceiver at: {predicted}\n")
     print("Next steps:")
     print(f"  1. Add to ~/jdl/.env:   FLASH_CONTRACT_ADDRESS={predicted}")
-    print("  2. Set:                 GELATO_ENABLED=1  and  LIVE_MODE=1")
+    # LIVE_EXECUTION, not its alias LIVE_MODE: the engine reads LIVE_EXECUTION
+    # first, and ~/jdl/.env ships LIVE_EXECUTION=0, which would win over LIVE_MODE=1.
+    print("  2. Set:                 GELATO_ENABLED=1  and  LIVE_EXECUTION=1")
     print("  3. Run `flashloan` → [1]. Trades are gasless too (Gelato paid from profit).")
 
 

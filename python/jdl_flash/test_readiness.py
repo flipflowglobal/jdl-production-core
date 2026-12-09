@@ -94,6 +94,7 @@ def make_engine(**overrides):
         WALLET="0x000000000000000000000000000000000000dEaD",
         CONTRACT="",
         GELATO_ENABLED=False,
+        gelato_relay_problem=lambda: None,   # relay reachable: tests never touch DNS
         LIVE_EXEC=False,
         MIN_GAS_ETH=0.05,
         MIN_PROFIT_USD=2.5,
@@ -314,6 +315,26 @@ def main() -> int:
     r = assess_readiness(e)
     check(r.ready, "gasless + funded-free + deployed + consented is READY",
           f"blockers={blocked_on(r)}")
+
+    print("\n  ── Gasless mode needs a relay that exists ──")
+    e = ready_engine()
+    e.PRIV_KEY = ""
+    e.GELATO_ENABLED = True
+    e.W3.eth._balances = {}
+    e.gelato_relay_problem = lambda: "api.gelato.digital does not resolve"
+    r = assess_readiness(e)
+    check(not r.ready and "gelato_relay" in blocked_on(r),
+          "a dead relay blocks gasless mode even though funding is waived",
+          f"blockers={blocked_on(r)}")
+    check("does not resolve" in r.check("gelato_relay").detail,
+          "the reason is the relay, not the key or the balance")
+    check("GELATO_ENABLED=0" in r.check("gelato_relay").remedy,
+          "the remedy is to trade on the direct route")
+    e = ready_engine()
+    e.gelato_relay_problem = lambda: (_ for _ in ()).throw(AssertionError("probed"))
+    r = assess_readiness(e)
+    check(r.ready and r.check("gelato_relay").ok and not r.check("gelato_relay").blocking,
+          "with GELATO_ENABLED off the relay is never probed and never blocks")
 
     print("\n  ── No key material in any output path ──")
     secret_key = "0x" + "ab" * 32

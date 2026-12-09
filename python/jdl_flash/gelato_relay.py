@@ -16,9 +16,20 @@ Everything here is transcribed 1:1 from the official @gelatonetwork/relay-sdk
   • status GET {url}/tasks/status/{taskId}
 
 No Gelato SDK / Node dependency — pure `requests` + `eth_account`.
+
+Service status (checked December 2026): this legacy relay API is gone. The
+gelato.digital domain no longer resolves anywhere — its authoritative name
+servers refuse queries (Google and Cloudflare DNS both fail) — and the older
+relay.gelato.network host serves a certificate that expired in April 2025.
+Gelato now sells an ERC-4337 paymaster/bundler (gelato.cloud) instead, which is
+a different interface. `relay_problem()` reports this up front, so callers stop
+before signing anything instead of failing later with an error that blames the
+sponsor key or 1Balance funding.
 """
 import logging
-from typing import Optional, Tuple
+import socket
+from typing import Callable, Optional, Tuple
+from urllib.parse import urlparse
 
 GELATO_URL             = "https://api.gelato.digital"
 GELATO_RELAY_ERC2771   = "0xb539068872230f20456CF38EC52EF2f91AF4AE49"
@@ -99,6 +110,23 @@ def read_user_nonce(eth_call, user: str) -> int:
     h = raw.hex() if hasattr(raw, "hex") else str(raw)
     h = h.replace("0x", "")
     return int(h, 16) if h else 0
+
+
+def relay_problem(resolve: Callable = socket.getaddrinfo) -> Optional[str]:
+    """None if the relay host resolves; otherwise why the relay cannot be used.
+
+    A DNS answer is all this checks — enough to tell "the service is gone" from
+    "the request was rejected", which the HTTP calls below cannot: they return
+    None for both. `resolve` is injectable so tests never touch the network."""
+    host = urlparse(GELATO_URL).hostname or GELATO_URL
+    try:
+        resolve(host, 443)
+        return None
+    except OSError as e:
+        return (f"{host} does not resolve ({e}). Gelato's legacy relay API appears to "
+                f"be shut down (Gelato now offers an ERC-4337 paymaster instead), so "
+                f"nothing can be relayed through it — this is not a sponsor-key or "
+                f"1Balance problem")
 
 
 def submit(chain_id: int, target: str, data_hex: str, user: str, priv_key: str,
