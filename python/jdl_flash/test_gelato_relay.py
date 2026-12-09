@@ -86,6 +86,25 @@ def main():
         "t", poll_fn=scripted(("Unknown", None)), sleep_fn=sleeper, max_polls=3)
     check(got == gr.STATE_TIMEOUT, "an unreachable status endpoint ends as a timeout, not a revert")
 
+    # ── relay_problem: tell "the service is gone" from "the request failed" ──
+    asked = []
+
+    def resolves(host, port):
+        asked.append((host, port))
+        return [("addr",)]
+
+    def nxdomain(host, port):
+        raise OSError(7, "No address associated with hostname")
+
+    check(gr.relay_problem(resolve=resolves) is None, "a resolving relay host is no problem")
+    check(asked == [("api.gelato.digital", 443)],
+          "it looks up the host the relay requests are sent to")
+    problem = gr.relay_problem(resolve=nxdomain)
+    check(problem is not None and "api.gelato.digital does not resolve" in problem,
+          "an unresolvable host is reported by name")
+    check(problem is not None and "not a sponsor-key or 1Balance problem" in problem,
+          "and is not blamed on the key or the balance")
+
     print(f"\nResults: {passed}/{passed + failed} passed")
     return 0 if failed == 0 else 1
 

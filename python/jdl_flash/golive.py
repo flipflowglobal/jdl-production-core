@@ -435,7 +435,8 @@ def step_mainnet(state: dict, opts) -> None:
         eth = w3.eth.get_balance(owner)
         if eth == 0:
             say(f"Fund {owner} with ETH on Arbitrum One: the deploy costs well under 0.001 ETH,")
-            say("and the DIRECT route needs MIN_GAS_ETH (default 0.05) to trade — or set GELATO_ENABLED=1.")
+            say("and the DIRECT route needs MIN_GAS_ETH (default 0.05) to trade. (The gasless")
+            say("GELATO route is unavailable: Gelato retired its legacy relay — see README_FLASH.md.)")
             raise StepWaiting("waiting for ETH on Arbitrum One — re-run `jdl golive` once it arrives")
         say("deploying your receiver on Arbitrum One (`jdl deploy receiver`) …")
         receiver = deploy_receiver(ARBITRUM_ONE)
