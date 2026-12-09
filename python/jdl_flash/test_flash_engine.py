@@ -424,12 +424,229 @@ def test_real_data_policy():
     init_db()
     check("init_db purges the old simulator's 'sepolia_testnet' rows", _row_count('sepolia_testnet') == 0)
 
-    # Maximise-revenue sizing returns a real positive loan (or the safe default).
-    d = FlashDaemon()
-    loan = d._optimal_loan()
-    check('optimal loan is a positive float', isinstance(loan, float) and loan > 0, f'${loan:,.0f}')
-    check('optimal loan within [REAL_LOAN_USD, MAX_LOAN_USD]',
-          REAL_LOAN_USD <= loan <= MAX_LOAN_USD or loan == REAL_LOAN_USD)
+
+
+# ── Realised profit (receipt-based revenue) ──────────────────────────────────
+_OWNER_KEY = '0x' + '11' * 32
+_RECEIVER  = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
+_GELATO_COLLECTOR = '0x3AC05161b76a35c1c28dC99Aa01BEd7B24cEA3bf'
+_AAVE_ATOKEN = '0x724dc807b04555b71ed48a6896b6F41593b8C637'
+
+
+def _topic_addr(a: str) -> str:
+    return '0x' + '0' * 24 + a.lower()[2:]
+
+
+def _transfer(token: str, frm: str, to: str, amount: int) -> dict:
+    return {'address': token,
+            'topics': [_engine._TRANSFER_TOPIC, _topic_addr(frm), _topic_addr(to)],
+            'data': '0x' + format(amount, '064x')}
+
+
+def _owner() -> str:
+    from eth_account import Account
+    return Account.from_key(_OWNER_KEY).address
+
+
+def test_realized_outcome():
+    """Revenue is what the receipt shows reached the owner, not the quote."""
+    section('Realised Profit From the Receipt')
+    owner = _owner()
+    logs = [
+        _transfer(USDC_NATIVE, _RECEIVER, _AAVE_ATOKEN, 10_005_000_000),  # Aave repayment
+        _transfer(USDC_NATIVE, _RECEIVER, _GELATO_COLLECTOR, 400_000),    # relay fee
+        _transfer(WETH_ARB_T, _RECEIVER, owner, 10 ** 18),                # other token
+        _transfer(USDC_NATIVE, _RECEIVER, owner, 3_210_000),              # the sweep
+    ]
+    rcpt = {'status': 1, 'logs': logs, 'gasUsed': 400_000, 'effectiveGasPrice': 10_000_000}
+
+    out = _engine.realized_outcome(rcpt, USDC_NATIVE, _RECEIVER, owner, 'DIRECT', 3000.0)
+    check('DIRECT: profit is the USDC sweep to the owner only',
+          out is not None and abs(out[0] - 3.21) < 1e-9, str(out))
+    check('DIRECT: gas is gasUsed * effectiveGasPrice at the ETH price',
+          out is not None and abs(out[1] - 400_000 * 10_000_000 / 1e18 * 3000.0) < 1e-12, str(out))
+
+    out = _engine.realized_outcome(rcpt, USDC_NATIVE, _RECEIVER, owner, 'GELATO', 3000.0)
+    check('GELATO: the owner spent no ETH, the relay fee is not in the sweep',
+          out == (3.21, 0.0), str(out))
+
+    out = _engine.realized_outcome(rcpt, USDC_NATIVE, _RECEIVER, owner, 'DIRECT', 0.0)
+    check('no ETH price: profit realised, gas left to the caller', out == (3.21, None), str(out))
+
+    out = _engine.realized_outcome(dict(rcpt, logs=logs[:3]), USDC_NATIVE, _RECEIVER, owner, 'GELATO', 3000.0)
+    check('nothing swept: realised profit is zero, not the projection', out == (0.0, 0.0), str(out))
+
+    check('a reverted receipt is not realised',
+          _engine.realized_outcome(dict(rcpt, status=0), USDC_NATIVE, _RECEIVER, owner,
+                                   'DIRECT', 3000.0) is None)
+    check('an asset with no 1:1 USD value is not realised',
+          _engine.realized_outcome(rcpt, WETH_ARB_T, _RECEIVER, owner, 'DIRECT', 3000.0) is None)
+    check('no receipt is not realised',
+          _engine.realized_outcome(None, USDC_NATIVE, _RECEIVER, owner, 'DIRECT', 3000.0) is None)
+
+    # HexBytes-style (bytes) topics and data, as web3 returns them.
+    blog = {'address': USDC_NATIVE,
+            'topics': [bytes.fromhex(t[2:]) for t in logs[3]['topics']],
+            'data': bytes.fromhex(logs[3]['data'][2:])}
+    out = _engine.realized_outcome({'status': 1, 'logs': [blog]}, USDC_NATIVE, _RECEIVER,
+                                   owner, 'GELATO', 0.0)
+    check('bytes topics/data (web3 HexBytes) decode the same', out == (3.21, 0.0), str(out))
+
+
+async def test_live_cycle_records_realized_profit():
+    """A confirmed trade with a readable receipt is ledgered at what it made."""
+    section('Live Cycle Records Realised Profit')
+    init_db()
+    keys = ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', 'PRIV_KEY',
+            '_receipt_status', '_fetch_receipt')
+    saved = {k: getattr(_engine, k) for k in keys}
+    tx = '0x' + 'a1' * 32
+    try:
+        _engine.CONTRACT = _RECEIVER
+        _engine.PRIV_KEY = _OWNER_KEY
+        _engine.LIVE_EXEC = True
+        _engine.WEB3_OK = True
+        _engine.GELATO_ENABLED = False
+        _engine._receipt_status = lambda tx_hash, timeout=180: 1
+        _engine._fetch_receipt = lambda tx_hash, timeout=180: {
+            'status': 1, 'gasUsed': 400_000, 'effectiveGasPrice': 10_000_000,
+            'logs': [_transfer(USDC_NATIVE, _RECEIVER, _owner(), 2_000_000)]}
+        d = FlashDaemon()
+        d.feed = _Feed(); d.risk = _Risk()
+        d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge())
+        d.nexus.send = lambda opp: tx
+        await d.cycle_run(verbose=False)
+        row = db_query('SELECT profit_usd, gas_cost_usd, net_usd, realized, projected_usd '
+                       'FROM executions WHERE tx_hash = ?', (tx,))
+        # _Feed has no ETH price, so the realised gas falls back to its estimate.
+        check('profit is the $2.00 actually swept, not the $7.25 quoted',
+              bool(row) and abs(row[0][0] - 2.0) < 1e-9, str(row))
+        check('net = realised profit - gas', bool(row) and abs(row[0][2] - (2.0 - 0.06)) < 1e-9, str(row))
+        check('the row is flagged realised', bool(row) and row[0][3] == 1, str(row))
+        check('the quote-time figure is kept alongside', bool(row) and abs(row[0][4] - 7.25) < 1e-9, str(row))
+
+        # Receipt unreadable: the projection is recorded, flagged as one.
+        tx2 = '0x' + 'a2' * 32
+        _engine._fetch_receipt = lambda tx_hash, timeout=180: None
+        d.nexus.send = lambda opp: tx2
+        await d.cycle_run(verbose=False)
+        row = db_query('SELECT profit_usd, realized FROM executions WHERE tx_hash = ?', (tx2,))
+        check('unreadable receipt: projection recorded, realized=0',
+              bool(row) and abs(row[0][0] - 7.25) < 1e-9 and row[0][1] == 0, str(row))
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+        purge_execution_rows(_SUITE_DB.db_path, [tx, '0x' + 'a2' * 32])
+
+
+def test_init_db_migrates_old_ledger():
+    """A ledger from before realised accounting gains the new columns, keeping its rows."""
+    section('Ledger Migration')
+    import sqlite3
+    old_path = _SUITE_DB.data_dir / 'old_ledger.db'
+    con = sqlite3.connect(old_path)
+    con.execute('CREATE TABLE executions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, strategy TEXT, '
+                'gas_method TEXT, asset TEXT, loan_usd REAL, profit_usd REAL, gas_cost_usd REAL, '
+                'net_usd REAL, tx_hash TEXT, success INTEGER DEFAULT 1)')
+    con.execute("INSERT INTO executions(ts,strategy,net_usd,tx_hash,success) VALUES(1,'old',1.5,'0xold',1)")
+    con.commit(); con.close()
+    saved = _engine.DB_PATH
+    try:
+        _engine.DB_PATH = old_path
+        init_db()
+        init_db()   # idempotent
+        con = sqlite3.connect(old_path)
+        cols = {r[1] for r in con.execute('PRAGMA table_info(executions)')}
+        rows = con.execute('SELECT tx_hash, realized FROM executions').fetchall()
+        con.close()
+        check('realized and projected_usd columns added', {'realized', 'projected_usd'} <= cols, str(cols))
+        check('existing rows kept, marked not realised', rows == [('0xold', 0)], str(rows))
+        check('history() reads the migrated ledger', len(RevenueTracker.history(5)) == 1)
+    finally:
+        _engine.DB_PATH = saved
+
+
+class _ConcaveQuoter:
+    """A two-pool round trip with real-shaped (concave) price impact.
+
+    Pool `fee` turns x USDC into WETH as y = R*x/(L+x) (constant product,
+    so output is concave in input). The 3000 pool overpays for WETH, so
+    selling into it is profitable; buying from the 10000 pool costs more,
+    which makes 500->3000 the single best pair."""
+    def __init__(self):
+        self.calls = 0
+        self.price = {100: 3000.0, 500: 3000.0, 3000: 3000.0, 10000: 3010.0}
+    def ready(self): return True
+    def quote(self, ti, to, amt, fee):
+        self.calls += 1
+        L = 5_000_000 * 10**6          # $5M USDC depth per pool
+        p = self.price[fee]
+        if ti == USDC_NATIVE:          # USDC -> WETH at 1/p, with impact
+            x = amt
+            return int((L / p * 1e12) * x / (L + x))
+        x_usdc = amt / 1e12 * (3040.0 if fee == 3000 else 3000.0)   # 3000 pool overpays
+        return int(L * x_usdc / (L + x_usdc))
+
+
+async def test_loan_sizing():
+    """Each fee pair is sized; losing pairs cost one probe; the best size is found."""
+    section('Loan Sizing (best_sized)')
+    rqs = _engine.RealQuoteScanner(_Feed())
+    q = _ConcaveQuoter()
+    rqs.quoter = q
+    found = rqs.best_sized(100.0, 500_000.0)
+    check('a size is found', found is not None)
+    size, best = found
+    check('the profitable pair (500->3000) is chosen', best[1:3] == (500, 3000), str(best[1:3]))
+
+    # Brute-force the true optimum on a fine grid for comparison.
+    def net(s):
+        leg = rqs.roundtrip(s, 500, 3000)
+        return leg[0]
+    grid = [100.0 + i * 500.0 for i in range(1000)]
+    true_best = max(net(s) for s in grid)
+    check('found profit is within 0.5% of the true optimum',
+          best[0] >= true_best * 0.995, f'{best[0]/1e6:.2f} vs {true_best/1e6:.2f}')
+    check('optimum lies strictly inside the range (not pinned to an end)',
+          100.0 < size < 500_000.0, f'${size:,.0f}')
+
+    # A market with no edge at all: one probe per pair, nothing else.
+    q2 = _ConcaveQuoter()
+    q2.price[3000] = 3000.0
+    def no_edge(ti, to, amt, fee, _q=q2):
+        _q.calls += 1
+        L = 5_000_000 * 10**6
+        if ti == USDC_NATIVE:
+            return int((L / 3000.0 * 1e12) * amt / (L + amt))
+        x = amt / 1e12 * 3000.0
+        return int(L * x / (L + x))
+    q2.quote = no_edge
+    rqs.quoter = q2
+    found = rqs.best_sized(100.0, 500_000.0)
+    check('no edge: best result is a loss', found is not None and found[1][0] < 0, str(found))
+    check('no edge: exactly one quote pair per fee pair (16 calls)',
+          q2.calls == 2 * len(_engine.RealQuoteScanner.PAIRS), f'{q2.calls} calls')
+
+    # The daemon uses the sized scan when MAXIMISE_REVENUE is on.
+    saved = _engine.MAXIMISE_REVENUE
+    seen = []
+    try:
+        _engine.MAXIMISE_REVENUE = True
+        d = FlashDaemon()
+        d.feed = _Feed()
+        d.rqs = types.SimpleNamespace(ready=lambda: True,
+                                      scan_sized=lambda hi: seen.append(('sized', hi)),
+                                      scan=lambda loan: seen.append(('fixed', loan)))
+        await d.cycle_run(verbose=False)
+        check('MAXIMISE_REVENUE=1 sizes up to MAX_LOAN_USD',
+              seen == [('sized', MAX_LOAN_USD)], str(seen))
+        _engine.MAXIMISE_REVENUE = False
+        seen.clear()
+        await d.cycle_run(verbose=False)
+        check('MAXIMISE_REVENUE=0 uses the fixed REAL_LOAN_USD',
+              seen == [('fixed', REAL_LOAN_USD)], str(seen))
+    finally:
+        _engine.MAXIMISE_REVENUE = saved
 
 
 def test_database_isolation():
@@ -491,8 +708,12 @@ async def run_all_tests(verbose: bool = True):
     test_revenue_tracker()
     test_advanced_integration()
     test_real_data_policy()
+    test_realized_outcome()
+    test_init_db_migrates_old_ledger()
+    await test_loan_sizing()
     await test_daemon_cycle()
     await test_live_cycle_records_real_route()
+    await test_live_cycle_records_realized_profit()
     await test_sepolia_scanning_is_explicit()
 
     # Post-run guarantee: the engine was still isolated when the last test
