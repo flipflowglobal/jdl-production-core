@@ -523,15 +523,67 @@ def aave_premium(amount: int, premium_bps: int) -> int:
     return (amount * premium_bps + 5_000) // 10_000
 
 
+def loop_curve(graph: CurrencyGraph, cycle: Cycle) -> Optional[Tuple[float, float]]:
+    """The loop's in-range output as one curve: out(x) = a*x / (1 + c*x).
+
+    Inside its active tick range a Uniswap V3 pool trades exactly like a
+    constant-product pool with virtual reserves X = L/sqrtP (token0) and
+    Y = L*sqrtP (token1), sqrtP = sqrtPriceX96 / 2^96 — the same SqrtPriceMath
+    swap_out_in_tick evaluates. One hop with input reserve R_in, output reserve
+    R_out and fee factor g maps x -> R_out*g*x / (R_in + g*x), and composing such
+    maps keeps that shape, normalised to b = 1:
+
+        c <- c + g*a / R_in        a <- a * g * R_out / R_in
+
+    a is the product of the hops' fee-adjusted spot rates (= marginal_gain).
+    Returns None when a pool is missing or has no liquidity."""
+    a, c = 1.0, 0.0
+    for leg in cycle:
+        pool = graph.pools.get(leg.pool.lower())
+        if pool is None or pool.liquidity <= 0 or pool.sqrt_price_x96 <= 0:
+            return None
+        sp = pool.sqrt_price_x96 / Q96
+        x_res, y_res = pool.liquidity / sp, pool.liquidity * sp
+        r_in, r_out = (x_res, y_res) if leg.token_in.lower() == pool.token0.lower() else (y_res, x_res)
+        g = (1_000_000 - pool.fee) / 1_000_000
+        c += g * a / r_in
+        a *= g * r_out / r_in
+    return a, c
+
+
+def optimal_size_closed_form(a: float, c: float, premium_bps: int) -> float:
+    """Loan size maximising a*x/(1+c*x) - x*(1+p), p = premium_bps/1e4.
+
+    d/dx = a/(1+c*x)^2 - (1+p) = 0  ->  x* = (sqrt(a/(1+p)) - 1) / c.
+    0 when the loop does not beat the premium at the margin (a <= 1+p)."""
+    k = 1.0 + premium_bps / 10_000
+    if a <= k or c <= 0:
+        return 0.0
+    return (math.sqrt(a / k) - 1.0) / c
+
+
 def best_size(graph: CurrencyGraph, cycle: Cycle, lo: int, hi: int, iterations: int = 40) -> Tuple[int, int]:
-    """Loan size in [lo, hi] maximising estimated net (out - loan - premium),
-    by golden-section search on the in-tick estimate (net is concave in size
-    within a tick range). No RPC. Returns (size, estimated net)."""
+    """Loan size in [lo, hi] maximising estimated net (out - loan - premium) on
+    the in-range model, and that net (exact integer SqrtPriceMath). No RPC.
+
+    The optimum is the closed form of loop_curve (exact within the tick range),
+    clamped to [lo, hi]; the net there is then evaluated with the same integer
+    math the pools use. Golden-section search remains only as a fallback for a
+    curve that cannot be formed."""
     if hi < lo or lo <= 0:
         return 0, 0
 
     def net(x: int) -> int:
         return estimate_out(graph, cycle, x) - x - aave_premium(x, graph.premium_bps)
+
+    curve = loop_curve(graph, cycle)
+    if curve is not None:
+        x_star = optimal_size_closed_form(curve[0], curve[1], graph.premium_bps)
+        x = int(min(max(x_star, float(lo)), float(hi)))
+        # The integer floors and Aave's rounding move the optimum by at most a
+        # unit or so; check the neighbours rather than trust the float.
+        best_net, best_x = max((net(v), v) for v in {x, max(lo, x - 1), min(hi, x + 1), lo})
+        return best_x, best_net
 
     a, b = float(lo), float(hi)
     phi = (math.sqrt(5) - 1) / 2

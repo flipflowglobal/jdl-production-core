@@ -188,6 +188,12 @@ class FxPatternBook:
                 bonus += self.regime_bonus_bps
         return min(bonus, self.max_bonus_bps)
 
+    def max_basis_z(self) -> Optional[float]:
+        """The largest latest basis z-score across pairs (None before any)."""
+        zs = [s.zscore() for s in self.basis.values()]
+        zs = [z for z in zs if z is not None]
+        return max(zs) if zs else None
+
     def signals(self, graph) -> List[PairSignal]:
         """Every observed pair, widest basis first — for the dashboard."""
         rows = []
@@ -201,6 +207,49 @@ class FxPatternBook:
                 peg_bps=p.latest if p else None))
         rows.sort(key=lambda r: -(r.basis_bps if r.basis_bps is not None else -1))
         return rows
+
+
+class ScanIntensity:
+    """Self-exciting scan cadence: a Hawkes intensity with no baseline.
+
+        lambda(t) = sum_i jump * 2^(-(t - t_i) / half_life_s)
+        interval(t) = max(fast_sec, base_sec / (1 + lambda(t)))
+
+    Arbitrage dislocations cluster: a large trade that knocks one pool out of
+    line is often followed by more, and the gap survives a few blocks at most.
+    A fixed 15 s cycle sees a quiet market and a busy one the same way. Each
+    event (a loop worth quoting, an edge, a basis jump far outside its history)
+    raises the intensity; the cycle shortens towards fast_sec while it is high
+    and relaxes back to base_sec as it decays, so extra RPC calls are spent only
+    while the market is moving. The idea is market_intelligence.HawkesProcess
+    (flipflowglobal/darcel) with the parameters fixed rather than fitted: there
+    is no event history to fit them to on a fresh device.
+    """
+
+    def __init__(self, base_sec: float, fast_sec: float, jump: float = 4.0,
+                 half_life_s: float = 60.0, clock=None):
+        import time as _time
+        self.base_sec = float(base_sec)
+        self.fast_sec = min(float(fast_sec), self.base_sec)
+        self.jump = float(jump)
+        self.half_life_s = float(half_life_s)
+        self.clock = clock or _time.time
+        self._events: deque = deque(maxlen=256)
+
+    def record_event(self, t: Optional[float] = None) -> None:
+        self._events.append(self.clock() if t is None else float(t))
+
+    def intensity(self, t: Optional[float] = None) -> float:
+        now = self.clock() if t is None else float(t)
+        while self._events and now - self._events[0] > 20 * self.half_life_s:
+            self._events.popleft()            # < jump * 1e-6 left: forget it
+        return sum(self.jump * 2.0 ** (-(now - ti) / self.half_life_s) for ti in self._events if ti <= now)
+
+    def interval(self, t: Optional[float] = None) -> float:
+        return max(self.fast_sec, self.base_sec / (1.0 + self.intensity(t)))
+
+    def hot(self, t: Optional[float] = None) -> bool:
+        return self.interval(t) < self.base_sec * 0.75
 
 
 class RouteLearner:

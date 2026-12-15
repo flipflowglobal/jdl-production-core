@@ -416,6 +416,40 @@ async def test_currency_loops_in_cycle():
             setattr(_engine, k, v)
         purge_execution_rows(_SUITE_DB.db_path, [tx])
 
+    # The cadence: a moving market shortens the cycle; a quiet one does not.
+    quiet = fx.FxReport()
+    d = FlashDaemon()
+    d.feed = _Feed(); d.risk = _Risk()
+    d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: None)
+    d.fx = types.SimpleNamespace(report=quiet, summary=lambda: 'fx: test', patterns=None)
+    d._fx_opportunity = lambda: None
+    await d.cycle_run(verbose=False)
+    check('a quiet cycle leaves the scan at CYCLE_SEC', d.next_interval() == float(_engine.CYCLE_SEC))
+    d.fx = types.SimpleNamespace(report=fx.FxReport(verified=2), summary=lambda: 'fx: test', patterns=None)
+    await d.cycle_run(verbose=False)
+    check('a loop worth quoting makes the next cycle come sooner',
+          d.next_interval() < _engine.CYCLE_SEC / 2, f'{d.next_interval():.2f}s')
+
+    slept = []
+    d = FlashDaemon()
+    d.feed = _Feed(); d.risk = _Risk()
+    d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: None)
+    d.fx = types.SimpleNamespace(report=fx.FxReport(verified=1), summary=lambda: 'fx: test', patterns=None)
+    d._fx_opportunity = lambda: None
+    real_sleep = _engine.asyncio.sleep
+
+    async def fake_sleep(sec):
+        slept.append(sec)
+        if len(slept) >= 2:
+            d.stop()
+    try:
+        _engine.asyncio.sleep = fake_sleep
+        await d.start(interval=30, verbose=False)
+    finally:
+        _engine.asyncio.sleep = real_sleep
+    check('the daemon sleeps for the cadence, not a fixed interval',
+          len(slept) == 2 and all(s < 30 for s in slept) and slept[1] <= slept[0], str(slept))
+
 
 async def test_sepolia_scanning_is_explicit():
     """On Arbitrum Sepolia the scan routes have no code: say so, every cycle.

@@ -15,7 +15,7 @@ from fractions import Fraction
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from jdl_flash import fx_engine as fx  # noqa: E402
-from jdl_flash.fx_patterns import FxPatternBook, RollingSeries, RouteLearner  # noqa: E402
+from jdl_flash.fx_patterns import FxPatternBook, RollingSeries, RouteLearner, ScanIntensity  # noqa: E402
 
 USDC = fx.USDC
 USDT = "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"
@@ -139,6 +139,22 @@ def main():
     spike.basis[key].add(41, 50.0)
     bonus = spike.dislocation_bps(g, cycle)
     check(0 < bonus <= 10.0, "an unusually wide basis earns a bonus, capped at max_bonus_bps", bonus)
+
+    # ── self-exciting scan cadence ───────────────────────────────────────────
+    now = [1000.0]
+    cad = ScanIntensity(base_sec=15, fast_sec=2, jump=4.0, half_life_s=60.0, clock=lambda: now[0])
+    check(cad.interval() == 15 and not cad.hot(), "a quiet market scans at the base interval")
+    cad.record_event()
+    check(abs(cad.interval() - 3.0) < 1e-9 and cad.hot(), "one event: base / (1 + jump) = 3s", cad.interval())
+    now[0] += 60
+    check(abs(cad.intensity() - 2.0) < 1e-9, "the intensity halves every half-life", cad.intensity())
+    for _ in range(5):
+        cad.record_event()
+    check(cad.interval() == 2.0, "a burst of events floors the interval at fast_sec", cad.interval())
+    now[0] += 3600
+    check(cad.interval() > 14.9 and not cad.hot() and len(cad._events) == 0,
+          "an hour later it is back to the base interval and the events are forgotten")
+    check(ScanIntensity(base_sec=1, fast_sec=2).fast_sec == 1, "fast_sec never exceeds base_sec")
 
     # ── the route learner ────────────────────────────────────────────────────
     lr = RouteLearner(alpha=0.5, explore_bps=2.0)

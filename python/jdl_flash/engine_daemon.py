@@ -33,7 +33,8 @@ def describe() -> list:
     return [
         f"chain {e.CHAIN_ID} · route {e.execution_route()} · {mode}",
         f"loan {f'sized up to ${e.MAX_LOAN_USD:,.0f}' if e.MAXIMISE_REVENUE else f'${e.REAL_LOAN_USD:,.0f}'}"
-        f" · profit floor ${e.MIN_PROFIT_USD:.2f} · cycle {e.CYCLE_SEC}s · db {e.DB_PATH}",
+        f" · profit floor ${e.MIN_PROFIT_USD:.2f} · cycle {e.CYCLE_SEC}s (down to {e.FAST_CYCLE_SEC:g}s "
+        f"while the market moves) · db {e.DB_PATH}",
         f"currency loops {fx}",
     ]
 

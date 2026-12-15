@@ -90,8 +90,11 @@ Each cycle (`fx_engine.py`, `fx_patterns.py`):
    spot product is an upper bound on what the loop can return at any size. In an
    efficient market this discards everything; the log shows how far the closest loop
    is, in bps.
-4. Sizes each survivor with Uniswap's exact in-range swap math. Within a tick range it
-   equals QuoterV2: on mainnet, 63 of 64 pool directions agreed to under 1 bp.
+4. Sizes each survivor exactly. Within a tick range a Uniswap V3 pool trades like a
+   constant-product pool with virtual reserves L/√P and L·√P, so the whole loop is one
+   curve, out(x) = a·x / (1 + c·x). Its best loan size is closed-form:
+   x* = (√(a / (1+p)) − 1) / c, with p Aave's premium. The in-range math equals
+   QuoterV2: on mainnet, 63 of 64 pool directions agreed to under 1 bp.
 5. Ranks survivors with signals built for currency markets:
    - **Basis:** the spread between pools quoting the same pair, and its z-score
      against its own history.
@@ -114,6 +117,14 @@ then goes through the same simulation, risk gate and receipt check as every othe
 The last swap carries the floor loan + premium + `MIN_PROFIT_USD`, and the receiver
 reverts below it. Menu `[f]` shows the live graph, the closest loops and the pair
 signals.
+
+**Cadence.** Dislocations cluster: one large trade knocks a pool out of line, more
+often follow, and the gap lasts a few blocks at most. The cycle therefore adapts.
+Each event raises a self-exciting (Hawkes) intensity that halves every 60 s. An
+event is an edge, a loop worth quoting, or a pair's basis jumping more than 3σ
+above its own history. While the intensity is high the cycle shortens from
+`CYCLE_SEC` towards `FAST_CYCLE_SEC`, so extra RPC calls are spent only while the
+market is moving. The log says when it speeds up and when it relaxes.
 
 What it does **not** do: there is no simulated data on any network, no profit that
 was not confirmed on-chain, and no balance accumulating in the contract. In an
@@ -218,6 +229,8 @@ seen anywhere else is compromised: create a new one and move the funds.
 | `FX_VERIFY_PER_CYCLE` | `3` | Loops quoted with QuoterV2 per cycle (only ones that beat the premium at spot) |
 | `FX_MIN_LOAN_USD` | `100` | Smallest size a loop is quoted at; the largest is `REAL_LOAN_USD` (or `MAX_LOAN_USD` with `MAXIMISE_REVENUE=1`) |
 | `FX_EXTRA_TOKENS` | — | Extra currencies beyond Aave's reserves (comma-separated addresses) |
+| `CYCLE_SEC` | `15` | Seconds between scan cycles while the market is quiet |
+| `FAST_CYCLE_SEC` | `2` | Shortest cycle while dislocations are appearing (see section 1) |
 
 `jdl integrate` shows which values are still missing; `jdl status` lists any
 malformed value (a malformed value disables live execution until fixed).

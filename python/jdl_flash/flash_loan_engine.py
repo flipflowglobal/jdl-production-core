@@ -241,7 +241,9 @@ def _mask_rpc_url(url: str) -> str:
 
 MIN_PROFIT_USD   = env_float('MIN_PROFIT_USD', default=0.50, minimum=0.0)
 MAX_LOAN_USD     = env_float('MAX_LOAN_USD', default=500_000.0, minimum=0.0)
-CYCLE_SEC        = 15
+# Seconds between scan cycles while the market is quiet; FAST_CYCLE_SEC (below)
+# is the floor the cycle shortens to while dislocations are appearing.
+CYCLE_SEC        = env_int('CYCLE_SEC', default=15, minimum=1, maximum=600)
 
 # Live execution gate: when off, the engine builds real calldata but never broadcasts.
 LIVE_EXEC = env_bool('LIVE_EXECUTION', 'LIVE_EXEC', 'LIVE_MODE', default=False)
@@ -375,6 +377,10 @@ FX_VERIFY_PER_CYCLE = env_int('FX_VERIFY_PER_CYCLE', default=3, minimum=1, maxim
 FX_MIN_LOAN_USD     = env_float('FX_MIN_LOAN_USD', default=100.0, minimum=1.0)
 FX_REDISCOVER_SEC   = env_float('FX_REDISCOVER_SEC', default=3600.0, minimum=60.0)
 _FX_EXTRA_RAW       = [t.strip() for t in _env('FX_EXTRA_TOKENS', default='').split(',') if t.strip()]
+# Self-exciting cadence (fx_patterns.ScanIntensity): each dislocation event — a
+# loop worth quoting, an edge, a basis jump far outside its history — shortens
+# the cycle towards FAST_CYCLE_SEC; it relaxes back to CYCLE_SEC within minutes.
+FAST_CYCLE_SEC      = env_float('FAST_CYCLE_SEC', default=2.0, minimum=0.5, maximum=600.0)
 FX_EXTRA_TOKENS     = [t for t in _FX_EXTRA_RAW
                        if t.startswith('0x') and len(t) == 42 and all(ch in '0123456789abcdefABCDEF' for ch in t[2:])]
 
@@ -1782,6 +1788,31 @@ class FlashDaemon:
         self.blocked = 0
         self._announced = False     # pools line printed once, on the first live cycle
         self.fx      = self._build_fx() if FX_ENABLED else None
+        self.cadence = self._build_cadence(CYCLE_SEC)
+
+    @staticmethod
+    def _build_cadence(base_sec: float):
+        try:
+            from jdl_flash.fx_patterns import ScanIntensity
+        except Exception as ex:                    # pragma: no cover - module ships with the engine
+            logging.warning(f'cadence: fixed interval — {ex}')
+            return None
+        return ScanIntensity(base_sec=base_sec, fast_sec=min(FAST_CYCLE_SEC, base_sec))
+
+    def _dislocation_event(self, opp, fx_report) -> bool:
+        """Did this cycle see the market move? An edge from either scanner, a
+        currency loop worth spending a quote on, or a pair whose basis just
+        jumped more than 3 sigma outside its own history."""
+        if opp is not None:
+            return True
+        if fx_report is not None and (fx_report.verified or fx_report.edge is not None):
+            return True
+        book = getattr(self.fx, 'patterns', None) if self.fx is not None else None
+        z = book.max_basis_z() if book is not None else None
+        return z is not None and z > 3.0
+
+    def next_interval(self) -> float:
+        return self.cadence.interval() if self.cadence is not None else float(CYCLE_SEC)
 
     # ── currency loops (fx_engine) ──────────────────────────────────────────
     def _fx_eth_call(self, to: str, data: bytes) -> bytes:
@@ -1874,6 +1905,15 @@ class FlashDaemon:
                 r = self.fx.report
                 if verbose and (self.cycle == 1 or self.cycle % 20 == 0 or r.verified or r.note):
                     print(f"  {C.DIM}[{ts}]       {self.fx.summary()}{C.RESET}")
+            if self.cadence is not None:
+                was_hot = self.cadence.hot()
+                if self._dislocation_event(opp, self.fx.report if self.fx is not None else None):
+                    self.cadence.record_event()
+                if verbose and self.cadence.hot() != was_hot:
+                    print(f"  {C.DIM}[{ts}]       cadence: "
+                          + (f"market moving — scanning every {self.cadence.interval():.1f}s"
+                             if self.cadence.hot() else f"quiet again — every {self.cadence.base_sec:g}s")
+                          + C.RESET)
         elif IS_TESTNET:
             # Not a connection fault, so no reconnect: there is nothing on Sepolia
             # for these routes to quote. Said every cycle rather than once, so a
@@ -2009,6 +2049,7 @@ class FlashDaemon:
 
     async def start(self, interval: int = CYCLE_SEC, verbose: bool = True):
         self.running = True
+        self.cadence = self._build_cadence(interval)   # the operator's interval is the quiet-market base
         while self.running:
             try:
                 await self.cycle_run(verbose)
@@ -2017,7 +2058,7 @@ class FlashDaemon:
             except Exception as e:
                 logging.error(f'daemon: {e}\n{traceback.format_exc()}')
                 self.errors += 1
-            await asyncio.sleep(interval)
+            await asyncio.sleep(self.next_interval())
 
     def stop(self):
         self.running = False

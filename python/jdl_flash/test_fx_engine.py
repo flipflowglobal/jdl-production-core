@@ -218,6 +218,40 @@ def main():
     check(fx.aave_premium(10_000 * 10**6, 5) == 5 * 10**6 and fx.aave_premium(1, 5) == 0
           and fx.aave_premium(1000, 5) == 1, "Aave premium rounds half up like PercentageMath")
 
+    # ── exact optimal size: the loop as one curve a*x/(1+c*x) ───────────────
+    cg = fx.discover(market(usdt_rate=Fraction(1004, 1000)).eth_call)
+    loops3 = fx.find_cycles(cg, 3)
+    worst_excess, worst_gain = 0.0, 0.0
+    for lp in loops3:
+        a_, c_ = fx.loop_curve(cg, lp)
+        worst_gain = max(worst_gain, abs(a_ - fx.marginal_gain(cg, lp)) / a_)
+        for amount in (10**6, 10**8, 10**10):
+            exact = fx.estimate_out(cg, lp, amount)
+            curve = a_ * amount / (1 + c_ * amount)
+            # each hop floors to a whole base unit; allow 3 units per hop + float noise
+            worst_excess = max(worst_excess, abs(curve - exact) - 3 * len(lp) - 1e-9 * exact)
+    check(worst_gain < 1e-12, "the curve's slope at zero is the loop's marginal gain", worst_gain)
+    check(worst_excess <= 0, "a*x/(1+c*x) reproduces the integer pool math through every hop (to rounding)",
+          worst_excess)
+
+    profitable = [lp for lp in loops3 if fx.marginal_gain(cg, lp) > 1 + cg.premium_bps / 1e4]
+    ok_opt, detail = bool(profitable), ""
+    for lp in profitable:
+        lo, hi = 10**6, 10**12
+        x, best = fx.best_size(cg, lp, lo, hi)
+        grid = [int(lo * (hi / lo) ** (i / 400)) for i in range(401)]
+        net = lambda v: fx.estimate_out(cg, lp, v) - v - fx.aave_premium(v, cg.premium_bps)  # noqa: E731
+        brute = max(net(v) for v in grid)
+        if best < brute or best < max(net(x - 1000), net(x + 1000)) - 2:   # 2 units: integer floors
+            ok_opt, detail = False, f"{cg.label(lp)}: closed form {best} at {x}, grid {brute}"
+    check(ok_opt, "the closed-form size beats a 400-point grid and its own neighbours", detail)
+    unprofitable = [lp for lp in loops3 if fx.marginal_gain(cg, lp) <= 1 + cg.premium_bps / 1e4]
+    a_, c_ = fx.loop_curve(cg, unprofitable[0])
+    check(fx.optimal_size_closed_form(a_, c_, cg.premium_bps) == 0.0,
+          "a loop that does not beat the premium has optimal size 0")
+    x, _ = fx.best_size(cg, profitable[0], 5 * 10**6, 6 * 10**6)
+    check(5 * 10**6 <= x <= 6 * 10**6, "the size is clamped to [min loan, max loan]")
+
     # ── discovery ───────────────────────────────────────────────────────────
     g = fx.discover(c.eth_call, min_depth_usd=10_000)
     syms = {cur.symbol for cur in g.currencies.values()}
