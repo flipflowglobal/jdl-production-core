@@ -37,8 +37,11 @@ Each cycle the engine:
    on-chain from each exchange's factory (`python/jdl_flash/venues.py`). The scan
    costs two quotes per pool: a sell pool's best partner is simply the buy pool
    that returns the most WETH.
-2. Nets out Aave V3's **0.05%** flash-loan premium and keeps the best pool pair.
-3. Stops unless that projected profit is at least `MIN_PROFIT_USD`.
+2. Searches **currency loops** USDC → X → … → USDC through every currency with a deep
+   Uniswap V3 pool (below), and quotes the best few.
+3. Nets out Aave V3's flash-loan premium (0.05%; the currency loops read it live),
+   keeps the route that nets the most after gas, and stops unless its profit is at
+   least `MIN_PROFIT_USD`.
 4. Passes the risk gate (kill switch, circuit breaker, daily loss cap, loan ceiling).
 5. Simulates the transaction with `eth_call`; a route that would revert is dropped,
    with no gas spent.
@@ -50,12 +53,67 @@ Trading on SushiSwap, PancakeSwap and Camelot pools needs a receiver with direct
 pool swaps (swap step protocol 3, `supportsPoolSwaps()`); receivers deployed
 before it can only reach Uniswap V3 pools through the router. The engine checks
 the configured receiver and, for an older one, scans Uniswap pools only and says
-so — redeploy (`jdl deploy receiver`) to trade every pool.
+so — redeploy (`jdl deploy receiver`) to trade every pool. Currency-loop legs are
+always Uniswap V3 pools: swapped directly where the receiver can, through the
+router otherwise, so they work on either.
 
-On-chain, the receiver borrows USDC from Aave (`flashLoanSimple`), runs both swaps,
-and reverts the **whole transaction** if the result does not cover loan + premium —
-so a bad route can cost gas, never principal. If it succeeds, Aave is repaid and
-the entire profit is swept to the owner wallet in the same transaction.
+On-chain, the receiver borrows USDC from Aave (`flashLoanSimple`), runs every swap of
+the route, and reverts the **whole transaction** if the result does not cover loan +
+premium — so a bad route can cost gas, never principal. If it succeeds, Aave is
+repaid and the entire profit is swept to the owner wallet in the same transaction.
+
+### Currency loops
+
+The currency set is Aave V3's live reserve list on Arbitrum One. Every Uniswap V3 pool
+between those currencies is found through the factory. Each currency is priced in USD
+along its deepest route, and a pool takes part only if it holds `FX_MIN_POOL_USD`
+(default $10,000) in total.
+
+Thin pools matter because they quote stale prices. Through one, a one-unit quote
+prices wstETH at $0.23, against about $1,700 through WETH. A loop through such a pool
+looks hugely profitable and can never fill. The minimum is on the pool's *total*
+value, not its thinner side: a pool that a large trade pushed to one side is nearly
+empty on one side, and it is exactly where an arbitrage lives.
+
+In December 2026 that left 14 currencies and about 50 pools: USDC, USDC.e, USDT0,
+DAI, GHO, WETH, WBTC, tBTC, ARB, LINK, AAVE, wstETH, rETH and weETH. The euro
+stablecoin EURS is an Aave reserve, but it has no deep pool on Arbitrum, so a EUR/USD
+loop cannot fill at size.
+
+Each cycle (`fx_engine.py`, `fx_patterns.py`):
+
+1. Reads every pool's `slot0` and liquidity, plus Aave's lendable USDC, in one
+   Multicall3 call.
+2. Computes every simple loop from USDC of 2 to `FX_MAX_HOPS` swaps, each pool used once.
+3. Discards any loop whose spot rates, after pool fees, don't beat Aave's premium. This
+   costs no quote. A Uniswap V3 trade only ever moves the price against itself, so the
+   spot product is an upper bound on what the loop can return at any size. In an
+   efficient market this discards everything; the log shows how far the closest loop
+   is, in bps.
+4. Sizes each survivor with Uniswap's exact in-range swap math. Within a tick range it
+   equals QuoterV2: on mainnet, 63 of 64 pool directions agreed to under 1 bp.
+5. Ranks survivors with signals built for currency markets:
+   - **Basis:** the spread between pools quoting the same pair, and its z-score
+     against its own history.
+   - **Peg:** stablecoin peg deviation.
+   - **Half-life:** how fast a dislocation reverts, fitted as an AR(1) /
+     Ornstein-Uhlenbeck process. An edge that reverts before a transaction can
+     land is discounted by 2^(−latency / half-life).
+   - **Regime:** whether the pair just shifted regime.
+   - **Learned error:** each loop's estimate error, learned from real quotes, plus a
+     UCB bonus so loops that were never quoted still get tried.
+6. Quotes the top `FX_VERIFY_PER_CYCLE` leg by leg with QuoterV2, at size. Only
+   loops whose estimated profit after gas could reach the floor are quoted. A loop
+   that beats the premium by a few bps at spot but can only fill cents is reported,
+   not quoted.
+
+A loop becomes a trade only if that real quote, minus Aave's premium and the gas for
+that many swaps, clears `MIN_PROFIT_USD`. Pattern signals only decide which
+candidates get quoted first; they never create, size or approve a trade. The trade
+then goes through the same simulation, risk gate and receipt check as every other.
+The last swap carries the floor loan + premium + `MIN_PROFIT_USD`, and the receiver
+reverts below it. Menu `[f]` shows the live graph, the closest loops and the pair
+signals.
 
 What it does **not** do: there is no simulated data on any network, no profit that
 was not confirmed on-chain, and no balance accumulating in the contract. In an
@@ -154,6 +212,12 @@ seen anywhere else is compromised: create a new one and move the funds.
 | `MIN_GAS_ETH` | `0.05` | DIRECT route: wallet ETH floor checked before signing |
 | `GELATO_ENABLED` | `0` | `1` = gasless route (Gelato pays gas from profit) |
 | `MAX_DAILY_LOSS_USD` | `25` | Halt for the UTC day once realised P&L is this far down |
+| `FX_ENABLED` | `1` | Search currency loops each cycle (section 1) |
+| `FX_MAX_HOPS` | `3` | Longest currency loop, in swaps (2–4) |
+| `FX_MIN_POOL_USD` | `10000` | A pool takes part only if it holds this many USD in total |
+| `FX_VERIFY_PER_CYCLE` | `3` | Loops quoted with QuoterV2 per cycle (only ones that beat the premium at spot) |
+| `FX_MIN_LOAN_USD` | `100` | Smallest size a loop is quoted at; the largest is `REAL_LOAN_USD` (or `MAX_LOAN_USD` with `MAXIMISE_REVENUE=1`) |
+| `FX_EXTRA_TOKENS` | — | Extra currencies beyond Aave's reserves (comma-separated addresses) |
 
 `jdl integrate` shows which values are still missing; `jdl status` lists any
 malformed value (a malformed value disables live execution until fixed).
@@ -224,6 +288,7 @@ jdl start flashloan          # interactive dashboard (same as: jdl run, flashloa
 | `[c]` | Test the on-chain connection |
 | `[x]` | Build the exact `initiateFlashLoan` calldata for the live best route (not sent) |
 | `[q]` `[o]` `[t]` | Real quote scan · optimal loan sizing · triangular 3-hop scan |
+| `[f]` | Currency loops — live currency graph, closest loops, pair basis/peg, verified edges |
 | `[v]` | Analytics over a live price series |
 | `[s]` | Swarm scan (parallel workers) |
 | `[r]` | Stuck-funds check on the receiver |
@@ -392,6 +457,8 @@ jdl-production-core/
 │       ├── cli.py                  # the `jdl` command
 │       ├── golive.py               # `jdl golive`: the go-live steps, resumable
 │       ├── engine_daemon.py        # the headless loop `jdl supervisor` runs
+│       ├── fx_engine.py            # currency loops: live graph, bound, sizing, QuoterV2 verification
+│       ├── fx_patterns.py          # currency pattern signals that rank which loops are quoted
 │       ├── risk_limits.py          # pre-trade risk gate
 │       ├── wallet.py               # `jdl wallet`
 │       ├── deploy_receiver.py, deploy_gelato.py, deploy_mock_router.py

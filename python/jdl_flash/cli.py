@@ -28,6 +28,8 @@ from types import ModuleType
 # test` and CI should never drift out of sync with each other.
 _PACKAGED_TESTS = [
     "test_flash_engine.py",
+    "test_fx_engine.py",
+    "test_fx_patterns.py",
     "test_swarm_runtime.py",
     "test_bot_swarm.py",
     "test_wallet_lanes.py",
