@@ -1417,21 +1417,25 @@ def build_swap_steps(opp: 'Opportunity') -> list:
         leg(opp.sell_pool, opp.sell_fee, opp.token_inter, opp.asset,       floor_out),
     ]
 
+def _encode_steps_param(steps: list) -> bytes:
+    """The `bytes params` argument both entry points take — abi.encode(SwapStep[])
+    as a length-prefixed, 32-byte padded dynamic `bytes` value. Hand-rolled (pure
+    python) so it works under web3 5's eth-abi 2.x on Python 3.11+."""
+    def _enc_step(st):
+        p, pool, ti, to, fee, mo, ci, co, bp = st
+        return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
+                _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
+    enc_steps = _abi_w_uint(0x20) + _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
+    return _abi_w_uint(len(enc_steps)) + enc_steps + b'\x00' * ((-len(enc_steps)) % 32)
+
+
 def build_initiate_calldata(opp: 'Opportunity') -> Optional[str]:
-    """ABI-encode NexusFlashReceiver.initiateFlashLoan(asset, amount, abi.encode(steps)).
-    Hand-rolled (pure python) so it works under web3 5's eth-abi 2.x on Python 3.11+."""
+    """ABI-encode NexusFlashReceiver.initiateFlashLoan(asset, amount, abi.encode(steps))."""
     if not WEB3_OK:
         return None
     try:
-        amount = _loan_base(opp)
-        steps  = build_swap_steps(opp)
-        def _enc_step(st):
-            p, pool, ti, to, fee, mo, ci, co, bp = st
-            return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
-                    _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
-        enc_steps = _abi_w_uint(0x20) + _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
-        enc_bytes = _abi_w_uint(len(enc_steps)) + enc_steps + b'\x00' * ((-len(enc_steps)) % 32)
-        args = _abi_w_addr(opp.asset) + _abi_w_uint(amount) + _abi_w_uint(0x60) + enc_bytes
+        enc_bytes = _encode_steps_param(build_swap_steps(opp))
+        args = _abi_w_addr(opp.asset) + _abi_w_uint(_loan_base(opp)) + _abi_w_uint(0x60) + enc_bytes
         return '0x' + (_INIT_SELECTOR + args).hex()
     except Exception as e:
         logging.warning(f'calldata: {e}')
@@ -1445,15 +1449,8 @@ def build_initiate_relay_calldata(opp: 'Opportunity', max_fee: int) -> Optional[
     if not WEB3_OK:
         return None
     try:
-        amount = _loan_base(opp)
-        steps  = build_swap_steps(opp)
-        def _enc_step(st):
-            p, pool, ti, to, fee, mo, ci, co, bp = st
-            return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
-                    _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
-        enc_steps = _abi_w_uint(0x20) + _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
-        enc_bytes = _abi_w_uint(len(enc_steps)) + enc_steps + b'\x00' * ((-len(enc_steps)) % 32)
-        args = (_abi_w_addr(opp.asset) + _abi_w_uint(amount) + _abi_w_uint(0x80)
+        enc_bytes = _encode_steps_param(build_swap_steps(opp))
+        args = (_abi_w_addr(opp.asset) + _abi_w_uint(_loan_base(opp)) + _abi_w_uint(0x80)
                 + _abi_w_uint(int(max_fee)) + enc_bytes)
         return '0x' + (_RELAY_SELECTOR + args).hex()
     except Exception as e:

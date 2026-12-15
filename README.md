@@ -41,6 +41,9 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │   python/jdl_flash/  —  Termux engine (package)    │
 │   flash_loan_engine.py  · terminal UI, scan/exec   │
 │   config.py      · typed, validating env readers   │
+│   venues.py      · USDC/WETH pools on 4 exchanges  │
+│   fx_engine.py   · currency loops USDC→…→USDC      │
+│   fx_patterns.py · basis/peg/half-life, cadence    │
 │   risk_limits.py · pre-trade risk governor         │
 │   + advanced toolkit (real quotes only):           │
 │     advanced_math · pattern_recognition            │

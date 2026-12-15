@@ -27,7 +27,6 @@ import asyncio
 import contextlib
 import io
 import sys
-import os
 import time
 import types
 from pathlib import Path
@@ -331,6 +330,14 @@ async def test_currency_loops_in_cycle():
     check('only the last step carries the floor: loan + premium + MIN_PROFIT_USD',
           [s[5] for s in steps] == [0, 0, amount + premium + min_profit], str([s[5] for s in steps]))
 
+    leg_pools = ('0x' + 'a1' * 20, '0x' + 'b2' * 20, '0x' + 'c3' * 20)
+    dsteps = _engine.build_swap_steps(dataclasses.replace(opp, pools=leg_pools))
+    check('with pool addresses every loop leg swaps its pool directly (protocol 3)',
+          [s[0] for s in dsteps] == [3, 3, 3] and [s[1].lower() for s in dsteps] == list(leg_pools)
+          and [s[5] for s in dsteps] == [0, 0, amount + premium + min_profit])
+    check('a pool list that does not match the legs is never encoded',
+          _engine.build_initiate_calldata(dataclasses.replace(opp, pools=leg_pools[:2])) is None)
+
     data = _engine.build_initiate_calldata(opp)
     ok = data is not None and data[:10] == '0xe95437aa'
     if ok:
@@ -378,6 +385,21 @@ async def test_currency_loops_in_cycle():
               floor <= e.leg_outs[-1], f'floor {floor} vs quoted {e.leg_outs[-1]}')
         row = db_query("SELECT details FROM opportunities WHERE type = 'FX_CYCLE' ORDER BY found_at DESC LIMIT 1")
         check('the opportunity is logged with its route', bool(row) and 'leg_outs' in row[0][0])
+        check('with no receiver configured the legs go through the router (protocol 0)',
+              fx_opp.pools == () and all(s[0] == 0 for s in _engine.build_swap_steps(fx_opp)))
+        saved_c = (_engine.CONTRACT, _engine.contract_supports_pool_swaps)
+        try:
+            _engine.CONTRACT = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
+            for supports, proto in ((True, 3), (False, 0)):
+                _engine.contract_supports_pool_swaps = lambda w3, c, s=supports: s
+                o = d._fx_opportunity()
+                steps_o = _engine.build_swap_steps(o) if o is not None else []
+                expect_pools = tuple(leg.pool for leg in d.fx.report.edge.cycle) if supports else ()
+                check(f'a receiver {"with" if supports else "without"} direct pool swaps gets protocol {proto} legs',
+                      o is not None and o.pools == expect_pools and all(s[0] == proto for s in steps_o),
+                      str([s[0] for s in steps_o]))
+        finally:
+            _engine.CONTRACT, _engine.contract_supports_pool_swaps = saved_c
 
     # The cycle trades whichever route nets more after gas, and ledgers it.
     saved = {k: getattr(_engine, k) for k in ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', '_receipt_status')}
@@ -830,7 +852,7 @@ async def run_all_tests(verbose: bool = True):
     total   = _pass + _fail
     pct     = _pass/max(total,1)*100
 
-    print(f"")
+    print()
     print(f"  {C.CYAN}{'─'*50}{C.RESET}")
     print(f"  {C.BOLD}Results: {C.BGREEN}{_pass}/{total}{C.RESET} passed  "
           f"({pct:.0f}%)  {C.DIM}{elapsed:.2f}s{C.RESET}")

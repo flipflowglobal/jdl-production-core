@@ -498,8 +498,9 @@ def _check_live_exec(engine: Any) -> Check:
         "live_exec", "Live execution enabled", False, True,
         "LIVE_EXECUTION is off — calldata is built but never broadcast "
         "(this is the safe default)",
-        "after `jdl ready` reports READY with your own funded wallet and "
-        "deployed receiver, set LIVE_EXECUTION=1 to trade",
+        "once every other check here passes (your own funded wallet and deployed "
+        "receiver) and a dry run looks right, set LIVE_EXECUTION=1 to trade — "
+        "`jdl ready` then reports READY",
     )
 
 
