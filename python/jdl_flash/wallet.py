@@ -196,7 +196,7 @@ def report(result: NewWallet) -> List[str]:
         ]
     lines += [
         "",
-        "  Next: fund this address with ETH on the chain in CHAIN_ID (Sepolia: a faucet),",
+        "  Next: fund this address with ETH on the chain in CHAIN_ID (Sepolia: `jdl collect sepolia`),",
         "  then `jdl deploy receiver` and `jdl ready`.",
     ]
     return lines

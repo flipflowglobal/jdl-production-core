@@ -11,7 +11,8 @@ implements the exact selector the receiver calls, backed by owner-seeded
 constant-product pools.
 
 What it does:
-  * Seeds two pools from the wallet's own Aave-faucet USDC/WETH: the 0.05% pool
+  * Seeds two pools from the wallet's own test USDC/WETH (`jdl collect sepolia`
+    puts them there): the 0.05% pool
     priced at Aave's live oracle price, the 0.30% pool MOCK_SPREAD_BPS richer
     (default 10%), equal WETH depth in each. Before signing it confirms the
     planned pools leave a profitable test loan after both pool fees and Aave's
@@ -200,7 +201,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     eth_bal = e._balance(w3, acct.address)
     print(f"Balance    : {eth_bal / 1e18:.6f} ETH")
     if eth_bal == 0:
-        return _fail("Wallet has 0 Sepolia ETH for gas. Get some from an Arbitrum Sepolia faucet.")
+        return _fail("Wallet has 0 Sepolia ETH for gas. `jdl collect sepolia` shows where to get it.")
 
     router, err = _existing_router(w3, acct.address)
     if err:
@@ -219,8 +220,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         buy, sell, (buy_existing, sell_existing), note = _plan(w3, router, usdc_bal, weth_bal)
     except ValueError as ex:
-        return _fail(f"{ex}\n  Claim test USDC and WETH from the Aave faucet ({sepolia.FAUCET_URL}) "
-                     "with this wallet, then re-run.")
+        return _fail(f"{ex}\n  Put test USDC and WETH in this wallet with `jdl collect sepolia`, then re-run.")
     if buy is None and sell is None:
         print(f"\n✓ Both pools are already seeded on {router}.")
         print(f"    fee {sepolia.BUY_FEE}:  {_usdc(buy_existing[0])} / {_weth(buy_existing[1])}")
@@ -232,7 +232,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     need_weth = (buy.weth if buy else 0) + (sell.weth if sell else 0)
     if usdc_bal < need_usdc or weth_bal < need_weth:
         return _fail(f"Plan needs {_usdc(need_usdc)} + {_weth(need_weth)}; wallet has {_usdc(usdc_bal)} + "
-                     f"{_weth(weth_bal)}. Claim more at {sepolia.FAUCET_URL} or lower the MOCK_SEED_* values.")
+                     f"{_weth(weth_bal)}. Collect more with `jdl collect sepolia` (COLLECT_USDC sets how "
+                     "much) or lower the MOCK_SEED_* values.")
 
     # The resulting pools must leave a profitable test loan, or seeding is pointless.
     final_buy = (buy_existing[0] + buy.usdc, buy_existing[1] + buy.weth) if buy else buy_existing

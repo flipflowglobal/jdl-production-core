@@ -239,8 +239,18 @@ malformed value (a malformed value disables live execution until fixed).
 ## 5. Rehearse on Arbitrum Sepolia
 
 Run a real flash loan on the testnet before risking anything — full walkthrough in
-[`docs/SEPOLIA_DRYRUN.md`](docs/SEPOLIA_DRYRUN.md). In short, with `CHAIN_ID=421614`
-and a wallet holding Sepolia ETH, USDC and WETH:
+[`docs/SEPOLIA_DRYRUN.md`](docs/SEPOLIA_DRYRUN.md). One command funds the wallet and
+runs it:
+
+```bash
+jdl collect sepolia --test
+```
+
+`jdl collect sepolia` puts the test ETH, USDC and WETH in the wallet. It wraps WETH
+from your ETH, and bridges Ethereum Sepolia ETH through Arbitrum's Inbox. It can
+borrow the USDC from Aave's Sepolia market, or point you at Circle's faucet. For the
+rest it lists the faucets and waits until the funds arrive. `--test` then runs the
+steps below, the same as `jdl golive --from sepolia --stop-after sepolia`:
 
 ```bash
 jdl deploy mock-router     # Sepolia has no router with the receiver's exactInputSingle ABI; seeds a test one

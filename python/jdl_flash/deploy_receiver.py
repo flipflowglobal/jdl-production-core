@@ -98,7 +98,7 @@ def main() -> int:
     print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, PUBLIC_ARB_RPC, e._mask_rpc_url))
     print(f"Balance    : {balance / 1e18:.6f} ETH")
     if balance == 0:
-        where = "Arbitrum Sepolia ETH from a faucet" if is_sepolia else "a little Arbitrum One ETH"
+        where = "Arbitrum Sepolia ETH (`jdl collect sepolia`)" if is_sepolia else "a little Arbitrum One ETH"
         return _fail(f"Wallet has 0 ETH. Fund it with {where} for gas, then re-run.")
 
     if is_sepolia:

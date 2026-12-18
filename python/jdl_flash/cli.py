@@ -53,6 +53,7 @@ _PACKAGED_TESTS = [
     "test_sepolia.py",
     "test_wallet.py",
     "test_golive.py",
+    "test_sepolia_collect.py",
     "test_cli.py",
     # The database-guard suite. Listed so `jdl test` (and therefore CI, which
     # runs exactly this list) actually executes it: it was missing here, which
@@ -161,6 +162,15 @@ def cmd_golive(argv) -> int:
     from jdl_flash import golive
 
     return golive.main(list(argv) if isinstance(argv, (list, tuple)) else [])
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    """`jdl collect sepolia` — put the test ETH, USDC and WETH the Sepolia
+    rehearsal spends into the wallet (wrap, borrow, bridge, or faucets + wait),
+    then optionally run the rehearsal. See jdl_flash/sepolia_collect.py."""
+    from jdl_flash import sepolia_collect
+
+    return sepolia_collect.main(list(args.options))
 
 
 def cmd_testnet_flash(_args: argparse.Namespace) -> int:
@@ -534,6 +544,16 @@ def build_parser() -> argparse.ArgumentParser:
         "testnet-flash",
         help="Arbitrum Sepolia: broadcast one real flash loan through your receiver and verify it",
     ).set_defaults(func=cmd_testnet_flash)
+
+    p_collect = sub.add_parser(
+        "collect",
+        help="plain-English: 'jdl collect sepolia' puts test ETH, USDC and WETH in your wallet, "
+             "then can run the Sepolia system test (`jdl collect sepolia --help`)",
+    )
+    p_collect.add_argument("target", choices=["sepolia"])
+    p_collect.add_argument("options", nargs=argparse.REMAINDER,
+                           help="--borrow, --wait MINUTES, --no-bridge, --test")
+    p_collect.set_defaults(func=cmd_collect)
 
     sub.add_parser("status", help="one-shot snapshot: daemon liveness, execution count, revenue").set_defaults(
         func=cmd_status
