@@ -25,8 +25,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from jdl_flash import readiness as R
 from jdl_flash.readiness import (
-    Check,
-    ReadinessReport,
     ReadinessVerdict,
     assess_readiness,
     render_json,

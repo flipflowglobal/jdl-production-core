@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional
 
 __all__ = ["BotSwarm"]

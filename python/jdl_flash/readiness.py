@@ -498,8 +498,9 @@ def _check_live_exec(engine: Any) -> Check:
         "live_exec", "Live execution enabled", False, True,
         "LIVE_EXECUTION is off — calldata is built but never broadcast "
         "(this is the safe default)",
-        "after `jdl ready` reports READY with your own funded wallet and "
-        "deployed receiver, set LIVE_EXECUTION=1 to trade",
+        "once every other check here passes (your own funded wallet and deployed "
+        "receiver) and a dry run looks right, set LIVE_EXECUTION=1 to trade — "
+        "`jdl ready` then reports READY",
     )
 
 
@@ -556,10 +557,12 @@ def _check_scan_routes(engine: Any) -> Check:
     """
     chain_id = int(getattr(engine, "CHAIN_ID", 0))
     if chain_id == 42161:
-        return Check(
-            "scan_routes", "Live scan routes on this chain", True, True,
-            "Arbitrum One: Uniswap V3 QuoterV2 across 8 fee-tier pairs, live quotes only",
-        )
+        detail = "Arbitrum One: Uniswap V3 QuoterV2 across 8 fee-tier pairs, live quotes only"
+        if getattr(engine, "FX_ENABLED", False):
+            detail += (f"; currency loops ≤{getattr(engine, 'FX_MAX_HOPS', 3)} hops through every "
+                       f"currency with pools ≥ ${float(getattr(engine, 'FX_MIN_POOL_USD', 0)):,.0f}, "
+                       f"QuoterV2-verified before execution")
+        return Check("scan_routes", "Live scan routes on this chain", True, True, detail)
     if chain_id == 421614:
         return Check(
             "scan_routes", "Live scan routes on this chain", False, True,

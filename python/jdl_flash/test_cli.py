@@ -7,6 +7,8 @@ right args, without touching the network or spawning real subprocesses.
 
 Run: cd python && python3 jdl_flash/test_cli.py
 """
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -127,6 +129,25 @@ def main():
               "cmd_testnet_flash runs the Sepolia flash-loan test and returns its exit code")
     finally:
         ttf.main = real_flash_main
+
+    args = parser.parse_args(["collect", "sepolia", "--borrow", "--wait", "5"])
+    check(args.func is cli.cmd_collect and args.target == "sepolia" and args.options == ["--borrow", "--wait", "5"],
+          "'collect sepolia --borrow --wait 5' routes to cmd_collect with its options intact")
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            parser.parse_args(["collect", "mainnet"])
+        check(False, "'collect' only knows sepolia")
+    except SystemExit:
+        check(True, "'collect' only knows sepolia")
+    import jdl_flash.sepolia_collect as sc
+    real_collect_main, seen = sc.main, []
+    try:
+        sc.main = lambda argv=None: seen.append(argv) or 3
+        rc = cli.cmd_collect(SimpleNamespace(options=["--test"]))
+        check(seen == [["--test"]] and rc == 3,
+              "cmd_collect forwards its options to sepolia_collect.main and returns its exit code")
+    finally:
+        sc.main = real_collect_main
 
     import jdl_flash.deploy_mock_router as dmr
     real_mock_main, seen = dmr.main, []
