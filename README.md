@@ -41,6 +41,9 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │   python/jdl_flash/  —  Termux engine (package)    │
 │   flash_loan_engine.py  · terminal UI, scan/exec   │
 │   config.py      · typed, validating env readers   │
+│   venues.py      · USDC/WETH pools on 4 exchanges  │
+│   fx_engine.py   · currency loops USDC→…→USDC      │
+│   fx_patterns.py · basis/peg/half-life, cadence    │
 │   risk_limits.py · pre-trade risk governor         │
 │   + advanced toolkit (real quotes only):           │
 │     advanced_math · pattern_recognition            │
@@ -156,8 +159,9 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl wallet new` | Create the owner key on this device; prints only the address (`--replace` backs up first) |
 | `jdl wallet address` | Show the address of the key in `~/jdl/.env` |
 | `jdl deploy receiver` | Deploy `NexusFlashReceiver.sol` (wallet pays gas) |
-| `jdl deploy gelato` | Deploy it gaslessly via Gelato 1Balance |
+| `jdl deploy gelato` | Deploy it gaslessly via Gelato 1Balance — currently unavailable: Gelato retired the relay it uses ([note](README_FLASH.md#gelato-status)) |
 | `jdl deploy mock-router [--withdraw]` | Arbitrum Sepolia: deploy/seed (or drain) the test swap router |
+| `jdl collect sepolia [--borrow] [--test]` | Put test ETH, USDC and WETH in your wallet (wraps, bridges from Ethereum Sepolia, borrows, or points at faucets and waits); `--test` then runs the Sepolia system test |
 | `jdl testnet-flash` | Arbitrum Sepolia: one real flash loan through your receiver, verified on-chain |
 | `jdl ready` | Go-live checklist — every precondition for live trading, with what's missing |
 | `jdl golive [status\|stop] [--from STEP] [--dry-run-hours H]` | Every go-live step in order, check → fix → re-check, resumable (`scripts/golive.sh` = `jdl update` + this) |

@@ -23,8 +23,8 @@ from jdl_flash import flash_loan_engine as e
 from jdl_flash import gelato_relay as gr
 
 # Constructor args default to Arbitrum One, but are env-overridable so the same
-# script deploys to Arbitrum Sepolia (421614) for a testnet dry-run. See the
-# Sepolia runbook (docs/SEPOLIA_DRYRUN.md).
+# script deploys to Arbitrum Sepolia (421614) for a testnet dry-run. (The Gelato
+# relay it depends on is retired — README_FLASH.md#gelato-status.)
 AAVE_V3_POOL   = e._env('RECEIVER_AAVE_POOL',   default="0x794a61358D6845594F94dc1DB02A252b5b4814aD")
 UNI_V3_ROUTER  = e._env('RECEIVER_UNI_ROUTER',  default="0xE592427A0AEce92De3Edee1F18E0157C05861564")
 BALANCER_VAULT = e._env('RECEIVER_BALANCER_VAULT', default="0xBA12222222228d8Ba445958a75a0704d566BF2C8")
@@ -88,12 +88,10 @@ def main():
     print(f"Chain       : {e.CHAIN_ID}  ({_CHAIN_NAMES.get(e.CHAIN_ID, '!! not Arbitrum')})")
     print(f"Factory     : {CREATE2_FACTORY}")
     print(f"Predicted   : {predicted}   ← the deployed address (deterministic)")
-    # Arbitrum Sepolia is permitted as well as Arbitrum One. It was previously
-    # rejected outright, which made the documented dry-run impossible to perform:
-    # docs/SEPOLIA_DRYRUN.md tells operators to run this exact script with
-    # CHAIN_ID=421614, and the RECEIVER_* env overrides exist for no other reason.
-    # Rehearsing a deployment on testnet is precisely the step that should not be
-    # blocked before one that spends real money.
+    # Arbitrum Sepolia is permitted as well as Arbitrum One: the RECEIVER_* env
+    # overrides exist for no other reason than a testnet rehearsal of this deploy,
+    # and rehearsing on testnet is precisely the step that should not be blocked
+    # before one that spends real money.
     if e.CHAIN_ID not in (42161, e.SEPOLIA_CHAIN_ID):
         print(f"✗ CHAIN_ID must be 42161 (Arbitrum One) or {e.SEPOLIA_CHAIN_ID} "
               f"(Arbitrum Sepolia). Fix ~/jdl/.env."); sys.exit(1)

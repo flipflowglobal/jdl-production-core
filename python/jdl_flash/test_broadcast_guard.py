@@ -84,6 +84,18 @@ def main():
     ok, out, prompts = run_confirm(1, "arbitrum-one")
     check(ok is False and prompts == [], "an unsupported chain is refused without prompting")
 
+    # One caller (the bridge deposit) names a chain outside NETWORKS for itself;
+    # that never makes the chain acceptable to anyone else.
+    prompts = []
+    ok = bg.confirm(11155111, ("deposit",), ask=lambda p: prompts.append(p) or "ethereum-sepolia",
+                    say=lambda line: None, networks={11155111: "ethereum-sepolia"})
+    check(ok is True and '"ethereum-sepolia"' in prompts[0], "a caller-named chain confirms with its own name")
+    ok, _, prompts = run_confirm(11155111, "ethereum-sepolia")
+    check(ok is False and prompts == [] and bg.network_slug(11155111) is None,
+          "without that caller's name, Ethereum Sepolia is still refused")
+    check(bg.tx_link(11155111, "0xabc") == "https://sepolia.etherscan.io/tx/0xabc",
+          "Ethereum Sepolia transactions link to its explorer")
+
     ok, out, _ = run_confirm(42161, "arbitrum-one")
     check(ok is True, "mainnet confirms only with 'arbitrum-one'")
     check(any("MAINNET" in line for line in out), "a mainnet broadcast carries an explicit real-funds warning")

@@ -27,7 +27,6 @@ import asyncio
 import contextlib
 import io
 import sys
-import os
 import time
 import types
 from pathlib import Path
@@ -278,7 +277,7 @@ async def test_live_cycle_records_real_route():
             _engine.GELATO_ENABLED = gelato
             d = FlashDaemon()
             d.feed = _Feed(); d.risk = _Risk()
-            d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge())
+            d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge(), scan_sized=lambda hi: _edge())
             d.nexus.send = lambda opp: hashes['DIRECT']
             d.gelato_exec.send = lambda opp: hashes['GELATO']
             await d.cycle_run(verbose=False)
@@ -297,7 +296,7 @@ async def test_live_cycle_records_real_route():
         reverted = '0x' + 'ee' * 32
         d = FlashDaemon()
         d.feed = _Feed(); d.risk = _Risk()
-        d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge())
+        d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge(), scan_sized=lambda hi: _edge())
         d.nexus.send = lambda opp: reverted
         await d.cycle_run(verbose=False)
         check('a reverted broadcast is not recorded as revenue', _row_count(reverted) == 0)
@@ -306,6 +305,180 @@ async def test_live_cycle_records_real_route():
         for k, v in saved.items():
             setattr(_engine, k, v)
         purge_execution_rows(_SUITE_DB.db_path, list(hashes.values()))
+
+
+async def test_currency_loops_in_cycle():
+    """Currency loops (fx_engine) reach the receiver as one swap step per leg,
+    with the profit floor on the last, and the cycle trades the better route."""
+    section('Currency Loops in the Cycle')
+    import dataclasses
+    from fractions import Fraction
+    from jdl_flash import fx_engine as fx
+    from jdl_flash import test_fx_engine as tfx
+    try:
+        from eth_abi import decode as abi_decode
+    except ImportError:
+        from eth_abi import decode_abi as abi_decode
+
+    usdt = tfx.USDT
+    amount, premium, min_profit = 2_500 * 10**6, 1_250_000, 500_000
+    opp = _engine.Opportunity(
+        type='FX_CYCLE', asset=USDC_NATIVE, token_inter=usdt, loan_usd=2_500.0, profit_usd=9.0,
+        buy_fee=100, sell_fee=500, dex_type=0, source='FX_QUOTER',
+        path=(USDC_NATIVE, usdt, WETH_ARB_T, USDC_NATIVE), fees=(100, 500, 500),
+        amount_base=amount, premium_base=premium, min_profit_base=min_profit, route='USDC→USD₮0→WETH→USDC')
+    steps = _engine.build_swap_steps(opp)
+    check('a 3-hop loop becomes three Uniswap V3 steps', len(steps) == 3 and all(s[0] == 0 for s in steps))
+    check('each step hands its token to the next',
+          [s[2].lower() for s in steps] == [t.lower() for t in opp.path[:-1]]
+          and [s[3].lower() for s in steps] == [t.lower() for t in opp.path[1:]]
+          and [s[4] for s in steps] == [100, 500, 500])
+    check('only the last step carries the floor: loan + premium + MIN_PROFIT_USD',
+          [s[5] for s in steps] == [0, 0, amount + premium + min_profit], str([s[5] for s in steps]))
+
+    leg_pools = ('0x' + 'a1' * 20, '0x' + 'b2' * 20, '0x' + 'c3' * 20)
+    dsteps = _engine.build_swap_steps(dataclasses.replace(opp, pools=leg_pools))
+    check('with pool addresses every loop leg swaps its pool directly (protocol 3)',
+          [s[0] for s in dsteps] == [3, 3, 3] and [s[1].lower() for s in dsteps] == list(leg_pools)
+          and [s[5] for s in dsteps] == [0, 0, amount + premium + min_profit])
+    check('a pool list that does not match the legs is never encoded',
+          _engine.build_initiate_calldata(dataclasses.replace(opp, pools=leg_pools[:2])) is None)
+
+    data = _engine.build_initiate_calldata(opp)
+    ok = data is not None and data[:10] == '0xe95437aa'
+    if ok:
+        asset, amt, payload = abi_decode(['address', 'uint256', 'bytes'], bytes.fromhex(data[10:]))
+        (decoded,) = abi_decode([_engine._STEP_TUPLE + '[]'], payload)
+        ok = (asset.lower() == USDC_NATIVE.lower() and amt == amount and len(decoded) == 3
+              and decoded[2][5] == amount + premium + min_profit
+              and [d[2].lower() for d in decoded] == [t.lower() for t in opp.path[:-1]])
+    check('initiateFlashLoan calldata decodes (eth_abi) to the loan and all three legs', ok)
+    relay = _engine.build_initiate_relay_calldata(opp, 300_000)
+    ok = relay is not None and relay[:10] == '0xd55c394c'
+    if ok:
+        asset, amt, payload, max_fee = abi_decode(['address', 'uint256', 'bytes', 'uint256'], bytes.fromhex(relay[10:]))
+        (decoded,) = abi_decode([_engine._STEP_TUPLE + '[]'], payload)
+        ok = amt == amount and max_fee == 300_000 and len(decoded) == 3
+    check('the Gelato relay calldata carries the same loop', ok)
+    open_loop = dataclasses.replace(opp, path=(USDC_NATIVE, usdt, WETH_ARB_T), fees=(100, 500))
+    check('a path that does not return to the borrowed asset is never encoded',
+          _engine.build_initiate_calldata(open_loop) is None)
+    too_long = dataclasses.replace(opp, path=(USDC_NATIVE,) + (usdt, WETH_ARB_T) * 4 + (USDC_NATIVE,),
+                                   fees=(500,) * 9)
+    check('a loop longer than the receiver\'s 8 steps is never encoded',
+          _engine.build_initiate_calldata(too_long) is None)
+    classic = _edge()
+    check('the classic two-leg route still encodes as before',
+          len(_engine.build_swap_steps(classic)) == 2
+          and _engine.build_initiate_calldata(classic) is not None)
+
+    # A real FxScanner on a dislocated market, through the daemon's own path.
+    init_db()
+    chain = tfx.market(usdt_rate=Fraction(1004, 1000))
+    d = FlashDaemon()
+    d.feed = _Feed(); d.risk = _Risk()
+    d.fx = fx.FxScanner(chain.eth_call, base=USDC_NATIVE, max_hops=3, verify_per_cycle=3)
+    fx_opp = d._fx_opportunity()
+    check('the daemon turns a verified loop into an FX_CYCLE opportunity',
+          fx_opp is not None and fx_opp.type == 'FX_CYCLE' and fx_opp.source == 'FX_QUOTER')
+    if fx_opp is not None:
+        e = d.fx.report.edge
+        check('it borrows exactly the quoted size with the quoted premium',
+              fx_opp.amount_base == e.amount_in and fx_opp.premium_base == fx.aave_premium(e.amount_in, 5)
+              and fx_opp.min_profit_base == int(round(_engine.MIN_PROFIT_USD * 1e6)))
+        floor = _engine.build_swap_steps(fx_opp)[-1][5]
+        check('the encoded floor sits below the quoted output, so the trade passes at quote time',
+              floor <= e.leg_outs[-1], f'floor {floor} vs quoted {e.leg_outs[-1]}')
+        row = db_query("SELECT details FROM opportunities WHERE type = 'FX_CYCLE' ORDER BY found_at DESC LIMIT 1")
+        check('the opportunity is logged with its route', bool(row) and 'leg_outs' in row[0][0])
+        check('with no receiver configured the legs go through the router (protocol 0)',
+              fx_opp.pools == () and all(s[0] == 0 for s in _engine.build_swap_steps(fx_opp)))
+        saved_c = (_engine.CONTRACT, _engine.contract_supports_pool_swaps)
+        try:
+            _engine.CONTRACT = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
+            for supports, proto in ((True, 3), (False, 0)):
+                _engine.contract_supports_pool_swaps = lambda w3, c, s=supports: s
+                o = d._fx_opportunity()
+                steps_o = _engine.build_swap_steps(o) if o is not None else []
+                expect_pools = tuple(leg.pool for leg in d.fx.report.edge.cycle) if supports else ()
+                check(f'a receiver {"with" if supports else "without"} direct pool swaps gets protocol {proto} legs',
+                      o is not None and o.pools == expect_pools and all(s[0] == proto for s in steps_o),
+                      str([s[0] for s in steps_o]))
+        finally:
+            _engine.CONTRACT, _engine.contract_supports_pool_swaps = saved_c
+
+    # The cycle trades whichever route nets more after gas, and ledgers it.
+    saved = {k: getattr(_engine, k) for k in
+             ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', '_receipt_status', '_fetch_receipt')}
+    sent = []
+    tx = '0x' + 'f1' * 32
+    try:
+        _engine.CONTRACT = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
+        _engine.LIVE_EXEC, _engine.GELATO_ENABLED, _engine.WEB3_OK = True, False, True
+        _engine._receipt_status = lambda tx_hash, timeout=180: 1
+        _engine._fetch_receipt = lambda tx_hash, timeout=180: None
+        for fx_profit, expect in ((9.0, 'FX_CYCLE'), (5.0, 'UNIV3_FEE_ARB')):
+            d = FlashDaemon()
+            d.feed = _Feed(); d.risk = _Risk()
+            d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge(), scan_sized=lambda hi: _edge())   # $7.25, 2 legs
+            d.fx = types.SimpleNamespace(report=fx.FxReport(), summary=lambda: 'fx: test')
+            d._fx_opportunity = lambda p=fx_profit: dataclasses.replace(opp, profit_usd=p)
+            d.nexus.send = lambda o: (sent.append(o), tx)[1]
+            await d.cycle_run(verbose=False)
+            check(f'{"the loop" if expect == "FX_CYCLE" else "the classic route"} is traded when it nets more '
+                  f'(${fx_profit} vs $7.25)', sent and sent[-1].type == expect, sent[-1].type if sent else None)
+        row = db_query('SELECT strategy FROM executions WHERE tx_hash = ? ORDER BY id', (tx,))
+        check('a confirmed loop is ledgered as FX_CYCLE', bool(row) and row[0][0] == 'FX_CYCLE', str(row))
+
+        def boom():
+            raise RuntimeError('fx exploded')
+        d = FlashDaemon()
+        d.feed = _Feed(); d.risk = _Risk()
+        d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge(), scan_sized=lambda hi: _edge())
+        d.fx = types.SimpleNamespace(report=fx.FxReport(), summary=lambda: 'fx: test')
+        d._fx_opportunity = boom
+        d.nexus.send = lambda o: (sent.append(o), tx)[1]
+        sent.clear()
+        await d.cycle_run(verbose=False)
+        check('a failing currency scan never stops the classic route', sent and sent[-1].type == 'UNIV3_FEE_ARB')
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+        purge_execution_rows(_SUITE_DB.db_path, [tx])
+
+    # The cadence: a moving market shortens the cycle; a quiet one does not.
+    quiet = fx.FxReport()
+    d = FlashDaemon()
+    d.feed = _Feed(); d.risk = _Risk()
+    d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: None, scan_sized=lambda hi: None)
+    d.fx = types.SimpleNamespace(report=quiet, summary=lambda: 'fx: test', patterns=None)
+    d._fx_opportunity = lambda: None
+    await d.cycle_run(verbose=False)
+    check('a quiet cycle leaves the scan at CYCLE_SEC', d.next_interval() == float(_engine.CYCLE_SEC))
+    d.fx = types.SimpleNamespace(report=fx.FxReport(verified=2), summary=lambda: 'fx: test', patterns=None)
+    await d.cycle_run(verbose=False)
+    check('a loop worth quoting makes the next cycle come sooner',
+          d.next_interval() < _engine.CYCLE_SEC / 2, f'{d.next_interval():.2f}s')
+
+    slept = []
+    d = FlashDaemon()
+    d.feed = _Feed(); d.risk = _Risk()
+    d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: None, scan_sized=lambda hi: None)
+    d.fx = types.SimpleNamespace(report=fx.FxReport(verified=1), summary=lambda: 'fx: test', patterns=None)
+    d._fx_opportunity = lambda: None
+    real_sleep = _engine.asyncio.sleep
+
+    async def fake_sleep(sec):
+        slept.append(sec)
+        if len(slept) >= 2:
+            d.stop()
+    try:
+        _engine.asyncio.sleep = fake_sleep
+        await d.start(interval=30, verbose=False)
+    finally:
+        _engine.asyncio.sleep = real_sleep
+    check('the daemon sleeps for the cadence, not a fixed interval',
+          len(slept) == 2 and all(s < 30 for s in slept) and slept[1] <= slept[0], str(slept))
 
 
 async def test_sepolia_scanning_is_explicit():
@@ -520,7 +693,7 @@ async def test_live_cycle_records_realized_profit():
             'logs': [_transfer(USDC_NATIVE, _RECEIVER, _owner(), 2_000_000)]}
         d = FlashDaemon()
         d.feed = _Feed(); d.risk = _Risk()
-        d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge())
+        d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge(), scan_sized=lambda hi: _edge())
         d.nexus.send = lambda opp: tx
         await d.cycle_run(verbose=False)
         row = db_query('SELECT profit_usd, gas_cost_usd, net_usd, realized, projected_usd '
@@ -665,6 +838,7 @@ async def run_all_tests(verbose: bool = True):
     await test_daemon_cycle()
     await test_live_cycle_records_real_route()
     await test_live_cycle_records_realized_profit()
+    await test_currency_loops_in_cycle()
     await test_sepolia_scanning_is_explicit()
 
     # Post-run guarantee: the engine was still isolated when the last test
@@ -687,7 +861,7 @@ async def run_all_tests(verbose: bool = True):
     total   = _pass + _fail
     pct     = _pass/max(total,1)*100
 
-    print(f"")
+    print()
     print(f"  {C.CYAN}{'─'*50}{C.RESET}")
     print(f"  {C.BOLD}Results: {C.BGREEN}{_pass}/{total}{C.RESET} passed  "
           f"({pct:.0f}%)  {C.DIM}{elapsed:.2f}s{C.RESET}")

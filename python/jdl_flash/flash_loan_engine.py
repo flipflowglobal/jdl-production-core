@@ -243,7 +243,9 @@ def _mask_rpc_url(url: str) -> str:
 
 MIN_PROFIT_USD   = env_float('MIN_PROFIT_USD', default=0.50, minimum=0.0)
 MAX_LOAN_USD     = env_float('MAX_LOAN_USD', default=500_000.0, minimum=0.0)
-CYCLE_SEC        = 15
+# Seconds between scan cycles while the market is quiet; FAST_CYCLE_SEC (below)
+# is the floor the cycle shortens to while dislocations are appearing.
+CYCLE_SEC        = env_int('CYCLE_SEC', default=15, minimum=1, maximum=600)
 
 # Live execution gate: when off, the engine builds real calldata but never broadcasts.
 LIVE_EXEC = env_bool('LIVE_EXECUTION', 'LIVE_EXEC', 'LIVE_MODE', default=False)
@@ -351,6 +353,12 @@ def validate_env_config() -> list:
             "LIVE_EXECUTION=1 but neither PRIVATE_KEY nor GELATO_ENABLED is set — "
             "there is no way to actually broadcast a transaction."
         )
+    bad_fx = [t for t in _FX_EXTRA_RAW if t not in FX_EXTRA_TOKENS]
+    if bad_fx:
+        warnings.append(
+            f"FX_EXTRA_TOKENS: ignoring {', '.join(repr(t) for t in bad_fx)} — each entry must be "
+            f"a 0x-prefixed 40-hex-digit token address."
+        )
     return warnings
 
 # Maximum-revenue mode: when set, the daemon sizes each loan per fee pair
@@ -358,6 +366,25 @@ def validate_env_config() -> list:
 # REAL_LOAN_USD, to capture the largest real profit the pools will fill. Small-revenue mode is just a
 # low MIN_PROFIT_USD + small REAL_LOAN_USD. Both use real quotes only.
 MAXIMISE_REVENUE = env_bool('MAXIMISE_REVENUE', 'MAX_REVENUE', default=False)
+
+# ── Currency trading (fx_engine.py / fx_patterns.py) ────────────────────────
+# Each cycle also searches loops USDC -> X -> ... -> USDC through every currency
+# that has a deep Uniswap V3 pool on Arbitrum One. Same borrowed asset (USDC),
+# same receiver, same simulation and risk gate: only a loop whose QuoterV2
+# quote at size clears MIN_PROFIT_USD after estimated gas becomes a trade.
+FX_ENABLED          = env_bool('FX_ENABLED', default=True)
+FX_MAX_HOPS         = env_int('FX_MAX_HOPS', default=3, minimum=2, maximum=4)
+FX_MIN_POOL_USD     = env_float('FX_MIN_POOL_USD', default=10_000.0, minimum=0.0)
+FX_VERIFY_PER_CYCLE = env_int('FX_VERIFY_PER_CYCLE', default=3, minimum=1, maximum=20)
+FX_MIN_LOAN_USD     = env_float('FX_MIN_LOAN_USD', default=100.0, minimum=1.0)
+FX_REDISCOVER_SEC   = env_float('FX_REDISCOVER_SEC', default=3600.0, minimum=60.0)
+_FX_EXTRA_RAW       = [t.strip() for t in _env('FX_EXTRA_TOKENS', default='').split(',') if t.strip()]
+# Self-exciting cadence (fx_patterns.ScanIntensity): each dislocation event — a
+# loop worth quoting, an edge, a basis jump far outside its history — shortens
+# the cycle towards FAST_CYCLE_SEC; it relaxes back to CYCLE_SEC within minutes.
+FAST_CYCLE_SEC      = env_float('FAST_CYCLE_SEC', default=2.0, minimum=0.5, maximum=600.0)
+FX_EXTRA_TOKENS     = [t for t in _FX_EXTRA_RAW
+                       if t.startswith('0x') and len(t) == 42 and all(ch in '0123456789abcdefABCDEF' for ch in t[2:])]
 
 # ── Fail closed on unparseable config ───────────────────────────────────────
 # A config the engine could not fully read is a config it must not trade on.
@@ -903,6 +930,16 @@ class Opportunity:
     buy_pool:    Optional[str] = None
     sell_pool:   Optional[str] = None
     route:       str = ''       # e.g. 'sushi-500 -> uniswap-500'
+    # Currency loops (fx_engine): the full token path asset -> ... -> asset, one
+    # Uniswap V3 fee per leg, and optionally the pool each leg swaps on directly
+    # (same protocol 3 / protocol 0 choice as buy_pool / sell_pool). Empty for the
+    # classic two-leg route, which token_inter / buy_fee / sell_fee describe.
+    path:            Tuple[str, ...] = ()
+    fees:            Tuple[int, ...] = ()
+    pools:           Tuple[Optional[str], ...] = ()
+    amount_base:     int = 0    # loan in base units of `asset`; 0 = loan_usd x 1e6 (USDC)
+    premium_base:    int = 0    # Aave premium at quote time (live bps), base units
+    min_profit_base: int = 0    # MIN_PROFIT_USD in base units of `asset`
 
     @property
     def route_label(self) -> str:
@@ -1330,43 +1367,77 @@ class AdvancedEngine:
 def _selector(sig: str) -> bytes:
     return Web3.keccak(text=sig)[:4] if WEB3_OK else b'\x00\x00\x00\x00'
 
-def build_swap_steps(opp: 'Opportunity') -> list:
-    """Build an ArbitrageLib.SwapStep[] round-trip route from an opportunity:
-    buy asset->intermediate, then sell intermediate->asset.
+_MAX_STEPS = 8   # NexusFlashReceiver.MAX_STEPS
 
-    A leg with a pool address (opp.buy_pool / opp.sell_pool) swaps directly on
-    that pool (protocol 3: any Uniswap-V3-style pool). A leg without one goes
+
+def _loan_base(opp: 'Opportunity') -> int:
+    """The loan in base units of the borrowed asset."""
+    return int(opp.amount_base) if getattr(opp, 'amount_base', 0) else int(opp.loan_usd * 1e6)
+
+
+def build_swap_steps(opp: 'Opportunity') -> list:
+    """Build an ArbitrageLib.SwapStep[] route from an opportunity.
+
+    Classic route: buy asset->intermediate, then sell intermediate->asset.
+    Currency loop (opp.path set): one step per leg of the path.
+
+    A leg with a pool address (buy_pool / sell_pool, or pools[i]) swaps directly
+    on that pool (protocol 3: any Uniswap-V3-style pool). A leg without one goes
     through the receiver's fixed Uniswap V3 router at its fee tier (protocol 0),
-    which is all a receiver deployed before direct pool swaps understands."""
-    amount     = int(opp.loan_usd * 1e6)            # USDC has 6 decimals
-    premium    = amount * 5 // 10000                # Aave V3 flash fee = 0.05%
-    min_profit = int(max(MIN_PROFIT_USD, 0.0) * 1e6)
-    floor_out  = amount + premium + min_profit      # final leg must clear loan+premium+profit
+    which is all a receiver deployed before direct pool swaps understands.
+
+    Only the last step carries a floor — loan + Aave premium + MIN_PROFIT_USD —
+    and the receiver reverts the whole transaction below it, so the legs before
+    it need none."""
     z = b'\x00' * 32
     def leg(pool, fee, token_in, token_out, min_out):
         if pool:
             return (3, _w3_cs(pool), _w3_cs(token_in), _w3_cs(token_out), int(fee), min_out, 0, 0, z)
         return (0, ZERO_ADDR, _w3_cs(token_in), _w3_cs(token_out), int(fee), min_out, 0, 0, z)
+
+    path = tuple(getattr(opp, 'path', ()) or ())
+    if path:
+        fees = tuple(opp.fees)
+        pools = tuple(opp.pools) if opp.pools else (None,) * len(fees)
+        if len(path) < 3 or len(fees) != len(path) - 1 or len(fees) > _MAX_STEPS or len(pools) != len(fees):
+            raise ValueError(f'currency loop: {len(path)} tokens / {len(fees)} fees / {len(pools)} pools')
+        if path[0].lower() != opp.asset.lower() or path[-1].lower() != opp.asset.lower():
+            raise ValueError('currency loop must start and end in the borrowed asset')
+        amount = _loan_base(opp)
+        premium = int(opp.premium_base) if opp.premium_base else amount * 5 // 10000
+        floor_out = amount + premium + int(opp.min_profit_base)
+        last = len(fees) - 1
+        return [leg(pools[i], fees[i], path[i], path[i + 1], floor_out if i == last else 0)
+                for i in range(len(fees))]
+
+    amount     = int(opp.loan_usd * 1e6)            # USDC has 6 decimals
+    premium    = amount * 5 // 10000                # Aave V3 flash fee = 0.05%
+    min_profit = int(max(MIN_PROFIT_USD, 0.0) * 1e6)
+    floor_out  = amount + premium + min_profit      # final leg must clear loan+premium+profit
     return [
         leg(opp.buy_pool,  opp.buy_fee,  opp.asset,       opp.token_inter, 0),
         leg(opp.sell_pool, opp.sell_fee, opp.token_inter, opp.asset,       floor_out),
     ]
 
+def _encode_steps_param(steps: list) -> bytes:
+    """The `bytes params` argument both entry points take — abi.encode(SwapStep[])
+    as a length-prefixed, 32-byte padded dynamic `bytes` value. Hand-rolled (pure
+    python) so it works under web3 5's eth-abi 2.x on Python 3.11+."""
+    def _enc_step(st):
+        p, pool, ti, to, fee, mo, ci, co, bp = st
+        return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
+                _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
+    enc_steps = _abi_w_uint(0x20) + _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
+    return _abi_w_uint(len(enc_steps)) + enc_steps + b'\x00' * ((-len(enc_steps)) % 32)
+
+
 def build_initiate_calldata(opp: 'Opportunity') -> Optional[str]:
-    """ABI-encode NexusFlashReceiver.initiateFlashLoan(asset, amount, abi.encode(steps)).
-    Hand-rolled (pure python) so it works under web3 5's eth-abi 2.x on Python 3.11+."""
+    """ABI-encode NexusFlashReceiver.initiateFlashLoan(asset, amount, abi.encode(steps))."""
     if not WEB3_OK:
         return None
     try:
-        amount = int(opp.loan_usd * 1e6)
-        steps  = build_swap_steps(opp)
-        def _enc_step(st):
-            p, pool, ti, to, fee, mo, ci, co, bp = st
-            return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
-                    _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
-        enc_steps = _abi_w_uint(0x20) + _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
-        enc_bytes = _abi_w_uint(len(enc_steps)) + enc_steps + b'\x00' * ((-len(enc_steps)) % 32)
-        args = _abi_w_addr(opp.asset) + _abi_w_uint(amount) + _abi_w_uint(0x60) + enc_bytes
+        enc_bytes = _encode_steps_param(build_swap_steps(opp))
+        args = _abi_w_addr(opp.asset) + _abi_w_uint(_loan_base(opp)) + _abi_w_uint(0x60) + enc_bytes
         return '0x' + (_INIT_SELECTOR + args).hex()
     except Exception as e:
         logging.warning(f'calldata: {e}')
@@ -1380,15 +1451,8 @@ def build_initiate_relay_calldata(opp: 'Opportunity', max_fee: int) -> Optional[
     if not WEB3_OK:
         return None
     try:
-        amount = int(opp.loan_usd * 1e6)
-        steps  = build_swap_steps(opp)
-        def _enc_step(st):
-            p, pool, ti, to, fee, mo, ci, co, bp = st
-            return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
-                    _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
-        enc_steps = _abi_w_uint(0x20) + _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
-        enc_bytes = _abi_w_uint(len(enc_steps)) + enc_steps + b'\x00' * ((-len(enc_steps)) % 32)
-        args = (_abi_w_addr(opp.asset) + _abi_w_uint(amount) + _abi_w_uint(0x80)
+        enc_bytes = _encode_steps_param(build_swap_steps(opp))
+        args = (_abi_w_addr(opp.asset) + _abi_w_uint(_loan_base(opp)) + _abi_w_uint(0x80)
                 + _abi_w_uint(int(max_fee)) + enc_bytes)
         return '0x' + (_RELAY_SELECTOR + args).hex()
     except Exception as e:
@@ -1722,6 +1786,93 @@ class FlashDaemon:
         self.errors  = 0
         self.blocked = 0
         self._announced = False     # pools line printed once, on the first live cycle
+        self.fx      = self._build_fx() if FX_ENABLED else None
+        self.cadence = self._build_cadence(CYCLE_SEC)
+
+    @staticmethod
+    def _build_cadence(base_sec: float):
+        try:
+            from jdl_flash.fx_patterns import ScanIntensity
+        except Exception as ex:                    # pragma: no cover - module ships with the engine
+            logging.warning(f'cadence: fixed interval — {ex}')
+            return None
+        return ScanIntensity(base_sec=base_sec, fast_sec=min(FAST_CYCLE_SEC, base_sec))
+
+    def _dislocation_event(self, opp, fx_report) -> bool:
+        """Did this cycle see the market move? An edge from either scanner, a
+        currency loop worth spending a quote on, or a pair whose basis just
+        jumped more than 3 sigma outside its own history."""
+        if opp is not None:
+            return True
+        if fx_report is not None and (fx_report.verified or fx_report.edge is not None):
+            return True
+        book = getattr(self.fx, 'patterns', None) if self.fx is not None else None
+        z = book.max_basis_z() if book is not None else None
+        return z is not None and z > 3.0
+
+    def next_interval(self) -> float:
+        return self.cadence.interval() if self.cadence is not None else float(CYCLE_SEC)
+
+    # ── currency loops (fx_engine) ──────────────────────────────────────────
+    def _fx_eth_call(self, to: str, data: bytes) -> bytes:
+        """eth_call on the connection this daemon already uses (self.feed's), so a
+        reconnect after an RPC failure carries the currency scan with it."""
+        w3 = getattr(self.feed, '_w3', None)
+        if w3 is None or not WEB3_OK:
+            raise ConnectionError('no live RPC connection')
+        return bytes(_eth_call(w3, {'to': _w3_cs(to), 'data': '0x' + data.hex()}))
+
+    def _build_fx(self):
+        try:
+            from jdl_flash.fx_engine import FxScanner
+            from jdl_flash.fx_patterns import FxPatternBook, RouteLearner
+        except Exception as ex:
+            logging.warning(f'fx: currency loops disabled — {ex}')
+            return None
+        return FxScanner(self._fx_eth_call, base=USDC_NATIVE, max_hops=FX_MAX_HOPS,
+                         min_depth_usd=FX_MIN_POOL_USD, verify_per_cycle=FX_VERIFY_PER_CYCLE,
+                         rediscover_sec=FX_REDISCOVER_SEC, extra_tokens=FX_EXTRA_TOKENS,
+                         patterns=FxPatternBook(latency_s=3.0), learner=RouteLearner())
+
+    def _fx_opportunity(self) -> Optional['Opportunity']:
+        """This cycle's best verified currency loop as an Opportunity, or None.
+
+        Sized up to REAL_LOAN_USD (MAX_LOAN_USD with MAXIMISE_REVENUE) and no larger
+        than Aave can lend; accepted only if the QuoterV2 profit at that size, after
+        the gas a loop of that many hops costs, is at least MIN_PROFIT_USD."""
+        from jdl_flash.fx_engine import gas_units_for
+        cap_usd = MAX_LOAN_USD if MAXIMISE_REVENUE else REAL_LOAN_USD
+        report = self.fx.scan(
+            max_loan=int(cap_usd * 1e6), min_loan=int(min(FX_MIN_LOAN_USD, cap_usd) * 1e6),
+            min_profit_usd=MIN_PROFIT_USD,
+            gas_usd_for=lambda hops: self.feed.gas_usd(gas_units_for(hops)))
+        e = report.edge
+        if e is None:
+            return None
+        db_exec("""
+            INSERT INTO opportunities(id,type,chain,protocol,profit_usd,status,details,found_at)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            (hashlib.md5(f'{time.time()}fx{e.label}'.encode()).hexdigest(),
+             'FX_CYCLE', 'arbitrum', 'uni_v3_quoter', round(e.net_usd, 4), 'pending',
+             json.dumps({'route': e.label, 'path': list(e.path), 'fees': list(e.fees),
+                         'amount_in': e.amount_in, 'leg_outs': e.leg_outs, 'est_gas_usd': e.est_gas_usd}),
+             datetime.now().isoformat()))
+        # Each leg is a known Uniswap V3 pool: swap it directly (protocol 3) when the
+        # receiver can; otherwise through its Uniswap router at the leg's fee tier,
+        # which reaches the same pool (protocol 0, every receiver).
+        direct = bool(CONTRACT) and contract_supports_pool_swaps(getattr(self.feed, '_w3', None), CONTRACT) is True
+        return Opportunity(
+            type='FX_CYCLE', asset=e.path[0], token_inter=e.path[1],
+            loan_usd=e.amount_in / 1e6, profit_usd=e.net_usd,
+            buy_fee=e.fees[0], sell_fee=e.fees[-1], dex_type=0, source='FX_QUOTER',
+            spread=e.net / e.amount_in, route=e.label, path=e.path, fees=e.fees,
+            pools=tuple(leg.pool for leg in e.cycle) if direct else (),
+            amount_base=e.amount_in, premium_base=e.premium,
+            min_profit_base=int(round(MIN_PROFIT_USD * 1e6)))
+
+    def _after_gas(self, opp: 'Opportunity') -> float:
+        from jdl_flash.fx_engine import gas_units_for
+        return opp.profit_usd - self.feed.gas_usd(gas_units_for(len(opp.fees) or 2))
 
     async def cycle_run(self, verbose: bool = True):
         self.cycle += 1
@@ -1742,6 +1893,26 @@ class FlashDaemon:
             # REAL_LOAN_USD.
             opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
                    else self.rqs.scan(REAL_LOAN_USD))
+            if self.fx is not None:
+                try:
+                    fx_opp = self._fx_opportunity()
+                except Exception as ex:            # the currency scan never breaks the cycle
+                    logging.warning(f'fx: {ex}')
+                    fx_opp = None
+                if fx_opp is not None and (opp is None or self._after_gas(fx_opp) > self._after_gas(opp)):
+                    opp = fx_opp
+                r = self.fx.report
+                if verbose and (self.cycle == 1 or self.cycle % 20 == 0 or r.verified or r.note):
+                    print(f"  {C.DIM}[{ts}]       {self.fx.summary()}{C.RESET}")
+            if self.cadence is not None:
+                was_hot = self.cadence.hot()
+                if self._dislocation_event(opp, self.fx.report if self.fx is not None else None):
+                    self.cadence.record_event()
+                if verbose and self.cadence.hot() != was_hot:
+                    print(f"  {C.DIM}[{ts}]       cadence: "
+                          + (f"market moving — scanning every {self.cadence.interval():.1f}s"
+                             if self.cadence.hot() else f"quiet again — every {self.cadence.base_sec:g}s")
+                          + C.RESET)
         elif IS_TESTNET:
             # Not a connection fault, so no reconnect: there is nothing on Sepolia
             # for these routes to quote. Said every cycle rather than once, so a
@@ -1877,6 +2048,7 @@ class FlashDaemon:
 
     async def start(self, interval: int = CYCLE_SEC, verbose: bool = True):
         self.running = True
+        self.cadence = self._build_cadence(interval)   # the operator's interval is the quiet-market base
         while self.running:
             try:
                 await self.cycle_run(verbose)
@@ -1885,7 +2057,7 @@ class FlashDaemon:
             except Exception as e:
                 logging.error(f'daemon: {e}\n{traceback.format_exc()}')
                 self.errors += 1
-            await asyncio.sleep(interval)
+            await asyncio.sleep(self.next_interval())
 
     def stop(self):
         self.running = False
@@ -1942,6 +2114,7 @@ def print_menu():
   {C.CYAN}[q]{C.RESET} Real Quote Scan (Uniswap V3)
   {C.CYAN}[o]{C.RESET} Optimal Loan Sizing (maximise profit, real)
   {C.CYAN}[t]{C.RESET} Triangular Scan (real 3-hop)
+  {C.CYAN}[f]{C.RESET} Currency Loops (live graph, patterns, verified edges)
   {C.CYAN}[v]{C.RESET} Advanced Analytics (pattern/market/prediction)
   {C.CYAN}[s]{C.RESET} Swarm Scan (maximum parallel, N workers)
   {C.CYAN}[r]{C.RESET} Stuck-Funds Check (reconcile contract balances)
@@ -1954,7 +2127,10 @@ async def menu_run_daemon():
     print(_chain_line())
     print()
     print(f"  {C.BYELLOW}Each cycle quotes USDC→WETH→USDC across 8 Uniswap V3 fee-tier pairs on-chain,{C.RESET}")
-    print(f"  {C.BYELLOW}nets out Aave's 0.05% premium, and acts only on an edge above MIN_PROFIT_USD.{C.RESET}")
+    if FX_ENABLED:
+        print(f"  {C.BYELLOW}and searches currency loops USDC→…→USDC (≤{FX_MAX_HOPS} hops, pools ≥ "
+              f"${FX_MIN_POOL_USD:,.0f}), quoting only the best candidates,{C.RESET}")
+    print(f"  {C.BYELLOW}nets out Aave's premium, and acts only on an edge above MIN_PROFIT_USD.{C.RESET}")
     print(f"  Execution route: {execution_route()}  "
           f"{C.DIM}({'Gelato pays gas from profit' if execution_route() == 'GELATO' else 'wallet pays gas'}){C.RESET}")
     print("  Each trade's profit is swept to the owner wallet in the same transaction.")
@@ -2358,6 +2534,69 @@ def menu_triangular():
                   f"net={b['net_human']:.4f} USDC — efficient market.{C.RESET}")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
+def menu_fx():
+    """The currency loops the automation cycle searches: live graph, closest loops,
+    pair basis/peg, and what one cycle of the scan finds right now."""
+    clear()
+    print(f"\n{C.BOLD}{C.CYAN}  ─── CURRENCY LOOPS (live, Arbitrum One) ───{C.RESET}\n")
+    if CHAIN_ID != 42161:
+        print(f"  {C.YELLOW}Currency loops run on Arbitrum One (CHAIN_ID=42161); this is chain {CHAIN_ID}.{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    try:
+        from jdl_flash import fx_engine as fx
+        from jdl_flash.fx_patterns import FxPatternBook
+    except Exception as ex:
+        print(f"  {C.RED}fx modules unavailable: {ex}{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    d = FlashDaemon.__new__(FlashDaemon)          # just the connection + scanner, no risk ledger
+    d.feed = PriceFeed()
+    if getattr(d.feed, '_w3', None) is None:
+        print(f"  {C.YELLOW}Need a live RPC connection (option [c]).{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    book = FxPatternBook()
+    sc = fx.FxScanner(d._fx_eth_call, base=USDC_NATIVE, max_hops=FX_MAX_HOPS, min_depth_usd=FX_MIN_POOL_USD,
+                      verify_per_cycle=FX_VERIFY_PER_CYCLE, extra_tokens=FX_EXTRA_TOKENS, patterns=book)
+    cap = MAX_LOAN_USD if MAXIMISE_REVENUE else REAL_LOAN_USD
+    print(f"  {C.DIM}Reading the currency graph (Aave reserves × Uniswap V3 pools ≥ ${FX_MIN_POOL_USD:,.0f})…{C.RESET}")
+    r = sc.scan(max_loan=int(cap * 1e6), min_loan=int(min(FX_MIN_LOAN_USD, cap) * 1e6),
+                min_profit_usd=MIN_PROFIT_USD, gas_usd_for=lambda h: d.feed.gas_usd(fx.gas_units_for(h)))
+    g = sc.graph
+    if g is None:
+        print(f"  {C.RED}{sc.summary()}{C.RESET}")
+        input(f"\n  {C.DIM}Press ENTER…{C.RESET}"); return
+    print(f"\n  {C.BOLD}Currencies{C.RESET} (USD along each one's deepest route):")
+    cur = sorted(g.currencies.values(), key=lambda c: c.symbol.lower())
+
+    def usd(v: float) -> str:
+        return f"${v:,.0f}" if v >= 1000 else (f"${v:,.4f}" if v >= 0.01 else f"${v:.3g}")
+    print("   " + "  ".join(f"{c.symbol} {usd(g.prices_usd.get(c.address.lower(), 0.0))}" for c in cur))
+    print(f"\n  {C.BOLD}Deepest pools{C.RESET} (total value):")
+    for p in sorted(g.pools.values(), key=lambda p: -p.depth_usd)[:8]:
+        print(f"   {g.symbol(p.token0):>7}/{g.symbol(p.token1):<7} {p.fee / 10000:>5g}%  ${p.depth_usd:>12,.0f}")
+    loops = sorted(((fx.marginal_gain(g, c) - 1 - g.premium_bps / 1e4) * 1e4, g.label(c)) for c in sc.cycles)
+    print(f"\n  {C.BOLD}Closest loops{C.RESET} — bps above Aave's {g.premium_bps} bps premium at spot "
+          f"(an upper bound; negative = cannot profit at any size):")
+    for bps, label in reversed(loops[-6:]):
+        col = C.BGREEN if bps > 0 else C.DIM
+        print(f"   {col}{bps:+8.2f}{C.RESET}  {label}")
+    rows = [s for s in book.signals(g) if s.basis_bps is not None or s.peg_bps is not None][:6]
+    if rows:
+        print(f"\n  {C.BOLD}Pairs{C.RESET} — basis across fee tiers · stablecoin peg:")
+        for s in rows:
+            basis = f"basis {s.basis_bps:6.2f} bps ({s.pools} pools)" if s.basis_bps is not None else ""
+            peg = f"peg {s.peg_bps:+6.2f} bps" if s.peg_bps is not None else ""
+            print(f"   {s.pair:<14} {basis}  {peg}")
+        print(f"   {C.DIM}z-score, mean-reversion half-life and regime build up while the engine runs.{C.RESET}")
+    print(f"\n  {sc.summary()}")
+    if r.edge:
+        e = r.edge
+        print(f"  {C.BGREEN}VERIFIED{C.RESET} {e.label}: ${e.amount_in / 1e6:,.0f} → "
+              f"{C.BYELLOW}${e.net_usd:+,.4f}{C.RESET} after the premium, ~${e.est_gas_usd:.3f} gas")
+    else:
+        print(f"  {C.DIM}No loop clears MIN_PROFIT_USD (${MIN_PROFIT_USD}) after gas right now — "
+              f"the honest result in an efficient market.{C.RESET}")
+    input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
+
 def menu_analytics():
     """Pattern recognition + market analysis + prediction on a real price series."""
     clear()
@@ -2664,6 +2903,7 @@ async def main():
         elif choice == 'q': menu_real_quote()
         elif choice == 'o': menu_optimal_size()
         elif choice == 't': menu_triangular()
+        elif choice == 'f': menu_fx()
         elif choice == 'v': menu_analytics()
         elif choice == 's': await menu_swarm()
         elif choice == 'r': menu_reconcile()

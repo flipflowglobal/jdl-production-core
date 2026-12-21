@@ -18,7 +18,7 @@ that loop, so they apply the same rules here:
    public Arbitrum One node. Typing "arbitrum-one" is a deliberate act a
    reflexive "y" is not.
 """
-from typing import Callable, List, Optional, Sequence, Union
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
 from jdl_flash import config
 
@@ -79,6 +79,7 @@ def describe_rpc(
 EXPLORERS = {
     ARBITRUM_ONE: "https://arbiscan.io",
     ARBITRUM_SEPOLIA: "https://sepolia.arbiscan.io",
+    11155111: "https://sepolia.etherscan.io",  # Ethereum Sepolia: `jdl collect sepolia` bridges from it
 }
 
 
@@ -153,11 +154,15 @@ def confirm(
     plan: Sequence[str],
     ask: Callable[[str], str] = input,
     say: Callable[[str], None] = print,
+    networks: Optional[Dict[int, str]] = None,
 ) -> bool:
     """Show exactly what is about to be broadcast and require the network name
     typed back verbatim. Returns True only on an exact match; any other input,
-    an unsupported chain, or a closed stdin aborts."""
-    slug = network_slug(chain_id)
+    an unsupported chain, or a closed stdin aborts.
+
+    `networks` names chains outside NETWORKS for one caller only — the bridge
+    deposit on Ethereum Sepolia — so a deploy script still refuses that chain."""
+    slug = (networks or {}).get(chain_id) or network_slug(chain_id)
     if slug is None:
         say(f"✗ Refusing to broadcast: chain {chain_id} is not a network this system supports.")
         return False

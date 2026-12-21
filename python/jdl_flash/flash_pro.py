@@ -10,14 +10,13 @@ All modules use stdlib only; real values only; dependency-injected for paralleli
 import os
 import sys
 from typing import Dict, List, Optional, Any, Callable
-from jdl_flash.advanced_math import AdvancedMath, ewma, zscore, softmax, sigmoid, logit, sma, ema, stddev, covariance, correlation
+from jdl_flash.advanced_math import AdvancedMath, zscore, softmax
 from jdl_flash.pattern_recognition import PatternRecognition
 from jdl_flash.market_analysis import MarketAnalysis
-from jdl_flash.prediction import OnlineAR, RidgeForecaster, EdgeClassifier, EWMAForecast, ConfidenceScorer
 from jdl_flash.loan_optimizer import LoanOptimizer
 from jdl_flash.triangular_scanner import TriangularScanner
 from jdl_flash.bot_swarm import BotSwarm
-from jdl_flash.realness_guard import RealnessGuard, SystemDoctor, safe, retry
+from jdl_flash.realness_guard import RealnessGuard, SystemDoctor
 
 __all__ = ["FlashPro", "main"]
 
@@ -202,15 +201,23 @@ def menu_info(fp: FlashPro) -> None:
     os.system('clear' if os.name == 'posix' else 'cls')
     print("╭─ SYSTEM INFO ──────────────────────────────────────────────╮")
     print("Flash Pro v1.0 — Production Flash-Loan Arbitrage")
-    print("\nModules Loaded:")
-    print("  ✓ advanced_math           (Cholesky, Black-Scholes, ridge)")
-    print("  ✓ pattern_recognition     (RSI, MACD, Bollinger, regime)")
-    print("  ✓ market_analysis         (Hurst, volatility, microstructure)")
-    print("  ✓ prediction              (AR, Ridge, classifier, EWMA)")
-    print("  ✓ loan_optimizer          (Flash-loan sizing, Kelly cap)")
-    print("  ✓ triangular_scanner      (3-hop arbitrage enumeration)")
-    print("  ✓ bot_swarm               (Parallel worker orchestration)")
-    print("  ✓ realness_guard          (Fault-tolerance, value validation)")
+    print("\nModules (imported now, not assumed):")
+    import importlib
+    for name, what in (
+        ("advanced_math",       "Cholesky, Black-Scholes, ridge"),
+        ("pattern_recognition", "RSI, MACD, Bollinger, regime"),
+        ("market_analysis",     "Hurst, volatility, microstructure"),
+        ("prediction",          "AR, Ridge, classifier, EWMA"),
+        ("loan_optimizer",      "flash-loan sizing"),
+        ("triangular_scanner",  "3-hop arbitrage enumeration"),
+        ("bot_swarm",           "parallel worker orchestration"),
+        ("realness_guard",      "fault tolerance, value validation"),
+    ):
+        try:
+            importlib.import_module(f"jdl_flash.{name}")
+            print(f"  ✓ {name:<22}  ({what})")
+        except Exception as e:  # report the real failure rather than a static tick
+            print(f"  ✗ {name:<22}  {type(e).__name__}: {e}")
     print("\nConstraints:")
     print("  • Stdlib only (no external dependencies)")
     print("  • Real values only (no synthetic/simulated data)")
