@@ -18,7 +18,7 @@ that loop, so they apply the same rules here:
    public Arbitrum One node. Typing "arbitrum-one" is a deliberate act a
    reflexive "y" is not.
 """
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence, Union
 
 from jdl_flash import config
 
@@ -56,14 +56,21 @@ def require_clean_config(say: Callable[[str], None] = print) -> bool:
     return False
 
 
-def describe_rpc(active_rpc: str, endpoints: Sequence[str], public_rpc: str, mask: Callable[[str], str]) -> str:
+def describe_rpc(
+    active_rpc: str,
+    endpoints: Sequence[str],
+    public_rpc: Union[str, Sequence[str]],
+    mask: Callable[[str], str],
+) -> str:
     """One line naming the RPC the script is about to broadcast through, with
     the API key masked. Calls out the case where every configured endpoint was
-    skipped (wrong chain or unreachable) and the public fallback node answered
-    instead — the signature of a CHAIN_ID that doesn't match RPC_URL."""
+    skipped (wrong chain or unreachable) and a built-in public endpoint answered
+    instead — the signature of a CHAIN_ID that doesn't match RPC_URL. Accepts a
+    single public URL or the full built-in public pool."""
     line = f"RPC        : {mask(active_rpc)}"
-    configured = [u for u in endpoints if u != public_rpc]
-    if active_rpc == public_rpc and configured:
+    public = {public_rpc} if isinstance(public_rpc, str) else set(public_rpc)
+    configured = [u for u in endpoints if u not in public]
+    if active_rpc in public and configured:
         line += ("  ⚠ public fallback node — none of your configured RPC endpoints "
                  "answered for this chain. Check that CHAIN_ID matches RPC_URL.")
     return line

@@ -44,6 +44,9 @@ _PACKAGED_TESTS = [
     "test_env_autowire.py",
     "test_platform_detect.py",
     "test_integrate.py",
+    # The canonical RPC endpoint builder: multi-public failover pool, chain-aware
+    # Sepolia list, priority ordering, placeholder filtering and dedup.
+    "test_rpc_endpoints.py",
     # The .env wiring contract: a real child interpreter proves the engine reads
     # ~/jdl/.env, sentinels reach every knob, a bad key closes the live gate.
     "test_env_wiring.py",

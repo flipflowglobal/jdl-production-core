@@ -308,7 +308,7 @@ def step_rpc(state: dict, opts) -> None:
         say(f"⚠ {', '.join(burned)} contain an RPC key that was exposed — it must be rotated.")
         say("  Create a new key at your provider (alchemy.com → Apps), then paste it here.")
         say("  It is read without echo and written only to ~/jdl/.env. Leave it empty to drop")
-        say("  the old key and use the other endpoints (the public node is always the fallback).")
+        say("  the old key and use the other endpoints (the public failover pool is always the fallback).")
         new_key = opts.secret("  New Alchemy key: ").strip()
         env_autowire.remove_keys(burned, target=env_path())
         if new_key:

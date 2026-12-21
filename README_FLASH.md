@@ -144,7 +144,7 @@ seen anywhere else is compromised: create a new one and move the funds.
 |-----|---------|---------|
 | `PRIVATE_KEY` | — | Owner/executor key — set by `jdl wallet new` |
 | `CHAIN_ID` | `42161` | `42161` Arbitrum One (trading) · `421614` Arbitrum Sepolia (rehearsal). Anything else blocks execution |
-| `RPC_URL` / `ALCHEMY_ARB_KEY` | public node | Arbitrum RPC; more endpoints (`RPC_URL2…`, `RPC_FALLBACKS`) give automatic failover |
+| `RPC_URL` / `ALCHEMY_ARB_KEY` | built-in public failover pool | Arbitrum RPC; extra endpoints (`RPC_URL2…`, `RPC_FALLBACKS`, `ALCHEMY_KEY_*`) are tried first, then the chain's verified public pool (5 mainnet / 4 Sepolia endpoints). `RPC_URL_SEPOLIA` is used on `CHAIN_ID=421614` |
 | `FLASH_CONTRACT_ADDRESS` | unset | Your `NexusFlashReceiver` (from `jdl deploy receiver`) |
 | `LIVE_EXECUTION` | `0` | `0` dry run (real quotes and calldata, nothing sent) · `1` broadcast |
 | `MIN_PROFIT_USD` | `0.50` | Minimum projected profit after the Aave premium |

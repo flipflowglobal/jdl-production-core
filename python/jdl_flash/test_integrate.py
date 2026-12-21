@@ -75,8 +75,8 @@ def main():
 
         # ── check_rpc_endpoints: counts every real RPC source for failover ──
         ok, detail = ig.check_rpc_endpoints(env_neither)
-        check(ok is True and "public node only" in detail,
-              "check_rpc_endpoints: no real sources -> public-only, still ok (never fails)")
+        check(ok is True and "5 public endpoints" in detail,
+              "check_rpc_endpoints: no real sources -> built-in public pool, still ok (never fails)")
         env_multi = tmp / "multi.env"
         env_multi.write_text(
             "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
@@ -87,8 +87,9 @@ def main():
             "RPC_FALLBACKS=https://fb.rpc/a,https://fb.rpc/b\n"
         )
         ok, detail = ig.check_rpc_endpoints(env_multi)
-        # 2 alchemy + 2 rpc urls + 2 fallbacks = 6 of yours, + public = 7
-        check(ok is True and "7 endpoints" in detail and "6 of yours" in detail,
+        # 2 alchemy + 2 rpc urls + 2 fallbacks = 6 of yours, + 5 public = 11
+        check(ok is True and "11 endpoints" in detail and "6 of yours" in detail
+              and "5 public" in detail,
               "check_rpc_endpoints: counts multiple Alchemy keys + RPC URLs + fallbacks")
 
         # ── matches the ENGINE exactly (shared build_rpc_endpoints), incl. its
@@ -102,7 +103,7 @@ def main():
             "ARB_RPC_URL=https://real.rpc/x\n"                                       # ignored: RPC_URL won the group
         )
         ok, detail = ig.check_rpc_endpoints(env_shadow)
-        check(ok is True and "public node only" in detail,
+        check(ok is True and "5 public endpoints" in detail,
               "check_rpc_endpoints: placeholder RPC_URL shadows real ARB_RPC_URL (matches engine _env)")
         # (b) a placeholder ALCHEMY_KEY_* (YOUR_ALCHEMY_KEY_HERE) can only 401, so
         #     it is validity-filtered like an explicit URL and does NOT count as a
@@ -113,7 +114,7 @@ def main():
             "ALCHEMY_KEY_2=YOUR_ALCHEMY_KEY_HERE\n"   # placeholder -> filtered
         )
         ok, detail = ig.check_rpc_endpoints(env_alch_ph)
-        check(ok is True and "public node only" in detail,
+        check(ok is True and "5 public endpoints" in detail,
               "check_rpc_endpoints: placeholder ALCHEMY_KEY_* is filtered (not counted)")
 
         # (c) placeholder detection is case-INSENSITIVE (like is_placeholder), so a
@@ -124,30 +125,35 @@ def main():
             "RPC_URL=https://arb-mainnet.g.alchemy.com/v2/your_alchemy_key_here\n"  # lower-case placeholder
         )
         ok, detail = ig.check_rpc_endpoints(env_lower)
-        check(ok is True and "public node only" in detail,
+        check(ok is True and "5 public endpoints" in detail,
               "check_rpc_endpoints: lower-case placeholder is filtered (case-insensitive)")
         ok, _ = ig.check_required_keys(env_lower)
         check(ok is False, "check_required_keys: lower-case placeholder RPC_URL is not a real source")
 
-        # ── de-dup: duplicate URLs and the public fallback must NOT overstate
+        # ── de-dup: duplicate URLs and the public fallback pool must NOT overstate
         # redundancy (mirrors the engine's own de-duplication) ──
         env_dup = tmp / "dup.env"
         env_dup.write_text(
             "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
             "RPC_URL=https://dup.rpc/x\n"
             "RPC_URL2=https://dup.rpc/x\n"                 # exact duplicate of RPC_URL
-            "RPC_URL3=https://arb1.arbitrum.io/rpc\n"      # equals the public fallback
+            "RPC_URL3=https://arb1.arbitrum.io/rpc\n"      # equals a built-in public endpoint
         )
         ok, detail = ig.check_rpc_endpoints(env_dup)
-        check(ok is True and "2 endpoints" in detail and "1 of yours" in detail,
-              "check_rpc_endpoints: de-dupes duplicate URLs and the public node (no overstated redundancy)")
+        check(ok is True and "6 endpoints" in detail and "1 of yours" in detail
+              and "5 public" in detail,
+              "check_rpc_endpoints: de-dupes duplicate URLs and the public pool (no overstated redundancy)")
 
-        # ── the public node is always LAST, even if a user configures it as a
-        # numbered slot ahead of a private fallback ──
-        from jdl_flash.rpc_endpoints import build_rpc_endpoints as _bre, PUBLIC_ARB_RPC as _PUB
-        eps = _bre({"RPC_URL2": _PUB, "RPC_URL3": "https://private.fallback/x"})
-        check(eps[-1] == _PUB and eps.index("https://private.fallback/x") < len(eps) - 1,
-              "build_rpc_endpoints: public node forced last even when set as RPC_URLn (private fallback runs first)")
+        # ── the public pool is always LAST, even if a user configures a public
+        # endpoint as a numbered slot ahead of a private fallback ──
+        from jdl_flash.rpc_endpoints import (
+            build_rpc_endpoints as _bre,
+            PUBLIC_ARB_RPCS as _PUBS,
+        )
+        eps = _bre({"RPC_URL2": _PUBS[0], "RPC_URL3": "https://private.fallback/x"})
+        check(eps[-len(_PUBS):] == list(_PUBS)
+              and eps.index("https://private.fallback/x") < len(eps) - len(_PUBS),
+              "build_rpc_endpoints: public pool forced last even when set as RPC_URLn (private fallback runs first)")
 
         # ── alias precedence: RPC_URL wins its group; ARB_RPC_URL alias is not
         # counted as a second endpoint (matches the engine's _env) ──
@@ -158,7 +164,8 @@ def main():
             "ARB_RPC_URL=https://ignored-alias.rpc/b\n"
         )
         ok, detail = ig.check_rpc_endpoints(env_alias)
-        check(ok is True and "2 endpoints" in detail and "1 of yours" in detail,
+        check(ok is True and "6 endpoints" in detail and "1 of yours" in detail
+              and "5 public" in detail,
               "check_rpc_endpoints: alias group counts once (ARB_RPC_URL not double-counted)")
 
         # ── check_required_keys: a SECONDARY-only source satisfies the RPC
@@ -171,6 +178,13 @@ def main():
         env_alch2.write_text("PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\nALCHEMY_KEY_2=realkey\n")
         ok, _ = ig.check_required_keys(env_alch2)
         check(ok is True, "check_required_keys: ALCHEMY_KEY_2-only satisfies the RPC requirement")
+        env_public_url = tmp / "public_url.env"
+        env_public_url.write_text(
+            "PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\n"
+            "RPC_URL=https://arb1.arbitrum.io/rpc\n"
+        )
+        ok, _ = ig.check_required_keys(env_public_url)
+        check(ok is True, "check_required_keys: an explicit real public RPC_URL satisfies the RPC requirement")
 
         # ── check_contract_address ──
         env_zero = tmp / "zero.env"
@@ -196,7 +210,7 @@ def main():
         # monkeypatched so these are deterministic and never hit the network. ──
         real_probe = ig._probe_chain_id
         try:
-            env_two = tmp / "two.env"          # -> [user rpc, public]
+            env_two = tmp / "two.env"          # -> [user rpc, 5 public]
             env_two.write_text("PRIVATE_KEY=0xabababababababababababababababababababababababababababababababab\nRPC_URL=https://user.rpc/x\n")
 
             # primary healthy -> ok via endpoint #1 (public never probed)

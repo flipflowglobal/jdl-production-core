@@ -33,14 +33,14 @@ def check_env_file(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
     return True, str(env_path)
 
 
-def _own_endpoint_count(values: dict) -> int:
-    """How many of the user's OWN Arbitrum RPC endpoints the engine would build
-    (the deduped list minus the always-appended public node). Uses the engine's
-    canonicalizer, so RPC_URL2 / ALCHEMY_KEY_* count exactly as the engine sees
-    them — not just RPC_URL / ALCHEMY_ARB_KEY."""
-    from jdl_flash.rpc_endpoints import build_rpc_endpoints
+def _has_configured_rpc_source(values: dict) -> bool:
+    """True when the env configures at least one valid RPC source for its chain
+    (including an explicit public URL, which the builder later canonicalizes
+    into the trailing public pool). Uses the engine's shared builder rules so
+    placeholder values and shadowed aliases are not mistaken for a source."""
+    from jdl_flash.rpc_endpoints import configured_rpc_endpoints
 
-    return len(build_rpc_endpoints(values)) - 1
+    return bool(configured_rpc_endpoints(values))
 
 
 def check_required_keys(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
@@ -48,8 +48,9 @@ def check_required_keys(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
     unresolved: List[str] = []
     if not is_valid_private_key(values.get("PRIVATE_KEY", "")):
         unresolved.append("PRIVATE_KEY (must be 64 hex characters, optionally 0x-prefixed; `jdl wallet new` creates one)")
-    if _own_endpoint_count(values) <= 0:
-        # Any real source counts: RPC_URL, ALCHEMY_ARB_KEY, RPC_URLn, ALCHEMY_KEY_*.
+    if not _has_configured_rpc_source(values):
+        # Any real source counts: RPC_URL, ALCHEMY_ARB_KEY, RPC_URLn, ALCHEMY_KEY_*,
+        # or RPC_URL_SEPOLIA on CHAIN_ID=421614.
         unresolved.append("an RPC source (RPC_URL / ALCHEMY_ARB_KEY / RPC_URLn / ALCHEMY_KEY_*)")
     if unresolved:
         return False, f"still unset: {', '.join(unresolved)} — run `jdl install` to auto-wire, or set by hand"
@@ -103,11 +104,15 @@ def check_rpc_reachable(env_path: Path = CANONICAL_ENV, timeout: float = 4.0) ->
     The result still reports the first reachable endpoint in engine order."""
     import concurrent.futures
 
-    from jdl_flash.rpc_endpoints import build_rpc_endpoints, PUBLIC_ARB_RPC
+    from jdl_flash.rpc_endpoints import (
+        build_rpc_endpoints,
+        public_rpc_endpoints_for_env,
+    )
 
     values = parse_env_file(env_path)
     expected = _expected_chain_id(values)
     endpoints = build_rpc_endpoints(values)
+    public_set = set(public_rpc_endpoints_for_env(values))
 
     results: dict = {}  # 1-based index -> chain id (int) or Exception
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(endpoints), 12)) as pool:
@@ -124,7 +129,7 @@ def check_rpc_reachable(env_path: Path = CANONICAL_ENV, timeout: float = 4.0) ->
         outcome = results.get(i)
         if isinstance(outcome, int):
             if outcome == expected:
-                where = "public fallback" if url == PUBLIC_ARB_RPC else f"endpoint #{i}/{len(endpoints)}"
+                where = "public fallback" if url in public_set else f"endpoint #{i}/{len(endpoints)}"
                 return True, f"chain {outcome} via {where}"
             last_err = f"wrong chain {outcome} (expected {expected})"
         else:
@@ -133,19 +138,23 @@ def check_rpc_reachable(env_path: Path = CANONICAL_ENV, timeout: float = 4.0) ->
 
 
 def check_rpc_endpoints(env_path: Path = CANONICAL_ENV) -> Tuple[bool, str]:
-    """Report how many DISTINCT Arbitrum RPC endpoints the engine will try. Uses
-    the engine's own canonicalizer (jdl_flash.rpc_endpoints.build_rpc_endpoints)
+    """Report how many DISTINCT RPC endpoints the engine will try. Uses the
+    engine's own canonicalizer (jdl_flash.rpc_endpoints.build_rpc_endpoints)
     against the parsed .env, so the count matches exactly what the engine builds
     — same alias precedence, same validity rules, same de-duplication (duplicate
-    URLs and the always-appended public node never overstate redundancy).
+    URLs and the always-appended public pool never overstate redundancy).
     Informational (never fails); >1 non-public endpoint means real failover."""
-    from jdl_flash.rpc_endpoints import build_rpc_endpoints
+    from jdl_flash.rpc_endpoints import build_rpc_endpoints, public_rpc_endpoints_for_env
 
-    eps = build_rpc_endpoints(parse_env_file(env_path))
-    own = len(eps) - 1  # the public fallback is always present after de-dup
+    values = parse_env_file(env_path)
+    eps = build_rpc_endpoints(values)
+    public_count = len(public_rpc_endpoints_for_env(values))
+    own = len(eps) - public_count
     if own <= 0:
-        return True, "1 endpoint (public node only) — add ALCHEMY_ARB_KEY / RPC_URL for your own, ideally several"
-    return True, f"{len(eps)} endpoints ({own} of yours + public fallback) — failover ready"
+        return True, (f"{public_count} public endpoints (built-in failover) — "
+                      "add ALCHEMY_ARB_KEY / RPC_URL for your own, ideally several")
+    return True, (f"{len(eps)} endpoints ({own} of yours + {public_count} public "
+                  "fallbacks) — failover ready")
 
 
 def supervisor_pid_alive(pid: Optional[int]) -> bool:

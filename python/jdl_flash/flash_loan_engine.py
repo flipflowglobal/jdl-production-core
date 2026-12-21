@@ -189,7 +189,8 @@ SWARM_KEYS      = _env('SWARM_KEYS', default='')
 SWARM_CONTRACTS = _env('SWARM_CONTRACTS', default='')
 
 # ─ RPC resolution: build a PRIORITISED list with automatic failover ─
-# Order: your RPC_URL → your Alchemy key → any RPC_FALLBACKS → public node (last resort).
+# Order: your Alchemy key → your RPC_URL → RPC_URLn → RPC_FALLBACKS →
+# built-in public endpoint pool (last resort, several Arbitrum endpoints).
 # get_w3() tries each in turn and uses the first that actually connects, so one
 # provider rate-limiting or going down never takes the engine offline.
 def _valid_rpc(u: str) -> bool:
@@ -202,9 +203,10 @@ def _build_rpc_endpoints() -> list:
     chainId==CHAIN_ID, so dead/non-Arbitrum endpoints are skipped).
 
     The actual rules — ALCHEMY_ARB_KEY / any ALCHEMY_KEY_*, RPC_URL /
-    ARB_RPC_URL / ARBITRUM_RPC_URL, numbered RPC_URLn, RPC_FALLBACKS, public
-    node last, de-duplicated — live in jdl_flash.rpc_endpoints.build_rpc_endpoints
-    so `jdl integrate` reports the SAME list this builds (no drift)."""
+    ARB_RPC_URL / ARBITRUM_RPC_URL, numbered RPC_URLn, RPC_FALLBACKS, the
+    built-in public endpoint pool last (chain-aware), de-duplicated — live in
+    jdl_flash.rpc_endpoints.build_rpc_endpoints so `jdl integrate` reports the
+    SAME list this builds (no drift)."""
     from jdl_flash.rpc_endpoints import build_rpc_endpoints
     return build_rpc_endpoints(os.environ)
 
@@ -2155,7 +2157,7 @@ def menu_config():
     fields = [
         ('PRIVATE_KEY',           '***' if PRIV_KEY else '', 'Wallet private key (required to execute)'),
         ('WALLET_ADDRESS',        WALLET,      'Auto-derived from PRIVATE_KEY if blank'),
-        ('RPC_URL / ALCHEMY_ARB_KEY', 'set' if RPC_USING_KEY else '', 'Arbitrum RPC (public fallback if blank)'),
+        ('RPC_URL / ALCHEMY_ARB_KEY', 'set' if RPC_USING_KEY else '', 'Arbitrum RPC (built-in public failover pool if blank)'),
         ('FLASH_CONTRACT_ADDRESS', CONTRACT,   'Deployed NexusFlashReceiver (jdl deploy receiver)'),
         ('GELATO_SPONSOR_API_KEY', '***' if GELATO_SPONSOR_KEY else '', 'Only for jdl deploy gelato (gasless deploy)'),
     ]
@@ -2680,7 +2682,7 @@ def menu_connection():
               f"{'(Arbitrum One ✓)' if cs['chain_id']==42161 else C.YELLOW+'(unexpected chain!)'+C.RESET}")
         print(f"    Block:       {C.CYAN}{cs['block']:,}{C.RESET}")
         print(f"    Gas price:   {C.CYAN}{cs['gas_gwei']:.4f} gwei{C.RESET}")
-        print(f"    RPC type:    {C.BGREEN+'keyed (Alchemy/custom)' if cs['using_key'] else C.YELLOW+'public node (rate-limited)'}{C.RESET}")
+        print(f"    RPC type:    {C.BGREEN+'keyed (Alchemy/custom)' if cs['using_key'] else C.YELLOW+'public failover pool (rate-limited)'}{C.RESET}")
         if WALLET:
             if cs.get('balance_eth') is not None:
                 print(f"    Wallet:      {C.CYAN}{WALLET}{C.RESET}")
@@ -2708,7 +2710,8 @@ def menu_connection():
             print(f"        {C.CYAN}ALCHEMY_ARB_KEY=your_key{C.RESET}   {C.DIM}(from alchemy.com → Arbitrum One){C.RESET}")
             print("      or a full URL:")
             print(f"        {C.CYAN}RPC_URL=https://arb-mainnet.g.alchemy.com/v2/your_key{C.RESET}")
-            print(f"    • The public node {C.DIM}arb1.arbitrum.io/rpc{C.RESET} is tried automatically but is rate-limited.")
+            print(f"    • Public fallbacks {C.DIM}(arb1.arbitrum.io, publicnode, drpc, 1rpc, blastapi){C.RESET}")
+            print(f"      are tried automatically, but are rate-limited.")
     input(f"\n  {C.DIM}Press ENTER…{C.RESET}")
 
 def _run():

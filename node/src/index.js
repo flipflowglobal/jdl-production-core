@@ -11,25 +11,43 @@
 import express from 'express';
 import { scan, hotpathAvailable, HOTPATH_BIN } from './hotpath.js';
 import { makeProvider, chainHealth, contractState } from './chain.js';
+import { buildRpcEndpoints, envChainId, redactRpc } from './rpc.js';
 
 const PORT = Number(process.env.PORT || 8787);
-const RPC_URL = process.env.RPC_URL || process.env.ARB_RPC_URL || 'https://arb1.arbitrum.io/rpc';
+const RPC_ENDPOINTS = buildRpcEndpoints(process.env);
 const CONTRACT = process.env.FLASH_CONTRACT_ADDRESS || '';
-const CHAIN_ID = Number(process.env.CHAIN_ID || 42161);
+const CHAIN_ID = envChainId(process.env);
+const RPC_TIMEOUT_MS_RAW = (process.env.RPC_TIMEOUT_MS || '').trim();
+const RPC_TIMEOUT_MS = RPC_TIMEOUT_MS_RAW === '' ? undefined : Number(RPC_TIMEOUT_MS_RAW);
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
 let provider;
+let providerError = null;
 try {
-  provider = makeProvider(RPC_URL);
+  provider = makeProvider(RPC_ENDPOINTS, { chainId: CHAIN_ID, timeoutMs: RPC_TIMEOUT_MS });
 } catch (e) {
+  providerError = e.message;
   console.error('provider init failed:', e.message);
+}
+
+function rpcStatus() {
+  const activeUrl = provider ? provider.activeEndpoint : (RPC_ENDPOINTS[0] || '');
+  return {
+    rpc: redactRpc(activeUrl),
+    rpcEndpoints: provider ? provider.endpointCount : RPC_ENDPOINTS.length,
+  };
 }
 
 // ── Health ────────────────────────────────────────────────────────────────
 app.get('/health', async (_req, res) => {
-  const out = { ok: true, hotpath: hotpathAvailable(), hotpathBin: HOTPATH_BIN, rpc: RPC_URL };
+  const out = { ok: true, hotpath: hotpathAvailable(), hotpathBin: HOTPATH_BIN, ...rpcStatus() };
+  if (!provider) {
+    out.ok = false;
+    out.chainError = providerError || 'RPC provider not initialized';
+    return res.status(503).json(out);
+  }
   try {
     out.chain = await chainHealth(provider, CHAIN_ID);
   } catch (e) {
@@ -41,6 +59,9 @@ app.get('/health', async (_req, res) => {
 
 // ── Contract state (read-only) ───────────────────────────────────────────
 app.get('/contract', async (_req, res) => {
+  if (!provider) {
+    return res.status(503).json({ error: providerError || 'RPC provider not initialized' });
+  }
   try {
     res.json(await contractState(provider, CONTRACT));
   } catch (e) {
@@ -94,9 +115,11 @@ app.post('/scan', async (req, res) => {
 // Only listen when run directly (not when imported by tests).
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop());
 if (isMain) {
+  const active = rpcStatus();
   app.listen(PORT, () => {
-    console.log(`JDL server on :${PORT}  rpc=${RPC_URL}  hotpath=${hotpathAvailable()}  contract=${CONTRACT || '(none)'}`);
+    console.log(`JDL server on :${PORT}  rpc=${active.rpc} (${active.rpcEndpoints} endpoints, failover)  ` +
+      `hotpath=${hotpathAvailable()}  contract=${CONTRACT || '(none)'}`);
   });
 }
 
-export { app };
+export { app, provider };

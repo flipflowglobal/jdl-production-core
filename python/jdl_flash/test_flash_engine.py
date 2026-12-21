@@ -261,13 +261,19 @@ async def test_live_cycle_records_real_route():
     section('Live Cycle Records the Real Route')
     init_db()
     saved = {k: getattr(_engine, k) for k in
-             ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', '_receipt_status')}
+             ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', '_receipt_status',
+              '_fetch_receipt', 'MAXIMISE_REVENUE')}
     hashes = {'DIRECT': '0x' + 'ab' * 32, 'GELATO': '0x' + 'cd' * 32}
     try:
         _engine.CONTRACT = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
         _engine.LIVE_EXEC = True
         _engine.WEB3_OK = True
+        _engine.MAXIMISE_REVENUE = False
         _engine._receipt_status = lambda tx_hash, timeout=180: 1
+        # An earlier test can leave a cached live Web3 singleton behind; keep
+        # this route-recording test offline by returning no receipt so the
+        # projected-profit path is exercised deterministically.
+        _engine._fetch_receipt = lambda tx_hash, timeout=180: None
         for gelato, route in ((False, 'DIRECT'), (True, 'GELATO')):
             _engine.GELATO_ENABLED = gelato
             d = FlashDaemon()
@@ -498,7 +504,7 @@ async def test_live_cycle_records_realized_profit():
     section('Live Cycle Records Realised Profit')
     init_db()
     keys = ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', 'PRIV_KEY',
-            '_receipt_status', '_fetch_receipt')
+            '_receipt_status', '_fetch_receipt', 'MAXIMISE_REVENUE')
     saved = {k: getattr(_engine, k) for k in keys}
     tx = '0x' + 'a1' * 32
     try:
@@ -507,6 +513,7 @@ async def test_live_cycle_records_realized_profit():
         _engine.LIVE_EXEC = True
         _engine.WEB3_OK = True
         _engine.GELATO_ENABLED = False
+        _engine.MAXIMISE_REVENUE = False
         _engine._receipt_status = lambda tx_hash, timeout=180: 1
         _engine._fetch_receipt = lambda tx_hash, timeout=180: {
             'status': 1, 'gasUsed': 400_000, 'effectiveGasPrice': 10_000_000,

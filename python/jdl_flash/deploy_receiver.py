@@ -31,7 +31,7 @@ from pathlib import Path
 from jdl_flash import broadcast_guard as guard
 from jdl_flash import flash_loan_engine as e
 from jdl_flash import sepolia
-from jdl_flash.rpc_endpoints import PUBLIC_ARB_RPC
+from jdl_flash.rpc_endpoints import public_rpc_endpoints
 
 # Canonical Arbitrum One addresses (NexusFlashReceiver constructor args)
 AAVE_V3_POOL   = "0x794a61358D6845594F94dc1DB02A252b5b4814aD"
@@ -95,7 +95,7 @@ def main() -> int:
 
     print(f"Deployer   : {acct.address}")
     print(f"Network    : {network} (chain {chain})")
-    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, PUBLIC_ARB_RPC, e._mask_rpc_url))
+    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, public_rpc_endpoints(e.CHAIN_ID), e._mask_rpc_url))
     print(f"Balance    : {balance / 1e18:.6f} ETH")
     if balance == 0:
         where = "Arbitrum Sepolia ETH from a faucet" if is_sepolia else "a little Arbitrum One ETH"

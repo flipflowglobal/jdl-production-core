@@ -69,6 +69,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from jdl_flash.rpc_endpoints import PUBLIC_ARB_RPCS, PUBLIC_ARB_SEPOLIA_RPCS
+
 __all__ = [
     "ChainSpec",
     "Platform",
@@ -108,11 +110,7 @@ ARBITRUM_ONE = ChainSpec(
     key="arbitrum",
     chain_id=42161,
     label="Arbitrum One",
-    urls=(
-        "https://arb1.arbitrum.io/rpc",
-        "https://arbitrum-one-rpc.publicnode.com",
-        "https://arb1.arbitrum.gateway.fm",
-    ),
+    urls=PUBLIC_ARB_RPCS,
     required=True,
 )
 
@@ -123,8 +121,8 @@ ETHEREUM = ChainSpec(
     label="Ethereum",
     urls=(
         "https://ethereum-rpc.publicnode.com",
-        "https://eth.llamarpc.com",
-        "https://rpc.ankr.com/eth",
+        "https://eth.drpc.org",
+        "https://1rpc.io/eth",
     ),
     required=False,
 )
@@ -135,10 +133,7 @@ ARBITRUM_SEPOLIA = ChainSpec(
     key="arbitrum-sepolia",
     chain_id=421614,
     label="Arbitrum Sepolia",
-    urls=(
-        "https://sepolia-rollup.arbitrum.io/rpc",
-        "https://arbitrum-sepolia-rpc.publicnode.com",
-    ),
+    urls=PUBLIC_ARB_SEPOLIA_RPCS,
     required=False,
 )
 

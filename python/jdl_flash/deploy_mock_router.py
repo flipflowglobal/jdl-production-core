@@ -40,7 +40,7 @@ from jdl_flash import broadcast_guard as guard
 from jdl_flash import flash_loan_engine as e
 from jdl_flash import sepolia
 from jdl_flash.config import env_int
-from jdl_flash.rpc_endpoints import PUBLIC_ARB_RPC
+from jdl_flash.rpc_endpoints import public_rpc_endpoints
 
 ARTIFACT = Path(__file__).parent / "artifacts" / "MockV3Router.json"
 
@@ -196,7 +196,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                      "Set CHAIN_ID=421614 and an Arbitrum Sepolia RPC_URL in ~/jdl/.env.")
 
     print(f"Wallet     : {acct.address}")
-    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, PUBLIC_ARB_RPC, e._mask_rpc_url))
+    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, public_rpc_endpoints(e.CHAIN_ID), e._mask_rpc_url))
     eth_bal = e._balance(w3, acct.address)
     print(f"Balance    : {eth_bal / 1e18:.6f} ETH")
     if eth_bal == 0:

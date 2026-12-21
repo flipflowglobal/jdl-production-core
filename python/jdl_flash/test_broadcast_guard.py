@@ -102,6 +102,18 @@ def main():
     line = bg.describe_rpc(public, [public], public, mask)
     check("public fallback" not in line, "no warning when the public node is the only endpoint configured")
 
+    from jdl_flash.rpc_endpoints import PUBLIC_ARB_RPCS
+    publics = list(PUBLIC_ARB_RPCS)
+    line = bg.describe_rpc(publics[1], [mine, *publics], publics, mask)
+    check("public fallback" in line,
+          "flags a secondary public endpoint answering while configured endpoints exist")
+    line = bg.describe_rpc(mine, [mine, *publics], publics, mask)
+    check("public fallback" not in line and "SECR***" in line and "SECRETKEY123" not in line,
+          "configured endpoint is masked and not flagged when the full public pool is passed")
+    line = bg.describe_rpc(publics[2], publics, publics, mask)
+    check("public fallback" not in line,
+          "no warning when only the built-in public pool is configured")
+
     cfg.reset()
     print(f"\nResults: {passed}/{passed + failed} passed")
     return 0 if failed == 0 else 1

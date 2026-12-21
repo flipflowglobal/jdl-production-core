@@ -29,7 +29,7 @@ from jdl_flash import broadcast_guard as guard
 from jdl_flash import flash_loan_engine as e
 from jdl_flash import sepolia
 from jdl_flash.config import env_int
-from jdl_flash.rpc_endpoints import PUBLIC_ARB_RPC
+from jdl_flash.rpc_endpoints import public_rpc_endpoints
 
 # 0 = size the loan for maximum profit from the live pool reserves.
 LOAN_USDC = env_int("TESTNET_LOAN_USDC", default=0, minimum=0)
@@ -107,7 +107,7 @@ def main() -> int:
         return _fail(f"Connected to chain {chain}, not Arbitrum Sepolia ({guard.ARBITRUM_SEPOLIA}).")
 
     print(f"Wallet     : {acct.address}")
-    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, PUBLIC_ARB_RPC, e._mask_rpc_url))
+    print(guard.describe_rpc(e.ACTIVE_RPC, e.RPC_ENDPOINTS, public_rpc_endpoints(e.CHAIN_ID), e._mask_rpc_url))
     if e._balance(w3, acct.address) == 0:
         return _fail("Wallet has 0 Sepolia ETH for gas.")
 
