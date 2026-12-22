@@ -40,6 +40,11 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 ┌──────────────────────────────────────────────────┐
 │   python/jdl_flash/  —  Termux engine (package)    │
 │   flash_loan_engine.py  · terminal UI, scan/exec   │
+│   dryrun.py      · `jdl dryrun`: real cycles,      │
+│                    execution forced off (no send)  │
+│   training_page.py · `jdl training`: read-only     │
+│                    view of the training ledger     │
+│   learning_loop.py · quote/gate/outcome ledger     │
 │   config.py      · typed, validating env readers   │
 │   venues.py      · USDC/WETH pools on 4 exchanges  │
 │   fx_engine.py   · currency loops USDC→…→USDC      │
@@ -111,6 +116,8 @@ with no duplicated logic. Other verbs:
 | `./start.sh test` | Run the test suite (full suite on glibc; Python-only on Termux) |
 | `./start.sh verify` | Prove the install can actually execute |
 | `./start.sh status` | Daemon liveness, executions, revenue |
+| `./start.sh dryrun` | Real-data dry-run cycles (`jdl dryrun`); execution forced off, nothing broadcast |
+| `./start.sh training` | Read-only training-data page (`jdl training`) |
 | `./start.sh update` | `git pull` + reinstall |
 
 Extra args pass through: `./start.sh setup --no-start`, `./start.sh test --quick`.
@@ -167,6 +174,8 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl golive [status\|stop] [--from STEP] [--dry-run-hours H]` | Every go-live step in order, check → fix → re-check, resumable (`scripts/golive.sh` = `jdl update` + this) |
 | `jdl connectivity` | Prove each runtime reaches the chain and is on the right chain id |
 | `jdl status` | One-shot snapshot: daemon liveness, execution count, revenue |
+| `jdl dryrun [--cycles N] [--interval SEC] [--json]` | Run real-data cycles with execution forced off for the whole run; prints each cycle's true result (`TESTNET` / `OFFLINE` / `NO_EDGE` / `DRY` / `ERROR`) and persists quotes/decisions as `dry_run=1`. `--cycles 0` runs until Ctrl+C, `--interval` overrides the daemon cadence, `--json` emits NDJSON |
+| `jdl training [--host H] [--port P] [--refresh SEC] [--limit N] [--db PATH] [--out FILE] [--json]` | Read-only page (`/`) + `/data.json` over the learning loop's training data (quotes, gate decisions, risk outcomes, route allocation); never creates or migrates the database. `--out` writes one HTML page and exits, `--json` prints the model and exits |
 | `jdl show flashloans [--interval N] [--once]` | Stream live activity/logs (`--once` for a single snapshot) |
 | `jdl integrate [--watch] [--interval N]` | Verify wiring: `.env`, RPC, contract, daemon (`--watch` loops) |
 | `jdl install` | Detect platform, install every dependency (python/node/hardhat/foundry/rust), auto-wire `.env` |

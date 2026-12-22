@@ -94,6 +94,16 @@ _PACKAGED_TESTS = [
     # The read-only edge-reality analyzer that measures whether any real fill
     # has ever landed before trusting the decision gate's assumptions.
     "test_edge_reality.py",
+    # The real-data dry-run cycle runner (`jdl dryrun`): execution forced off
+    # for the whole run with flags restored, per-cycle true results
+    # (TESTNET/OFFLINE/NO_EDGE/DRY), NDJSON output, cadence loop and flag
+    # restoration on every exit path.
+    "test_dryrun.py",
+    # The read-only learning-loop training-data page (`jdl training`):
+    # read-only SQLite access (never creates files/tables), honest missing/
+    # empty/corrupt states, HTML escaping + CSP/no-JS meta refresh, HTML/JSON
+    # routes, 404/405 handling and the --out/--json CLI.
+    "test_training_page.py",
 ]
 
 
@@ -136,6 +146,20 @@ def cmd_swarm(_args: argparse.Namespace) -> int:
     from jdl_flash.swarm_daemon import main as swarm_daemon_main
 
     return swarm_daemon_main()
+
+
+def cmd_dryrun(args: argparse.Namespace) -> int:
+    """`jdl dryrun` — real-data cycles with execution forced off; never broadcasts."""
+    from jdl_flash import dryrun
+
+    return dryrun.run_cli(args.cycles, args.interval, args.json_mode)
+
+
+def cmd_training(args: argparse.Namespace) -> int:
+    """`jdl training` — read-only training-data page / JSON over the learning ledger."""
+    from jdl_flash import training_page
+
+    return training_page.run(args)
 
 
 def cmd_supervisor(args: argparse.Namespace) -> int:
@@ -618,6 +642,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--interval", type=float, default=5.0, help="seconds between refreshes (default: 5)")
     p_show.add_argument("--once", action="store_true", help="print a single snapshot and exit")
     p_show.set_defaults(func=cmd_show)
+
+    from jdl_flash import dryrun as _dryrun
+
+    p_dryrun = sub.add_parser(
+        "dryrun",
+        help="run real-data cycles with execution forced off — true quotes, never "
+             "broadcast (`jdl dryrun --help`)",
+    )
+    _dryrun.add_arguments(p_dryrun)
+    p_dryrun.set_defaults(func=cmd_dryrun)
+
+    from jdl_flash import training_page as _training_page
+
+    p_training = sub.add_parser(
+        "training",
+        help="read-only page + /data.json of the learning loop's training data "
+             "(`jdl training --help`)",
+    )
+    _training_page.add_arguments(p_training)
+    p_training.set_defaults(func=cmd_training)
 
     # Go-live readiness preflight: every blocking precondition for trading.
     from jdl_flash.readiness import main as _readiness_main

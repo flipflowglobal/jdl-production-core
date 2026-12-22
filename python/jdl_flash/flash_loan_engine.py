@@ -21,7 +21,7 @@ import traceback
 from datetime   import datetime
 from pathlib    import Path
 from typing     import Dict, List, Optional, Tuple
-from dataclasses import dataclass
+from dataclasses import asdict as _dataclass_asdict, dataclass
 from dotenv     import load_dotenv
 
 try:
@@ -1037,6 +1037,13 @@ class RealQuoteScanner:
         self._pools = list(pools) if pools is not None else None
         self._contract = CONTRACT if contract is None else contract
         self._direct: Optional[bool] = None
+        # The last real round-trip quote this scanner priced (even when below
+        # MIN_PROFIT_USD, when no Opportunity is returned). Cleared at the start
+        # of every scan so a dry-run cycle never reports a stale quote.
+        self.last_quote: Optional[dict] = None
+        # Forced by a dry-run cycle: observations are then recorded as
+        # dry_run=1/live_exec=0 even if the process LIVE_EXEC flag was true.
+        self.force_dry_run: bool = False
 
     def ready(self) -> bool:
         return CHAIN_ID == 42161 and self.quoter.ready()
@@ -1222,6 +1229,7 @@ class RealQuoteScanner:
     def scan_sized(self, hi_usdc: float = None) -> Optional[Opportunity]:
         """Like scan(), but at the most profitable size in
         [SIZE_PROBE_USD, hi_usdc] (default MAX_LOAN_USD) instead of a fixed one."""
+        self.last_quote = None
         hi = MAX_LOAN_USD if hi_usdc is None else hi_usdc
         found = self.best_sized(self.SIZE_PROBE_USD, hi)
         if not found:
@@ -1230,6 +1238,7 @@ class RealQuoteScanner:
         return self._opportunity(loan_usdc, best)
 
     def scan(self, loan_usdc: float = None) -> Optional[Opportunity]:
+        self.last_quote = None
         loan_usdc = loan_usdc if loan_usdc is not None else REAL_LOAN_USD
         best = self.best_roundtrip(loan_usdc)
         if not best:
@@ -1241,6 +1250,7 @@ class RealQuoteScanner:
         profit_base, buy, sell, usdc_out, weth_mid = best
         profit_usd = profit_base / 1e6
         route = f'{buy.label} -> {sell.label}'
+        clears = profit_usd >= MIN_PROFIT_USD
         # Persist every best quote the scanner prices — positive, negative and
         # sub-floor alike — so route edge density is measured from the full
         # quote stream. Recording happens before the MIN_PROFIT_USD early
@@ -1253,17 +1263,27 @@ class RealQuoteScanner:
                 gas_usd = max(0.0, float(feed_gas() or 0.0))
             except Exception as ex:
                 logging.warning(f'quote observation: gas_usd read failed: {ex}')
+        forced_dry = bool(getattr(self, 'force_dry_run', False))
+        is_dry = (not LIVE_EXEC) or forced_dry
+        is_live = bool(LIVE_EXEC) and not forced_dry
+        self.last_quote = {
+            'route': route, 'loan_usd': loan_usdc, 'profit_usd': profit_usd,
+            'gas_usd': gas_usd, 'net_usd': profit_usd - gas_usd,
+            'clears_min_profit': clears, 'dry_run': is_dry, 'live_exec': is_live,
+            'chain_id': CHAIN_ID, 'buy_pool': buy.address, 'sell_pool': sell.address,
+            'source': 'POOL_QUOTERS',
+        }
         try:
             from jdl_flash import learning_loop as _ll
             _ll.record_quote_observation(
                 route=route, loan_usd=loan_usdc, profit_usd=profit_usd,
-                gas_usd=gas_usd, clears_min_profit=profit_usd >= MIN_PROFIT_USD,
-                dry_run=not LIVE_EXEC, live_exec=bool(LIVE_EXEC),
+                gas_usd=gas_usd, clears_min_profit=clears,
+                dry_run=is_dry, live_exec=is_live,
                 chain_id=CHAIN_ID, buy_pool=buy.address, sell_pool=sell.address,
                 source='POOL_QUOTERS', db_path=DB_PATH)
         except Exception as ex:
             logging.warning(f'quote observation not recorded: {ex}')
-        if profit_usd < MIN_PROFIT_USD:
+        if not clears:
             return None                              # no real edge (expected, efficient market)
         spread = profit_usd / max(loan_usdc, 1e-9)
         # Router mode only ever scans Uniswap pools, whose fee tiers protocol 0 takes.
@@ -1821,6 +1841,35 @@ def execution_route() -> str:
     return 'GELATO' if GELATO_ENABLED else 'DIRECT'
 
 
+def _opportunity_result(opp: 'Opportunity', gas_usd: float) -> Dict[str, object]:
+    """JSON-safe summary of an Opportunity for a cycle result."""
+    return {
+        'type': opp.type, 'asset': opp.asset, 'token_inter': opp.token_inter,
+        'loan_usd': float(opp.loan_usd), 'profit_usd': float(opp.profit_usd),
+        'gas_usd': float(gas_usd), 'net_usd': float(opp.profit_usd) - float(gas_usd),
+        'buy_fee': int(opp.buy_fee), 'sell_fee': int(opp.sell_fee),
+        'dex_type': int(opp.dex_type), 'source': opp.source,
+        'route': opp.route_label, 'spread': float(opp.spread),
+        'buy_pool': opp.buy_pool, 'sell_pool': opp.sell_pool,
+        'path': list(opp.path), 'fees': list(opp.fees), 'pools': list(opp.pools),
+    }
+
+
+def _gate_result(gate: object) -> Dict[str, object]:
+    """JSON-safe summary of a LearningGateDecision."""
+    return _dataclass_asdict(gate)
+
+
+def _calldata_result(data: Optional[str]) -> Dict[str, object]:
+    """Truthful status of an ABI-encoded calldata build (never claims success)."""
+    if data:
+        n = (len(data) - 2) // 2 if data.startswith('0x') else len(data)
+        return {'built': True, 'bytes': n, 'selector': data[:10], 'error': None}
+    reason = ('web3 is not installed (WEB3_OK=False)' if not WEB3_OK
+              else 'ABI encoding failed (see warning log)')
+    return {'built': False, 'bytes': 0, 'selector': None, 'error': reason}
+
+
 class FlashDaemon:
     def __init__(self):
         self.feed    = PriceFeed()
@@ -1832,6 +1881,7 @@ class FlashDaemon:
         self.cycle   = 0
         self.errors  = 0
         self.blocked = 0
+        self.last_cycle: Optional[Dict[str, object]] = None
         self._announced = False     # pools line printed once, on the first live cycle
         self.fx      = self._build_fx() if FX_ENABLED else None
         self.cadence = self._build_cadence(CYCLE_SEC)
@@ -1896,6 +1946,22 @@ class FlashDaemon:
         e = report.edge
         if e is None:
             return None
+        # Persist the verified currency loop as a quote observation too, so
+        # FX routes are measured and fed back into the learning loop exactly
+        # like the two-leg classic quotes. Best-effort: never breaks scanning.
+        try:
+            from jdl_flash import learning_loop as _ll
+            _ll.record_quote_observation(
+                route=e.label, loan_usd=e.amount_in / 1e6,
+                profit_usd=e.net_usd, gas_usd=e.est_gas_usd,
+                clears_min_profit=(e.net_usd - e.est_gas_usd) >= MIN_PROFIT_USD,
+                dry_run=not LIVE_EXEC, live_exec=bool(LIVE_EXEC),
+                chain_id=CHAIN_ID,
+                buy_pool=e.cycle[0].pool if e.cycle else None,
+                sell_pool=e.cycle[-1].pool if e.cycle else None,
+                source='FX_QUOTER', db_path=DB_PATH)
+        except Exception as ex:
+            logging.warning(f'fx quote observation not recorded: {ex}')
         db_exec("""
             INSERT INTO opportunities(id,type,chain,protocol,profit_usd,status,details,found_at)
             VALUES(?,?,?,?,?,?,?,?)""",
@@ -1921,215 +1987,327 @@ class FlashDaemon:
         from jdl_flash.fx_engine import gas_units_for
         return opp.profit_usd - self.feed.gas_usd(gas_units_for(len(opp.fees) or 2))
 
-    async def cycle_run(self, verbose: bool = True):
-        self.cycle += 1
-        ts      = datetime.now().strftime('%H:%M:%S')
-        eth_p   = self.feed.eth_price()
-        gas_g   = self.feed.gas_gwei()
-        gas_usd = self.feed.gas_usd()
-        if self.rqs.ready():
-            describe = getattr(self.rqs, 'describe', None)
-            if describe and not self._announced:
-                self._announced = True
-                line = describe()
-                logging.info(f'scanning {line}')
-                if verbose:
-                    print(f"  {C.CYAN}Scanning {line}{C.RESET}")
-            # Real on-chain quotes only. MAXIMISE_REVENUE sizes every fee
-            # pair from SIZE_PROBE_USD up to MAX_LOAN_USD; otherwise a fixed
-            # REAL_LOAN_USD.
-            opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
-                   else self.rqs.scan(REAL_LOAN_USD))
-            if self.fx is not None:
-                try:
-                    fx_opp = self._fx_opportunity()
-                except Exception as ex:            # the currency scan never breaks the cycle
-                    logging.warning(f'fx: {ex}')
-                    fx_opp = None
-                if fx_opp is not None and (opp is None or self._after_gas(fx_opp) > self._after_gas(opp)):
-                    opp = fx_opp
-                r = self.fx.report
-                if verbose and (self.cycle == 1 or self.cycle % 20 == 0 or r.verified or r.note):
-                    print(f"  {C.DIM}[{ts}]       {self.fx.summary()}{C.RESET}")
-            if self.cadence is not None:
-                was_hot = self.cadence.hot()
-                if self._dislocation_event(opp, self.fx.report if self.fx is not None else None):
-                    self.cadence.record_event()
-                if verbose and self.cadence.hot() != was_hot:
-                    print(f"  {C.DIM}[{ts}]       cadence: "
-                          + (f"market moving — scanning every {self.cadence.interval():.1f}s"
-                             if self.cadence.hot() else f"quiet again — every {self.cadence.base_sec:g}s")
-                          + C.RESET)
-        elif IS_TESTNET:
-            # Not a connection fault, so no reconnect: there is nothing on Sepolia
-            # for these routes to quote. Said every cycle rather than once, so a
-            # daemon left running on the wrong chain can't look like it's working.
-            if verbose:
-                print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} {RealQuoteScanner.NOT_ON_TESTNET}{C.RESET}")
-            return
-        else:
-            if verbose:
-                print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} no live RPC — refusing to "
-                      f"fabricate data (real-data-only). Set RPC_URL/ALCHEMY_ARB_KEY.{C.RESET}")
-            self.errors += 1
-            reset_w3()                 # drop dead connection → next cycle re-runs failover
-            self.feed = PriceFeed()    # rebuild feed against the next endpoint
-            self.rqs  = RealQuoteScanner(self.feed)
-            return
-        if not opp:
-            if verbose:
-                print(f"  {C.DIM}[{ts}] #{self.cycle:04d} scanning — no edge detected  eth=${eth_p:,.0f}  gas={gas_g:.3f}gwei{C.RESET}")
-            return
-        print(f"  {C.BGREEN}[{ts}]{C.RESET} {C.BOLD}EDGE FOUND{C.RESET}"
-              f"  profit={C.BYELLOW}${opp.profit_usd:.3f}{C.RESET}"
-              f"  loan={C.BCYAN}${opp.loan_usd:,.0f}{C.RESET}"
-              f"  route={opp.route_label}"
-              f"  src={C.DIM}{opp.source}{C.RESET}")
-        route = execution_route()
-        tx_hash = None
-        mode    = 'SCAN'
-        # The learning loop's EV gate runs for every found opportunity, in every
-        # mode, and persists its verdict: route fill posterior (from real
-        # ``risk_events`` outcomes) -> conservative p_fill lower bound -> EV.
-        # In LIVE mode a denied gate — or one that could not be evaluated — stops
-        # the broadcast; in DRY/SCAN modes the decision is recorded for learning.
-        gate = None
+    async def cycle_run(self, verbose: bool = True, dry_run: bool = False):
+        """Run one real-data cycle and return its structured result.
+
+        ``dry_run=True`` forces execution off for the duration: the module
+        ``LIVE_EXEC`` flag is set False and the quote scanner is forced to
+        record ``dry_run=1/live_exec=0`` observations, then both are restored
+        in ``finally`` — even if the cycle raises. No executor is ever called
+        in this mode. The result dict is also stored on ``self.last_cycle``.
+        """
+        global LIVE_EXEC
+        prev_live = LIVE_EXEC
+        orig_rqs = self.rqs
+        had_force = hasattr(orig_rqs, 'force_dry_run')
+        saved_force = getattr(orig_rqs, 'force_dry_run', False)
         try:
-            from jdl_flash import learning_loop as _ll
-            if CONTRACT and WEB3_OK and LIVE_EXEC:
-                learn_mode = _ll.MODE_LIVE
-            elif CONTRACT and WEB3_OK:
-                learn_mode = _ll.MODE_DRY
-            else:
-                learn_mode = _ll.MODE_SCAN
-            gate = _ll.evaluate_trade(
-                route=opp.route_label, loan_usd=opp.loan_usd,
-                profit_usd=opp.profit_usd, gas_usd=gas_usd,
-                mode=learn_mode, chain_id=CHAIN_ID)
-        except Exception as ex:
-            logging.error(f'learning gate: {ex}')
-            gate = None
-        try:
-            if CONTRACT and WEB3_OK and LIVE_EXEC:
-                # Risk gate — the last thing between a projected edge and a signed
-                # transaction. Blocks on the kill switch, an open failure breaker,
-                # the daily loss cap, an oversized loan or a sub-floor profit.
-                decision = self.risk.check(opp.loan_usd, opp.profit_usd)
-                if not decision.allowed:
-                    _risk_record(self.risk, 'record_blocked', decision, route=opp.route_label)
-                    self.blocked += 1
-                    mode = 'BLOCKED'
-                elif gate is None or not gate.allowed:
-                    reason = gate.reason if gate is not None else 'EV gate evaluation failed'
-                    _risk_record(
-                        self.risk, 'record_skip',
-                        f'{route} {opp.type} {opp.asset} — EV gate denied: {reason}',
-                        route=opp.route_label)
-                    logging.warning(f'ev gate denied: {reason}')
-                    mode = 'GATE'
+            if dry_run:
+                LIVE_EXEC = False
+                if had_force:
+                    orig_rqs.force_dry_run = True
+            self.cycle += 1
+            ts      = datetime.now().strftime('%H:%M:%S')
+            result: Dict[str, object] = {
+                'cycle': self.cycle, 'ts': time.time(), 'time': ts,
+                'chain_id': CHAIN_ID, 'dry_run': bool(dry_run),
+                'mode': 'ERROR', 'reason': '', 'market': None, 'quote': None,
+                'edge': None, 'gate': None, 'calldata': None, 'tx_hash': None,
+            }
+
+            def finish(mode: str, reason: str = '') -> Dict[str, object]:
+                result['mode'] = mode
+                result['reason'] = reason
+                self.last_cycle = result
+                return result
+
+            try:
+                eth_p   = self.feed.eth_price()
+                gas_g   = self.feed.gas_gwei()
+                gas_usd = self.feed.gas_usd()
+                result['market'] = {'eth_usd': eth_p, 'gas_gwei': gas_g, 'gas_usd': gas_usd}
+                if self.rqs.ready():
+                    describe = getattr(self.rqs, 'describe', None)
+                    if describe and not self._announced:
+                        self._announced = True
+                        line = describe()
+                        logging.info(f'scanning {line}')
+                        if verbose:
+                            print(f"  {C.CYAN}Scanning {line}{C.RESET}")
+                    # Real on-chain quotes only. MAXIMISE_REVENUE sizes every fee
+                    # pair from SIZE_PROBE_USD up to MAX_LOAN_USD; otherwise a fixed
+                    # REAL_LOAN_USD.
+                    opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
+                           else self.rqs.scan(REAL_LOAN_USD))
+                    last_quote = getattr(self.rqs, 'last_quote', None)
+                    result['quote'] = dict(last_quote) if isinstance(last_quote, dict) else last_quote
+                    if self.fx is not None:
+                        try:
+                            fx_opp = self._fx_opportunity()
+                        except Exception as ex:            # the currency scan never breaks the cycle
+                            logging.warning(f'fx: {ex}')
+                            fx_opp = None
+                        if fx_opp is not None and (opp is None or self._after_gas(fx_opp) > self._after_gas(opp)):
+                            opp = fx_opp
+                        r = self.fx.report
+                        if verbose and (self.cycle == 1 or self.cycle % 20 == 0 or r.verified or r.note):
+                            print(f"  {C.DIM}[{ts}]       {self.fx.summary()}{C.RESET}")
+                    if self.cadence is not None:
+                        was_hot = self.cadence.hot()
+                        if self._dislocation_event(opp, self.fx.report if self.fx is not None else None):
+                            self.cadence.record_event()
+                        if verbose and self.cadence.hot() != was_hot:
+                            print(f"  {C.DIM}[{ts}]       cadence: "
+                                  + (f"market moving — scanning every {self.cadence.interval():.1f}s"
+                                     if self.cadence.hot() else f"quiet again — every {self.cadence.base_sec:g}s")
+                                  + C.RESET)
+                elif IS_TESTNET:
+                    # Not a connection fault, so no reconnect: there is nothing on Sepolia
+                    # for these routes to quote. Said every cycle rather than once, so a
+                    # daemon left running on the wrong chain can't look like it's working.
+                    if verbose:
+                        print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} {RealQuoteScanner.NOT_ON_TESTNET}{C.RESET}")
+                    return finish('TESTNET', RealQuoteScanner.NOT_ON_TESTNET)
                 else:
-                    # True once something has actually been put on the wire, so a
-                    # route the executor declined (costing nothing) is never
-                    # confused with a broadcast that failed (costing gas).
-                    broadcast = False
-                    if route == 'GELATO':
-                        # Gasless: Gelato pays gas from profit and only returns a tx
-                        # once it has waited for ExecSuccess, so the hash is already
-                        # an on-chain-confirmed execution.
-                        tx_hash = self.gelato_exec.send(opp)
-                        # Gelato only returns a hash after ExecSuccess, so a hash
-                        # here means executed and a None means Gelato never got
-                        # it on-chain (and charged no fee).
-                        broadcast = bool(tx_hash)
+                    if verbose:
+                        print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} no live RPC — refusing to "
+                              f"fabricate data (real-data-only). Set RPC_URL/ALCHEMY_ARB_KEY.{C.RESET}")
+                    self.errors += 1
+                    reset_w3()                 # drop dead connection → next cycle re-runs failover
+                    self.feed = PriceFeed()    # rebuild feed against the next endpoint
+                    self.rqs  = RealQuoteScanner(self.feed)
+                    return finish('OFFLINE', 'no live RPC — refusing to fabricate data (real-data-only)')
+                if not opp:
+                    quote = result['quote']
+                    if verbose:
+                        print(f"  {C.DIM}[{ts}] #{self.cycle:04d} scanning — no edge detected  eth=${eth_p:,.0f}  gas={gas_g:.3f}gwei{C.RESET}")
+                        if dry_run and isinstance(quote, dict):
+                            print(f"  {C.DIM}[{ts}]       best quote: {quote['route']}  "
+                                  f"loan=${quote['loan_usd']:,.0f}  profit=${quote['profit_usd']:+.4f}  "
+                                  f"gas=${quote['gas_usd']:.4f}  net=${quote['net_usd']:+.4f}  "
+                                  f"clears_min_profit={bool(quote['clears_min_profit'])}  "
+                                  f"(MIN_PROFIT_USD=${MIN_PROFIT_USD:g}) — not broadcast, not recorded{C.RESET}")
+                        elif dry_run:
+                            print(f"  {C.DIM}[{ts}]       no live round-trip quote returned — not broadcast, not recorded{C.RESET}")
+                    if isinstance(quote, dict):
+                        if quote.get('clears_min_profit'):
+                            reason = 'quote cleared MIN_PROFIT_USD but produced no Opportunity'
+                        else:
+                            reason = (f"best quote net ${quote['net_usd']:+.4f} below "
+                                      f"MIN_PROFIT_USD=${MIN_PROFIT_USD:g}")
                     else:
-                        tx_hash = self.nexus.send(opp)       # real on-chain broadcast (owner pays gas)
-                        # Real-data-only fix: a broadcast hash is NOT proof of success —
-                        # the tx can still revert. Await the receipt and only keep
-                        # tx_hash (→ record revenue) if it mined with status==1. A
-                        # revert/timeout nulls it, so mode becomes FAILED and nothing
-                        # is recorded.
-                        broadcast = bool(tx_hash)
-                        if tx_hash and _receipt_status(tx_hash) != 1:
-                            logging.warning(f'cycle: broadcast {tx_hash} did not confirm '
-                                            f'status==1 — not recording revenue')
-                            tx_hash = None
-                    mode = 'LIVE' if tx_hash else ('FAILED' if broadcast else 'SKIPPED')
-                    # Ledger the outcome. The distinction that matters is whether
-                    # anything actually reached the chain:
-                    #
-                    #   broadcast + confirmed  -> success, closes the breaker
-                    #   broadcast, not confirmed -> failure; gas was spent, so it
-                    #       counts against the daily cap and advances the breaker
-                    #   never broadcast -> skip; costs nothing, touches neither
-                    #
-                    # That last case is the one worth being careful about. send()
-                    # returns None when its pre-flight eth_call shows the route
-                    # would revert — which in an efficient market is the *normal*
-                    # outcome, many times an hour. Charging those the estimated
-                    # gas and advancing the breaker (as this did originally) would
-                    # trip it every three cycles and reach MAX_DAILY_LOSS_USD
-                    # within the hour, on a bot that had spent nothing at all.
-                    if tx_hash:
-                        # What the trade actually made, read from its receipt —
-                        # not the quote-time projection (see realize_execution).
-                        real_profit, real_gas, realized = realize_execution(
-                            tx_hash, route, opp, PRIV_KEY, CONTRACT, gas_usd, eth_p)
-                        _risk_record(self.risk, 'record_success', real_profit, real_gas,
-                                     tx_hash, route=opp.route_label)
-                    elif broadcast:
-                        tripped = _risk_record(
-                            self.risk, 'record_failure',
-                            gas_usd, f'{route} {opp.type} {opp.asset} — broadcast unconfirmed',
-                            route=opp.route_label)
-                        if not tripped.allowed:
-                            print(f"  {C.RED}  ⏸ {tripped.reason}{C.RESET}")
-                            logging.warning(f'risk: {tripped.reason}')
-                    else:
+                        reason = 'no pool answered with a round-trip quote'
+                    return finish('NO_EDGE', reason)
+                print(f"  {C.BGREEN}[{ts}]{C.RESET} {C.BOLD}EDGE FOUND{C.RESET}"
+                      f"  profit={C.BYELLOW}${opp.profit_usd:.3f}{C.RESET}"
+                      f"  loan={C.BCYAN}${opp.loan_usd:,.0f}{C.RESET}"
+                      f"  route={opp.route_label}"
+                      f"  src={C.DIM}{opp.source}{C.RESET}")
+                result['edge'] = _opportunity_result(opp, gas_usd)
+                route = execution_route()
+            except Exception as e:
+                logging.error(f'cycle: {e}')
+                self.errors += 1
+                return finish('ERROR', str(e))
+            tx_hash = None
+            mode    = 'SCAN'
+            # The learning loop's EV gate runs for every found opportunity, in every
+            # mode, and persists its verdict: route fill posterior (from real
+            # ``risk_events`` outcomes) -> conservative p_fill lower bound -> EV.
+            # In LIVE mode a denied gate — or one that could not be evaluated — stops
+            # the broadcast; in DRY/SCAN modes the decision is recorded for learning.
+            gate = None
+            try:
+                from jdl_flash import learning_loop as _ll
+                if dry_run:
+                    learn_mode = _ll.MODE_DRY
+                elif CONTRACT and WEB3_OK and LIVE_EXEC:
+                    learn_mode = _ll.MODE_LIVE
+                elif CONTRACT and WEB3_OK:
+                    learn_mode = _ll.MODE_DRY
+                else:
+                    learn_mode = _ll.MODE_SCAN
+                gate = _ll.evaluate_trade(
+                    route=opp.route_label, loan_usd=opp.loan_usd,
+                    profit_usd=opp.profit_usd, gas_usd=gas_usd,
+                    mode=learn_mode, chain_id=CHAIN_ID)
+                result['gate'] = _gate_result(gate)
+            except Exception as ex:
+                logging.error(f'learning gate: {ex}')
+                gate = None
+            try:
+                if CONTRACT and WEB3_OK and LIVE_EXEC and not dry_run:
+                    # Risk gate — the last thing between a projected edge and a signed
+                    # transaction. Blocks on the kill switch, an open failure breaker,
+                    # the daily loss cap, an oversized loan or a sub-floor profit.
+                    decision = self.risk.check(opp.loan_usd, opp.profit_usd)
+                    if not decision.allowed:
+                        _risk_record(self.risk, 'record_blocked', decision, route=opp.route_label)
+                        self.blocked += 1
+                        mode = 'BLOCKED'
+                    elif gate is None or not gate.allowed:
+                        gate_reason = gate.reason if gate is not None else 'EV gate evaluation failed'
                         _risk_record(
                             self.risk, 'record_skip',
-                            f'{route} {opp.type} {opp.asset} — not broadcast '
-                            f'(pre-flight simulation or executor declined)',
+                            f'{route} {opp.type} {opp.asset} — EV gate denied: {gate_reason}',
                             route=opp.route_label)
-            elif CONTRACT and WEB3_OK and not LIVE_EXEC:
-                build_initiate_calldata(opp)                 # prove calldata path, never broadcast
-                mode = 'DRY'
-            else:
-                mode = 'SCAN'                                # no contract — observe real edge only
+                        logging.warning(f'ev gate denied: {gate_reason}')
+                        mode = 'GATE'
+                    else:
+                        # True once something has actually been put on the wire, so a
+                        # route the executor declined (costing nothing) is never
+                        # confused with a broadcast that failed (costing gas).
+                        broadcast = False
+                        if route == 'GELATO':
+                            # Gasless: Gelato pays gas from profit and only returns a tx
+                            # once it has waited for ExecSuccess, so the hash is already
+                            # an on-chain-confirmed execution.
+                            tx_hash = self.gelato_exec.send(opp)
+                            # Gelato only returns a hash after ExecSuccess, so a hash
+                            # here means executed and a None means Gelato never got
+                            # it on-chain (and charged no fee).
+                            broadcast = bool(tx_hash)
+                        else:
+                            tx_hash = self.nexus.send(opp)       # real on-chain broadcast (owner pays gas)
+                            # Real-data-only fix: a broadcast hash is NOT proof of success —
+                            # the tx can still revert. Await the receipt and only keep
+                            # tx_hash (→ record revenue) if it mined with status==1. A
+                            # revert/timeout nulls it, so mode becomes FAILED and nothing
+                            # is recorded.
+                            broadcast = bool(tx_hash)
+                            if tx_hash and _receipt_status(tx_hash) != 1:
+                                logging.warning(f'cycle: broadcast {tx_hash} did not confirm '
+                                                f'status==1 — not recording revenue')
+                                tx_hash = None
+                        result['tx_hash'] = tx_hash
+                        mode = 'LIVE' if tx_hash else ('FAILED' if broadcast else 'SKIPPED')
+                        # Ledger the outcome. The distinction that matters is whether
+                        # anything actually reached the chain:
+                        #
+                        #   broadcast + confirmed  -> success, closes the breaker
+                        #   broadcast, not confirmed -> failure; gas was spent, so it
+                        #       counts against the daily cap and advances the breaker
+                        #   never broadcast -> skip; costs nothing, touches neither
+                        #
+                        # That last case is the one worth being careful about. send()
+                        # returns None when its pre-flight eth_call shows the route
+                        # would revert — which in an efficient market is the *normal*
+                        # outcome, many times an hour. Charging those the estimated
+                        # gas and advancing the breaker (as this did originally) would
+                        # trip it every three cycles and reach MAX_DAILY_LOSS_USD
+                        # within the hour, on a bot that had spent nothing at all.
+                        if tx_hash:
+                            # What the trade actually made, read from its receipt —
+                            # not the quote-time projection (see realize_execution).
+                            real_profit, real_gas, realized = realize_execution(
+                                tx_hash, route, opp, PRIV_KEY, CONTRACT, gas_usd, eth_p)
+                            _risk_record(self.risk, 'record_success', real_profit, real_gas,
+                                         tx_hash, route=opp.route_label)
+                        elif broadcast:
+                            tripped = _risk_record(
+                                self.risk, 'record_failure',
+                                gas_usd, f'{route} {opp.type} {opp.asset} — broadcast unconfirmed',
+                                route=opp.route_label)
+                            if not tripped.allowed:
+                                print(f"  {C.RED}  ⏸ {tripped.reason}{C.RESET}")
+                                logging.warning(f'risk: {tripped.reason}')
+                        else:
+                            _risk_record(
+                                self.risk, 'record_skip',
+                                f'{route} {opp.type} {opp.asset} — not broadcast '
+                                f'(pre-flight simulation or executor declined)',
+                                route=opp.route_label)
+                elif dry_run:
+                    # Never broadcast: build calldata to prove the execution path
+                    # when web3 is available (even without a deployed contract).
+                    calldata_hex = build_initiate_calldata(opp) if WEB3_OK else None
+                    cal = _calldata_result(calldata_hex)
+                    result['calldata'] = cal
+                    mode = 'DRY'
+                    gate_ok = gate is not None and gate.allowed
+                    if verbose:
+                        if gate is not None:
+                            gate_line = (f"gate={'allowed' if gate_ok else 'DENIED'}  "
+                                         f"p_fill={gate.p_fill:.6g}  EV=${gate.expected_value_usd:+.4f}  "
+                                         f"({gate.reason})")
+                        else:
+                            gate_line = "gate=UNAVAILABLE (EV evaluation failed)"
+                        print(f"  {C.BYELLOW}  • DRY-RUN{C.RESET} {gate_line} · never broadcast — "
+                              f"{C.DIM}not recorded as revenue{C.RESET}")
+                        if cal['built']:
+                            print(f"  {C.DIM}    calldata built: {cal['bytes']} bytes, "
+                                  f"selector {cal['selector']}{C.RESET}")
+                        else:
+                            print(f"  {C.RED}    calldata NOT built: {cal['error']}{C.RESET}")
+                    gate_text = ('allowed' if gate_ok else
+                                 f"denied: {gate.reason if gate is not None else 'EV evaluation failed'}")
+                    cal_text = (f"calldata built ({cal['bytes']} bytes)" if cal['built']
+                                else f"calldata not built ({cal['error']})")
+                    return finish('DRY', f"never broadcast; gate {gate_text}; {cal_text}")
+                elif CONTRACT and WEB3_OK and not LIVE_EXEC:
+                    calldata_hex = build_initiate_calldata(opp)  # prove calldata path, never broadcast
+                    result['calldata'] = _calldata_result(calldata_hex)
+                    mode = 'DRY'
+                else:
+                    mode = 'SCAN'                                # no contract — observe real edge only
 
-            # Revenue is recorded ONLY for a confirmed on-chain execution, with
-            # the route it actually took. DRY/SCAN/SKIPPED/BLOCKED/FAILED never are.
-            if mode == 'LIVE' and tx_hash:
-                net = RevenueTracker.log(
-                    opp.type, route, opp.asset,
-                    opp.loan_usd, real_profit, real_gas, tx_hash, 1,
-                    realized=realized, projected=opp.profit_usd)
-                total = RevenueTracker.total()
-                basis = 'realised' if realized else 'PROJECTED — receipt unreadable'
-                print(f"  {C.BGREEN}  ✓ LIVE via {route}{C.RESET}  hash={C.DIM}{tx_hash[:18]}...{C.RESET}  "
-                      f"net={C.BYELLOW}${net:.3f}{C.RESET} {C.DIM}({basis}; quoted ${opp.profit_usd:.3f}){C.RESET}")
-                print(f"  {C.CYAN}  revenue ${total:,.2f} recorded · profit swept to the owner wallet in this tx{C.RESET}")
-            elif mode == 'BLOCKED':
-                print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
-                      f"{C.DIM}not broadcast, not recorded{C.RESET}")
-            elif mode == 'GATE':
-                reason = gate.reason if gate is not None else 'EV gate evaluation failed'
-                print(f"  {C.BYELLOW}  ⏸ EV GATE{C.RESET} {reason} — "
-                      f"{C.DIM}not broadcast, not recorded{C.RESET}")
-            elif mode == 'FAILED':
+                # Revenue is recorded ONLY for a confirmed on-chain execution, with
+                # the route it actually took. DRY/SCAN/SKIPPED/BLOCKED/FAILED never are.
+                if mode == 'LIVE' and tx_hash:
+                    net = RevenueTracker.log(
+                        opp.type, route, opp.asset,
+                        opp.loan_usd, real_profit, real_gas, tx_hash, 1,
+                        realized=realized, projected=opp.profit_usd)
+                    total = RevenueTracker.total()
+                    basis = 'realised' if realized else 'PROJECTED — receipt unreadable'
+                    print(f"  {C.BGREEN}  ✓ LIVE via {route}{C.RESET}  hash={C.DIM}{tx_hash[:18]}...{C.RESET}  "
+                          f"net={C.BYELLOW}${net:.3f}{C.RESET} {C.DIM}({basis}; quoted ${opp.profit_usd:.3f}){C.RESET}")
+                    print(f"  {C.CYAN}  revenue ${total:,.2f} recorded · profit swept to the owner wallet in this tx{C.RESET}")
+                    return finish(mode, f"confirmed live via {route}, tx {tx_hash}")
+                elif mode == 'BLOCKED':
+                    print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
+                          f"{C.DIM}not broadcast, not recorded{C.RESET}")
+                    return finish(mode, f"risk block: {decision.reason}")
+                elif mode == 'GATE':
+                    gate_reason = gate.reason if gate is not None else 'EV gate evaluation failed'
+                    print(f"  {C.BYELLOW}  ⏸ EV GATE{C.RESET} {gate_reason} — "
+                          f"{C.DIM}not broadcast, not recorded{C.RESET}")
+                    return finish(mode, f"EV gate denied: {gate_reason}")
+                elif mode == 'FAILED':
+                    self.errors += 1
+                    print(f"  {C.RED}  ✗ broadcast failed{C.RESET}  via {route}")
+                    return finish(mode, f"broadcast via {route} failed or did not confirm")
+                elif mode == 'SKIPPED':
+                    print(f"  {C.DIM}  • not broadcast — pre-flight simulation says this "
+                          f"route would revert (no gas spent){C.RESET}")
+                    return finish(mode, 'executor declined before broadcast (no gas spent)')
+                elif mode == 'DRY':
+                    cal = result['calldata'] or _calldata_result(None)
+                    gate_ok = gate is not None and gate.allowed
+                    if not verbose:
+                        pass
+                    if cal.get('built'):
+                        cal_note = f"calldata built ({cal['bytes']} bytes)"
+                    else:
+                        cal_note = f"calldata NOT built ({cal.get('error')})"
+                    print(f"  {C.BYELLOW}  • DRY-RUN{C.RESET} real edge · gate "
+                          f"{'allowed' if gate_ok else 'DENIED'} · {cal_note} · not broadcast — "
+                          f"{C.DIM}not recorded as revenue{C.RESET}")
+                    return finish(mode, f"gate {'allowed' if gate_ok else 'denied'}; {cal_note}; "
+                                        "not broadcast, not recorded as revenue")
+                else:  # SCAN — real edge seen but no contract to execute it
+                    print(f"  {C.BYELLOW}  • REAL EDGE (observe-only){C.RESET} — set FLASH_CONTRACT_ADDRESS + "
+                          f"LIVE_EXECUTION=1 to execute — {C.DIM}not recorded{C.RESET}")
+                    return finish(mode, 'real edge observed; no contract configured to execute (observe-only)')
+            except Exception as e:
+                logging.error(f'cycle: {e}')
                 self.errors += 1
-                print(f"  {C.RED}  ✗ broadcast failed{C.RESET}  via {route}")
-            elif mode == 'SKIPPED':
-                print(f"  {C.DIM}  • not broadcast — pre-flight simulation says this "
-                      f"route would revert (no gas spent){C.RESET}")
-            elif mode == 'DRY':
-                print(f"  {C.BYELLOW}  • DRY-RUN{C.RESET} real edge · calldata built · not broadcast — "
-                      f"{C.DIM}not recorded as revenue{C.RESET}")
-            else:  # SCAN — real edge seen but no contract to execute it
-                print(f"  {C.BYELLOW}  • REAL EDGE (observe-only){C.RESET} — set FLASH_CONTRACT_ADDRESS + "
-                      f"LIVE_EXECUTION=1 to execute — {C.DIM}not recorded{C.RESET}")
-        except Exception as e:
-            logging.error(f'cycle: {e}')
-            self.errors += 1
+                return finish('ERROR', str(e))
+        finally:
+            if dry_run:
+                LIVE_EXEC = prev_live
+                if had_force:
+                    orig_rqs.force_dry_run = saved_force
 
     async def start(self, interval: int = CYCLE_SEC, verbose: bool = True):
         self.running = True

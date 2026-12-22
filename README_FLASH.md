@@ -319,8 +319,34 @@ jdl start flashloan          # interactive dashboard (same as: jdl run, flashloa
 Start with `LIVE_EXECUTION=0`: the loop builds real calldata for every real edge
 and reports `DRY-RUN` instead of sending. Leave it for a few days and read `[5]`
 and the log: if the edges you see would not have covered gas, live mode would not
-have earned either. Then set `LIVE_EXECUTION=1`, run `jdl ready` — now it must say
-**READY** — and run it unattended:
+have earned either.
+
+### Real-data dry-run cycles (`jdl dryrun`)
+
+To see what the engine actually sees right now without waiting on a daemon — and
+**without ever broadcasting**, even if `LIVE_EXECUTION=1` — run:
+
+```bash
+jdl dryrun                        # one real cycle; flags restored afterwards
+jdl dryrun --cycles 0             # continuous until Ctrl+C, daemon cadence
+jdl dryrun --cycles 0 --interval 5 --json   # NDJSON: one JSON object per cycle
+```
+
+Every cycle uses the same real path as the engine (RPC failover, QuoterV2 quotes,
+FX loop search, EV/learning gate, ABI calldata when web3 is available) and prints
+its honest outcome: `TESTNET` (chain doesn't hold the mainnet pools), `OFFLINE`
+(no RPC — no fabricated data), `NO_EDGE` (real best quote shown even below
+`MIN_PROFIT_USD`), `DRY` (edge cleared the floor: gate verdict and calldata
+status, nothing sent) or `ERROR`. Execution is forced off for the whole run and
+both engine and scanner flags are restored in `finally`. Each real quote and gate
+decision is persisted with `dry_run=1` / `live_exec=0`, feeding the learning loop
+without being counted as live revenue. Exit codes: `0` done or interrupted,
+`2` invalid arguments.
+
+### Unattended
+
+Then set `LIVE_EXECUTION=1`, run `jdl ready` — now it must say **READY** — and run
+it unattended:
 
 ```bash
 jdl supervisor               # auto-restarts the engine on crash (max 20/hour)
@@ -426,8 +452,22 @@ supervised swarm after a reboot, holding a wake-lock.
 | Live activity + log tail | `jdl show flashloans` |
 | Wiring check (`.env`, RPC, contract, daemon) | `jdl integrate [--watch]` |
 | Go-live checklist | `jdl ready` |
-| Ledger | `~/.flash_loan_engine/flash.db` (`executions`, `risk_events`) |
+| Ledger | `~/.flash_loan_engine/flash.db` (`executions`, `risk_events`, `quote_observations`, `learning_decisions`) |
+| Training-data page (read-only) | `jdl training` → `http://127.0.0.1:8788/` and `/data.json` |
 | Supervised daemon log / PID | `~/.flash_loan_engine/daemon.log` / `daemon.pid` |
+
+`jdl training` serves a script-free HTML page (auto-refreshes every 5 s via meta
+refresh) and a strict-JSON `/data.json` of the learning loop's data: quote
+observations, gate decisions, risk outcomes and per-route scan allocation. It is
+strictly read-only — SQLite is opened `mode=ro` with `PRAGMA query_only=ON`, a
+missing database is reported as `missing` and never created, and no tables are
+created or migrated. States are honest: `ok`, `empty`, `missing`, `corrupt`,
+`unreadable`. Options: `--host` (default `127.0.0.1`; the page has no
+authentication, so bind `0.0.0.0` only on a trusted network), `--port` (default
+8788, `0` = ephemeral), `--refresh` (seconds, `0` disables), `--limit` (recent
+rows per table, default 100), `--db PATH` (default engine `DB_PATH`), and the
+mutually exclusive `--out FILE` (render one page atomically and exit) or
+`--json` (print the model and exit).
 
 ```bash
 sqlite3 ~/.flash_loan_engine/flash.db \
@@ -478,6 +518,9 @@ jdl-production-core/
 │   └── jdl_flash/
 │       ├── flash_loan_engine.py    # engine, dashboard, executors
 │       ├── cli.py                  # the `jdl` command
+│       ├── dryrun.py               # `jdl dryrun`: real-data cycles, execution forced off
+│       ├── training_page.py        # `jdl training`: read-only training-data page/JSON
+│       ├── learning_loop.py        # quote/decision/outcome persistence + routing
 │       ├── golive.py               # `jdl golive`: the go-live steps, resumable
 │       ├── engine_daemon.py        # the headless loop `jdl supervisor` runs
 │       ├── fx_engine.py            # currency loops: live graph, bound, sizing, QuoterV2 verification

@@ -10,6 +10,8 @@
 #   ./start.sh test       run the test suite
 #   ./start.sh verify     prove the install can actually execute
 #   ./start.sh status     one-shot: daemon liveness, executions, revenue
+#   ./start.sh dryrun     real-data cycles with execution forced off (never broadcasts)
+#   ./start.sh training   read-only page of the learning loop's training data
 #   ./start.sh update     git pull + reinstall
 #   ./start.sh help       this message
 #
@@ -104,6 +106,12 @@ case "$VERB" in
         ;;
     status)
         resolve_jdl; exec "$JDL" status
+        ;;
+    dryrun)
+        resolve_jdl; exec "$JDL" dryrun "$@"
+        ;;
+    training)
+        resolve_jdl; exec "$JDL" training "$@"
         ;;
     update)
         resolve_jdl; exec "$JDL" update "$@"
