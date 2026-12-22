@@ -104,7 +104,8 @@ jdl show flashloans               # watch live activity from a 2nd shell
 ## Pull updates
 ```bash
 cd ~/projects/jdl-production-core
-jdl update                        # git pull + reinstall, one command
+jdl update                        # pull + reinstall + re-wire .env + refresh the learning/risk schema
+# or, from the repo: bash setup.sh update
 # Run security audit after update
 bash scripts/security-audit.sh
 ```
@@ -164,4 +165,15 @@ Every command above is a `jdl` subcommand (`jdl --help` lists them all):
 | `jdl supervisor` | Auto-restart supervisor with live status (run from a 2nd shell) |
 | `jdl show flashloans` | Stream live activity/logs |
 | `jdl integrate` | Check every connection (`.env`, RPC, contract, daemon) is wired |
-| `jdl update` | `git pull` + reinstall in one command |
+| `jdl update` | Pull + reinstall + re-wire `.env` + refresh the learning/risk schema in one command |
+| `jdl config` | The effective configuration, every secret redacted |
+| `jdl env status` / `jdl env wire` | Which `.env` keys are set/placeholder/missing (never values) / fill them from other `.env` files |
+| `jdl scan`, `quote`, `edges`, `size` | One-shot live quotes: best round trip, per-pool both-way quotes, all pairs ranked, best loan size |
+| `jdl triangular`, `fx`, `analytics`, `calldata` | 3-hop routes, currency loops, pattern/Hurst/regime analytics, receiver calldata |
+| `jdl protocols`, `revenue` | Ranked lending sources with live liquidity; confirmed revenue + rows |
+| `jdl risk` / `jdl risk reset` | Risk gate status / clear the breaker (not the halt file or daily ledger) |
+| `jdl lanes [--verify]` | Execution lanes and on-chain contract ownership — never prints a key |
+| `jdl reconcile` | Check the receiver for stuck funds |
+| `jdl daemon` | Run the engine loop headless (no menu) |
+| `jdl edge-reality` | Read-only edge-reality report from daemon logs + ledger |
+| `jdl pro` | Advanced 8-module integrator (same as `flashpro`) |

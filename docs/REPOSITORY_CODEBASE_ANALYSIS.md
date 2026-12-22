@@ -2,6 +2,9 @@
 
 Generated repository inventory: every file tracked by git (`git ls-files`).
 
+Regenerate with `python3 scripts/repo-inventory.py`; `--check` fails when this
+document no longer matches the index.
+
 ## File Tree
 
 ```
@@ -18,7 +21,8 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 │   │   │   ├── IAaveV3Pool.sol
 │   │   │   ├── IBalancerVault.sol
 │   │   │   ├── ICurvePool.sol
-│   │   │   └── IUniswapV3Router.sol
+│   │   │   ├── IUniswapV3Router.sol
+│   │   │   └── IV3StylePool.sol
 │   │   ├── testnet
 │   │   │   ├── MockAavePool.sol
 │   │   │   ├── MockERC20.sol
@@ -28,6 +32,7 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 │   │   ├── NexusFlashReceiver.sol
 │   │   └── ProfitPaymaster.sol
 │   ├── scripts
+│   │   ├── build-deploy-artifact.js
 │   │   ├── deploy-arb-lib.js
 │   │   ├── deploy-flash-receiver.js
 │   │   └── require-env.js
@@ -35,6 +40,7 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 │   │   ├── fork-flash.test.js
 │   │   ├── NexusFlashReceiver.t.sol
 │   │   ├── NexusFlashReceiverInvariant.t.sol
+│   │   ├── PoolSwap.t.sol
 │   │   ├── ProfitPaymaster.t.sol
 │   │   └── testnet-mock-flash.test.js
 │   ├── .gitignore
@@ -54,9 +60,11 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 │   ├── src
 │   │   ├── chain.js
 │   │   ├── hotpath.js
-│   │   └── index.js
+│   │   ├── index.js
+│   │   └── rpc.js
 │   ├── test
 │   │   ├── hotpath.test.js
+│   │   ├── rpc_failover.test.js
 │   │   └── scan_validation.test.js
 │   ├── package-lock.json
 │   └── package.json
@@ -76,23 +84,33 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 │   │   ├── deploy_gelato.py
 │   │   ├── deploy_mock_router.py
 │   │   ├── deploy_receiver.py
+│   │   ├── dryrun.py
+│   │   ├── edge_reality.py
+│   │   ├── engine_daemon.py
 │   │   ├── env_autowire.py
 │   │   ├── flash_loan_engine.py
 │   │   ├── flash_pro.py
+│   │   ├── fx_engine.py
+│   │   ├── fx_patterns.py
 │   │   ├── gelato_relay.py
+│   │   ├── golive.py
 │   │   ├── integrate.py
+│   │   ├── learning_loop.py
 │   │   ├── loan_optimizer.py
 │   │   ├── market_analysis.py
+│   │   ├── ops.py
 │   │   ├── paths.py
 │   │   ├── pattern_recognition.py
 │   │   ├── platform_detect.py
 │   │   ├── prediction.py
+│   │   ├── quant_decision.py
 │   │   ├── readiness.py
 │   │   ├── realness_guard.py
 │   │   ├── revenue_reconciliation.py
 │   │   ├── risk_limits.py
 │   │   ├── rpc_endpoints.py
 │   │   ├── sepolia.py
+│   │   ├── sepolia_collect.py
 │   │   ├── swarm_daemon.py
 │   │   ├── swarm_runtime.py
 │   │   ├── test_bot_swarm.py
@@ -102,24 +120,40 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 │   │   ├── test_config_validation.py
 │   │   ├── test_connectivity.py
 │   │   ├── test_db_guard.py
+│   │   ├── test_dryrun.py
+│   │   ├── test_edge_reality.py
 │   │   ├── test_env_autowire.py
+│   │   ├── test_env_wiring.py
 │   │   ├── test_executor_funding.py
 │   │   ├── test_flash_engine.py
+│   │   ├── test_flash_pro.py
+│   │   ├── test_fx_engine.py
+│   │   ├── test_fx_patterns.py
 │   │   ├── test_gelato_relay.py
+│   │   ├── test_golive.py
 │   │   ├── test_integrate.py
+│   │   ├── test_learning_loop.py
+│   │   ├── test_ops.py
 │   │   ├── test_platform_detect.py
+│   │   ├── test_quant_decision.py
 │   │   ├── test_readiness.py
 │   │   ├── test_revenue_reconciliation.py
 │   │   ├── test_risk_limits.py
+│   │   ├── test_rpc_endpoints.py
 │   │   ├── test_sepolia.py
+│   │   ├── test_sepolia_collect.py
 │   │   ├── test_swarm_daemon.py
 │   │   ├── test_swarm_runtime.py
 │   │   ├── test_swarm_wiring.py
 │   │   ├── test_testnet_flashloan.py
+│   │   ├── test_training_page.py
+│   │   ├── test_venues.py
 │   │   ├── test_wallet.py
 │   │   ├── test_wallet_lanes.py
 │   │   ├── test_web3_contract.py
+│   │   ├── training_page.py
 │   │   ├── triangular_scanner.py
+│   │   ├── venues.py
 │   │   ├── wallet.py
 │   │   └── wallet_lanes.py
 │   ├── jdl_native
@@ -158,6 +192,8 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 │       └── Cargo.toml
 ├── scripts
 │   ├── bootstrap-linux-env.sh
+│   ├── golive.sh
+│   ├── repo-inventory.py
 │   ├── run-all-tests.sh
 │   ├── security-audit.sh
 │   ├── setup.ps1
@@ -182,7 +218,7 @@ Generated repository inventory: every file tracked by git (`git ls-files`).
 └── TERMUX.md
 ```
 
-21 directories, 153 files
+21 directories, 186 files
 
 ## File List
 
@@ -209,6 +245,7 @@ contracts/contracts/interfaces/IAaveV3Pool.sol
 contracts/contracts/interfaces/IBalancerVault.sol
 contracts/contracts/interfaces/ICurvePool.sol
 contracts/contracts/interfaces/IUniswapV3Router.sol
+contracts/contracts/interfaces/IV3StylePool.sol
 contracts/contracts/testnet/MockAavePool.sol
 contracts/contracts/testnet/MockERC20.sol
 contracts/contracts/testnet/MockV3Router.sol
@@ -216,11 +253,13 @@ contracts/foundry.toml
 contracts/hardhat.config.js
 contracts/package-lock.json
 contracts/package.json
+contracts/scripts/build-deploy-artifact.js
 contracts/scripts/deploy-arb-lib.js
 contracts/scripts/deploy-flash-receiver.js
 contracts/scripts/require-env.js
 contracts/test/NexusFlashReceiver.t.sol
 contracts/test/NexusFlashReceiverInvariant.t.sol
+contracts/test/PoolSwap.t.sol
 contracts/test/ProfitPaymaster.t.sol
 contracts/test/fork-flash.test.js
 contracts/test/testnet-mock-flash.test.js
@@ -236,7 +275,9 @@ node/package.json
 node/src/chain.js
 node/src/hotpath.js
 node/src/index.js
+node/src/rpc.js
 node/test/hotpath.test.js
+node/test/rpc_failover.test.js
 node/test/scan_validation.test.js
 package.json
 preload.js
@@ -256,23 +297,33 @@ python/jdl_flash/connectivity.py
 python/jdl_flash/deploy_gelato.py
 python/jdl_flash/deploy_mock_router.py
 python/jdl_flash/deploy_receiver.py
+python/jdl_flash/dryrun.py
+python/jdl_flash/edge_reality.py
+python/jdl_flash/engine_daemon.py
 python/jdl_flash/env_autowire.py
 python/jdl_flash/flash_loan_engine.py
 python/jdl_flash/flash_pro.py
+python/jdl_flash/fx_engine.py
+python/jdl_flash/fx_patterns.py
 python/jdl_flash/gelato_relay.py
+python/jdl_flash/golive.py
 python/jdl_flash/integrate.py
+python/jdl_flash/learning_loop.py
 python/jdl_flash/loan_optimizer.py
 python/jdl_flash/market_analysis.py
+python/jdl_flash/ops.py
 python/jdl_flash/paths.py
 python/jdl_flash/pattern_recognition.py
 python/jdl_flash/platform_detect.py
 python/jdl_flash/prediction.py
+python/jdl_flash/quant_decision.py
 python/jdl_flash/readiness.py
 python/jdl_flash/realness_guard.py
 python/jdl_flash/revenue_reconciliation.py
 python/jdl_flash/risk_limits.py
 python/jdl_flash/rpc_endpoints.py
 python/jdl_flash/sepolia.py
+python/jdl_flash/sepolia_collect.py
 python/jdl_flash/swarm_daemon.py
 python/jdl_flash/swarm_runtime.py
 python/jdl_flash/test_bot_swarm.py
@@ -282,24 +333,40 @@ python/jdl_flash/test_config.py
 python/jdl_flash/test_config_validation.py
 python/jdl_flash/test_connectivity.py
 python/jdl_flash/test_db_guard.py
+python/jdl_flash/test_dryrun.py
+python/jdl_flash/test_edge_reality.py
 python/jdl_flash/test_env_autowire.py
+python/jdl_flash/test_env_wiring.py
 python/jdl_flash/test_executor_funding.py
 python/jdl_flash/test_flash_engine.py
+python/jdl_flash/test_flash_pro.py
+python/jdl_flash/test_fx_engine.py
+python/jdl_flash/test_fx_patterns.py
 python/jdl_flash/test_gelato_relay.py
+python/jdl_flash/test_golive.py
 python/jdl_flash/test_integrate.py
+python/jdl_flash/test_learning_loop.py
+python/jdl_flash/test_ops.py
 python/jdl_flash/test_platform_detect.py
+python/jdl_flash/test_quant_decision.py
 python/jdl_flash/test_readiness.py
 python/jdl_flash/test_revenue_reconciliation.py
 python/jdl_flash/test_risk_limits.py
+python/jdl_flash/test_rpc_endpoints.py
 python/jdl_flash/test_sepolia.py
+python/jdl_flash/test_sepolia_collect.py
 python/jdl_flash/test_swarm_daemon.py
 python/jdl_flash/test_swarm_runtime.py
 python/jdl_flash/test_swarm_wiring.py
 python/jdl_flash/test_testnet_flashloan.py
+python/jdl_flash/test_training_page.py
+python/jdl_flash/test_venues.py
 python/jdl_flash/test_wallet.py
 python/jdl_flash/test_wallet_lanes.py
 python/jdl_flash/test_web3_contract.py
+python/jdl_flash/training_page.py
 python/jdl_flash/triangular_scanner.py
+python/jdl_flash/venues.py
 python/jdl_flash/wallet.py
 python/jdl_flash/wallet_lanes.py
 python/jdl_native/.gitignore
@@ -329,6 +396,8 @@ rust/hotpath/src/lib.rs
 rust/hotpath/src/main.rs
 rust/hotpath/src/probe.rs
 scripts/bootstrap-linux-env.sh
+scripts/golive.sh
+scripts/repo-inventory.py
 scripts/run-all-tests.sh
 scripts/security-audit.sh
 scripts/setup.ps1

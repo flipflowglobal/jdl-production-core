@@ -148,7 +148,8 @@ sudo apt update && sudo apt install -y git && git clone https://github.com/flipf
 ```
 
 `./start.sh` detects the platform, installs dependencies, creates `~/jdl/.env` from
-`.env.template` (mode 0600) and installs the `jdl` command. Later: `jdl update`.
+`.env.template` (mode 0600) and installs the `jdl` command. Later: `jdl update`
+(pull, reinstall, re-wire `.env`, refresh the learning/risk schema).
 
 ### Or: every step with one script
 
@@ -454,6 +455,13 @@ supervised swarm after a reboot, holding a wake-lock.
 | Go-live checklist | `jdl ready` |
 | Ledger | `~/.flash_loan_engine/flash.db` (`executions`, `risk_events`, `quote_observations`, `learning_decisions`) |
 | Training-data page (read-only) | `jdl training` → `http://127.0.0.1:8788/` and `/data.json` |
+| One-shot read-only engine ops | `jdl scan`, `quote`, `edges`, `size`, `triangular`, `fx`, `analytics`, `calldata`, `protocols`, `revenue` (`jdl --help`) |
+| Stuck funds in the receiver | `jdl reconcile [--contract 0x…] [--warn-usd N]` |
+| Execution lanes / contract ownership | `jdl lanes [--verify]` — never prints a key; exit 2 means unverified |
+| Risk gate / breaker reset | `jdl risk` / `jdl risk reset` (the halt file and daily ledger stay) |
+| `.env` key states / wiring it | `jdl env status` (no values) / `jdl env wire` |
+| Effective configuration (secrets redacted) | `jdl config` |
+| Edge reality from logs + ledger | `jdl edge-reality` |
 | Supervised daemon log / PID | `~/.flash_loan_engine/daemon.log` / `daemon.pid` |
 
 `jdl training` serves a script-free HTML page (auto-refreshes every 5 s via meta
@@ -518,6 +526,7 @@ jdl-production-core/
 │   └── jdl_flash/
 │       ├── flash_loan_engine.py    # engine, dashboard, executors
 │       ├── cli.py                  # the `jdl` command
+│       ├── ops.py                  # one-shot `jdl` engine operations (read-only reports + exit codes)
 │       ├── dryrun.py               # `jdl dryrun`: real-data cycles, execution forced off
 │       ├── training_page.py        # `jdl training`: read-only training-data page/JSON
 │       ├── learning_loop.py        # quote/decision/outcome persistence + routing

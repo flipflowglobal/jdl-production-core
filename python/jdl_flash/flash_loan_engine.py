@@ -1335,6 +1335,31 @@ ADV_TOKENS = {
     'ARB':  ('0x912CE59144191C1204E64559FE8253a0e49E6548',  18),
 }
 
+
+def resolve_adv_token(token: str) -> Optional[str]:
+    """A 0x address for a token: ADV_TOKENS symbol, or an address passed through.
+
+    The advanced modules speak in symbols ('USDC', 'WETH') while the quoter
+    speaks in addresses, and mixing the two used to make every quote raise
+    inside ``_w3_cs`` and be swallowed as "no route". One resolver, used by
+    every adapter, keeps the two vocabularies explicitly convertible. Returns
+    None for anything that is neither a known symbol nor address-shaped, so a
+    typo is a clean "no quote" rather than an exception per route.
+    """
+    if not token:
+        return None
+    entry = ADV_TOKENS.get(token)
+    if entry is not None:
+        return entry[0]
+    t = token.strip()
+    if t[:2].lower() == '0x' and len(t) == 42:
+        try:
+            int(t[2:], 16)
+        except ValueError:
+            return None
+        return t
+    return None
+
 class AdvancedEngine:
     """Bridges the engine's live UniV3Quoter to the advanced modules.
 
@@ -1352,8 +1377,20 @@ class AdvancedEngine:
         return ADV_MODULES_OK and self.quoter.ready()
 
     def _quote_fn(self, token_in: str, token_out: str, amount_in: int, fee: int):
-        """Real quote adapter with realness validation. Returns int|None."""
-        out = self.quoter.quote(token_in, token_out, int(amount_in), int(fee))
+        """Real quote adapter with realness validation. Returns int|None.
+
+        Accepts either token symbols ('USDC', the vocabulary TriangularScanner
+        and LoanOptimizer use) or 0x addresses (what callers that already hold
+        the registry entry pass). Resolving symbols here is what makes the
+        triangular scan actually quote: the quoter only understands addresses,
+        and a symbol used to raise inside its checksum helper, which
+        TriangularScanner._safe_quote swallowed as "no route" for every path.
+        """
+        in_addr = resolve_adv_token(token_in)
+        out_addr = resolve_adv_token(token_out)
+        if in_addr is None or out_addr is None:
+            return None
+        out = self.quoter.quote(in_addr, out_addr, int(amount_in), int(fee))
         if out is None:
             return None
         # Validate the output is a real, finite, positive number. We do NOT use

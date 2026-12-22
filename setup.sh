@@ -4,6 +4,9 @@
 # Supports: Ubuntu/Debian · Termux (Android) · UserLAnd
 # Usage:
 #   bash setup.sh          — install only
+#   bash setup.sh update   — pull + reinstall + re-wire .env + migrate the
+#                            learning/risk schema (delegates to `jdl update`;
+#                            a full install if nothing is installed yet)
 #   bash setup.sh rebuild  — refresh the installed package + native extension,
 #                            re-wire .env, migrate the learning/risk schema and
 #                            verify the import path (fast: no system/Node
@@ -50,6 +53,9 @@ fail()  { echo -e "${RED}✗ $1${RESET}"; exit 1; }
 info()  { echo -e "${DIM}  $1${RESET}"; }
 
 VERB="${1:-}"
+if [ "$#" -gt 0 ]; then
+    shift
+fi
 # pip flags as an array so multi-word flags survive expansion without relying
 # on word splitting (ShellCheck SC2086). --no-cache-dir is appended on Termux
 # after platform detection.
@@ -319,6 +325,21 @@ if [ "$VERB" = "rebuild" ]; then
     exit 0
 fi
 
+# ── 2c. `update` fast path ───────────────────────────────────
+# Pull the latest code and refresh everything derived from it through the one
+# implementation of that sequence, `jdl update` (git pull, editable reinstall,
+# native rebuild, .env re-wire, learning/risk schema migration, import check).
+# With no installed entry point there is nothing to update yet, so this falls
+# through to the normal full install below.
+if [ "$VERB" = "update" ]; then
+    if [ -x "$VENV_DIR/bin/jdl" ]; then
+        step "Updating this checkout via jdl update..."
+        "$VENV_DIR/bin/jdl" update "$@"
+        exit $?
+    fi
+    warn "no installed jdl entry point yet at $VENV_DIR/bin/jdl — running a full install instead"
+fi
+
 # ── 3. Install dependencies ───────────────────────────────────
 step "Installing Python dependencies..."
 info "Using web3 6.x — no psutil, no pydantic-core Rust build, Android-compatible"
@@ -452,9 +473,11 @@ echo -e "  ${DIM}Any value \`jdl integrate\` flags as unresolved has never been 
 echo -e "  machine — add it by hand: nano $ENV_FILE${RESET}"
 echo
 echo -e "  ${BOLD}Plain-English CLI — 'jdl --help' lists every command:${RESET}"
-echo -e "  ${DIM}install (this script) · rebuild · start flashloan · test system · supervisor ·"
-echo -e "  show flashloans · integrate · update · status · deploy${RESET}"
-echo -e "  ${DIM}After pulling code changes: bash setup.sh rebuild  (or ./start.sh rebuild)${RESET}"
+echo -e "  ${DIM}install (this script) · update · rebuild · start flashloan · pro · test system · supervisor ·"
+echo -e "  show flashloans · integrate · config · status · dryrun · training · deploy${RESET}"
+echo -e "  ${DIM}One-shot engine ops: scan · quote · edges · size · triangular · fx · analytics ·"
+echo -e "  calldata · protocols · revenue · reconcile · lanes · risk · env · daemon · edge-reality${RESET}"
+echo -e "  ${DIM}After pulling code changes: bash setup.sh update  (or ./start.sh update)${RESET}"
 echo
 
 if [ "$IS_TERMUX" = "1" ]; then

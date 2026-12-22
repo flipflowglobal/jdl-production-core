@@ -4,15 +4,25 @@
 #
 #   ./start.sh            installed? launch the engine. first run? set up, then launch
 #   ./start.sh setup      (re)install deps, wire .env, verify
+#   ./start.sh update     git pull + reinstall + .env re-wire + schema refresh
 #   ./start.sh rebuild    refresh package + native extension + learning/risk schema
 #                         and re-wire .env (fast; run after pulling code changes)
 #   ./start.sh start      launch the interactive engine
+#   ./start.sh pro        launch the advanced 8-module integrator
+#   ./start.sh daemon     run the engine loop headless (no menu)
 #   ./start.sh test       run the test suite
 #   ./start.sh verify     prove the install can actually execute
 #   ./start.sh status     one-shot: daemon liveness, executions, revenue
 #   ./start.sh dryrun     real-data cycles with execution forced off (never broadcasts)
 #   ./start.sh training   read-only page of the learning loop's training data
-#   ./start.sh update     git pull + reinstall
+#   ./start.sh scan|quote|edges|size|triangular|fx|analytics|calldata|protocols|revenue
+#                         one-shot read-only engine operations (`jdl --help`)
+#   ./start.sh reconcile  check the receiver for stuck funds
+#   ./start.sh lanes      execution lanes (--verify reads owner() on-chain)
+#   ./start.sh risk       risk gate status (or: ./start.sh risk reset)
+#   ./start.sh env        .env key states, no values (or: ./start.sh env wire)
+#   ./start.sh edge-reality  read-only edge-reality report
+#   ./start.sh config     effective configuration, every secret redacted
 #   ./start.sh help       this message
 #
 # Architecture: this is a thin dispatcher. It detects the platform and delegates
@@ -116,8 +126,13 @@ case "$VERB" in
     update)
         resolve_jdl; exec "$JDL" update "$@"
         ;;
-    integrate|config)
+    integrate)
         resolve_jdl; exec "$JDL" integrate "$@"
+        ;;
+    pro|daemon|scan|quote|edges|size|triangular|fx|analytics|calldata|protocols|revenue|config|reconcile|lanes|risk|env|edge-reality)
+        # One-shot engine operations and the advanced integrator: the `jdl`
+        # subcommand of the same name owns the options and the exit code.
+        resolve_jdl; exec "$JDL" "$VERB" "$@"
         ;;
     help|-h|--help)
         usage

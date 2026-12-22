@@ -76,6 +76,32 @@ def main():
         args = parser.parse_args([name])
         check(args.func is expected_func, f"'{name}' routes to {expected_func.__name__}")
 
+    # ── one-shot engine operations share cmd_ops; ops_handler names the impl ──
+    ops_routes = {
+        "scan": "run_scan", "quote": "run_quote", "edges": "run_edges",
+        "size": "run_size", "triangular": "run_triangular", "fx": "run_fx",
+        "analytics": "run_analytics", "calldata": "run_calldata",
+        "protocols": "run_protocols", "revenue": "run_revenue",
+        "config": "run_config", "risk": "run_risk", "lanes": "run_lanes",
+        "reconcile": "run_reconcile", "env": "run_env", "daemon": "run_daemon",
+        "edge-reality": "run_edge_reality",
+    }
+    for name, handler in ops_routes.items():
+        args = parser.parse_args([name])
+        check(args.func is cli.cmd_ops and args.ops_handler == handler,
+              f"'{name}' routes to ops.{handler}")
+
+    args = parser.parse_args(["scan", "--loan", "2500", "--json"])
+    check(args.loan == 2500.0 and args.json is True, "'scan --loan 2500 --json' threads both options")
+    args = parser.parse_args(["risk"])
+    check(args.action == "status" and args.json is False, "'risk' defaults to status, text")
+    args = parser.parse_args(["env"])
+    check(args.action == "status", "'env' defaults to the read-only status action")
+    args = parser.parse_args(["lanes"])
+    check(args.verify is False, "'lanes' does not read the chain unless --verify is passed")
+    args = parser.parse_args(["reconcile"])
+    check(args.contract is None and args.warn_usd == 1.0, "'reconcile' defaults: configured contract, $1 dust threshold")
+
     args = parser.parse_args(["supervisor", "swarm"])
     check(args.func is cli.cmd_supervisor and args.target == "swarm",
           "'supervisor swarm' routes to cmd_supervisor with target='swarm'")
@@ -250,9 +276,13 @@ def main():
     args = parser.parse_args(["update", "--force"])
     check(args.force is True, "'update --force' sets force=True")
 
-    # ── cmd_update behavior, fully offline (fake git/pip subprocess calls) ──
+    # ── cmd_update behavior, fully offline (fake git/pip subprocess calls and
+    #    a fake post-update step: the real one rewrites ~/jdl/.env and opens
+    #    the live ledger, which a test must never do) ──
     real_runner = cli._run_subprocess
+    real_post = cli._post_update_steps
     try:
+        cli._post_update_steps = lambda: 0
         cli._run_subprocess = FakeRunner({"rev-parse": FakeCompletedProcess(returncode=1)})
         rc = cli.cmd_update(SimpleNamespace(force=False))
         check(rc == 1, "not a git checkout -> cmd_update returns 1")
@@ -275,10 +305,13 @@ def main():
         check(rc == 1, "git pull failure -> cmd_update returns 1, stops there")
         check(not any("pip" in str(c) for call in fake.calls for c in call), "pull failed -> pip install never attempted")
 
+        post_calls = []
+        cli._post_update_steps = lambda: (post_calls.append(1), 0)[1]
         fake = FakeRunner({"pip": FakeCompletedProcess(returncode=1)})
         cli._run_subprocess = fake
         rc = cli.cmd_update(SimpleNamespace(force=False))
         check(rc == 1, "pip install failure -> cmd_update returns 1")
+        check(post_calls == [], "pip failed -> post-update steps never run")
 
         fake = FakeRunner()
         cli._run_subprocess = fake
@@ -286,8 +319,14 @@ def main():
         check(rc == 0, "clean tree, everything succeeds -> cmd_update returns 0")
         check(any("git" in str(c) for call in fake.calls for c in call), "git was invoked")
         check(any("pip" in str(c) for call in fake.calls for c in call), "pip was invoked")
+        check(post_calls == [1], "successful update runs the post-update steps exactly once")
+
+        cli._post_update_steps = lambda: 1
+        rc = cli.cmd_update(SimpleNamespace(force=False))
+        check(rc == 1, "a failing post-update step makes cmd_update return 1")
     finally:
         cli._run_subprocess = real_runner
+        cli._post_update_steps = real_post
 
     # ── jdl status / jdl show: an unreadable ledger is never shown as $0.00 ──
     class Unreadable(RuntimeError):
@@ -317,11 +356,17 @@ def main():
     result = subprocess.run(["jdl", "--help"], capture_output=True, text=True)
     check(result.returncode == 0, "installed `jdl` console-script runs")
     check("install-swarm-boot" in result.stdout, "`jdl --help` lists every subcommand")
-    for name in ("install", "start", "show", "integrate", "dryrun", "training"):
+    for name in ("install", "start", "show", "integrate", "dryrun", "training",
+                 "scan", "quote", "edges", "size", "triangular", "fx", "analytics",
+                 "calldata", "protocols", "revenue", "config", "risk", "lanes",
+                 "reconcile", "env", "daemon", "edge-reality", "pro"):
         check(name in result.stdout, f"`jdl --help` lists the '{name}' subcommand")
     for sub, needles in (
         ("dryrun", ("--cycles", "--interval", "--json")),
         ("training", ("--host", "--port", "--refresh", "--limit", "--db", "--out", "--json")),
+        ("risk", ("status", "reset", "--json")),
+        ("lanes", ("--verify", "--json")),
+        ("reconcile", ("--contract", "--warn-usd", "--json")),
     ):
         sub_help = subprocess.run(["jdl", sub, "--help"], capture_output=True, text=True)
         check(sub_help.returncode == 0

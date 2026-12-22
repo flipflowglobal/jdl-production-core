@@ -28,7 +28,14 @@ the fallback_* params, or [] if neither is configured.
 from dataclasses import dataclass
 from typing import List, Optional
 
-__all__ = ["Lane", "LaneConfigError", "build_lanes", "verify_lane_ownership"]
+__all__ = [
+    "Lane",
+    "LaneConfigError",
+    "LaneOwnership",
+    "build_lanes",
+    "check_lane_ownership",
+    "verify_lane_ownership",
+]
 
 
 @dataclass(frozen=True)
@@ -125,6 +132,92 @@ def build_lanes(
 
 _OWNER_SELECTOR = "0x8da5cb5b"  # owner()
 
+# LaneOwnership.status values.
+OWNERSHIP_MATCH = "match"            # owner() == the lane's wallet
+OWNERSHIP_MISMATCH = "mismatch"      # owner() answered, and it is another wallet
+OWNERSHIP_UNVERIFIED = "unverified"  # owner() could not be read right now
+
+
+@dataclass(frozen=True)
+class LaneOwnership:
+    """The on-chain owner of one lane's contract, compared with its wallet.
+
+    ``status`` is one of ``match`` / ``mismatch`` / ``unverified``. The
+    distinction between ``mismatch`` and ``unverified`` is the point: a
+    mismatch is a definite configuration error (every call reverts), while an
+    unverified lane only means the read failed (no RPC, bad address, timeout)
+    and says nothing about ownership either way. Callers that treat both as
+    "broken" would refuse to trade on a transient RPC hiccup; callers that
+    treat both as "fine" would trade into guaranteed reverts.
+    """
+
+    index: int
+    contract: str
+    wallet: str
+    status: str
+    owner: Optional[str] = None
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == OWNERSHIP_MATCH
+
+    def to_dict(self) -> dict:
+        """JSON-safe view. Contains public addresses only, never a private key."""
+        return {
+            "index": self.index,
+            "contract": self.contract,
+            "wallet": self.wallet,
+            "status": self.status,
+            "owner": self.owner,
+            "detail": self.detail,
+        }
+
+
+def check_lane_ownership(eth_call, lane: Lane) -> LaneOwnership:
+    """Read ``owner()`` from ``lane.contract`` and classify it against ``lane.address``.
+
+    ``eth_call`` is injected (``tx_dict -> bytes-like``) so this works offline
+    in tests and against whatever RPC the caller already holds. A read failure
+    is reported as ``unverified`` with the exception's type name only — the
+    message of a transport error can embed the full RPC URL, which is a bearer
+    credential, and this result is meant to be printable.
+    """
+    try:
+        raw = eth_call({"to": lane.contract, "data": _OWNER_SELECTOR})
+        hexed = raw.hex() if hasattr(raw, "hex") else str(raw)
+        hexed = hexed.replace("0x", "")
+        if len(hexed) < 40:
+            return LaneOwnership(
+                index=lane.index, contract=lane.contract, wallet=lane.address,
+                status=OWNERSHIP_UNVERIFIED,
+                detail=f"owner() returned {len(hexed) // 2} bytes, not an address",
+            )
+        onchain_owner = "0x" + hexed[-40:]
+        if onchain_owner.lower() != lane.address.lower():
+            return LaneOwnership(
+                index=lane.index, contract=lane.contract, wallet=lane.address,
+                status=OWNERSHIP_MISMATCH, owner=onchain_owner,
+                detail=(
+                    f"lane {lane.index}: contract {lane.contract} is owned by "
+                    f"{onchain_owner}, but the configured wallet is {lane.address} — "
+                    "every call from this lane will revert (OwnableUnauthorizedAccount). "
+                    "Deploy a NexusFlashReceiver with this wallet as owner, or fix "
+                    "SWARM_CONTRACTS."
+                ),
+            )
+        return LaneOwnership(
+            index=lane.index, contract=lane.contract, wallet=lane.address,
+            status=OWNERSHIP_MATCH, owner=onchain_owner,
+            detail=f"lane {lane.index}: {lane.contract} is owned by {onchain_owner}",
+        )
+    except Exception as exc:
+        return LaneOwnership(
+            index=lane.index, contract=lane.contract, wallet=lane.address,
+            status=OWNERSHIP_UNVERIFIED,
+            detail=f"owner() read failed: {type(exc).__name__}",
+        )
+
 
 def verify_lane_ownership(eth_call, lane: Lane) -> Optional[str]:
     """Read owner() from lane.contract via an injected eth_call(tx_dict)->hex fn and
@@ -133,22 +226,10 @@ def verify_lane_ownership(eth_call, lane: Lane) -> Optional[str]:
     treated as a hard error). Returns a human-readable mismatch description
     otherwise, so callers can fail fast with a clear message instead of every trade
     silently reverting with OwnableUnauthorizedAccount.
+
+    Kept as the execution-path contract: only a definite mismatch is an error.
+    ``check_lane_ownership`` is the same read with the three outcomes separated,
+    for callers (``jdl lanes``) that want to show an unverified lane as such.
     """
-    try:
-        raw = eth_call({"to": lane.contract, "data": _OWNER_SELECTOR})
-        hexed = raw.hex() if hasattr(raw, "hex") else str(raw)
-        hexed = hexed.replace("0x", "")
-        if len(hexed) < 40:
-            return None
-        onchain_owner = "0x" + hexed[-40:]
-        if onchain_owner.lower() != lane.address.lower():
-            return (
-                f"lane {lane.index}: contract {lane.contract} is owned by "
-                f"{onchain_owner}, but the configured wallet is {lane.address} — "
-                "every call from this lane will revert (OwnableUnauthorizedAccount). "
-                "Deploy a NexusFlashReceiver with this wallet as owner, or fix "
-                "SWARM_CONTRACTS."
-            )
-        return None
-    except Exception:
-        return None
+    result = check_lane_ownership(eth_call, lane)
+    return result.detail if result.status == OWNERSHIP_MISMATCH else None
