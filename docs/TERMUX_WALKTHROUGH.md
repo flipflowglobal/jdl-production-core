@@ -259,11 +259,14 @@ nohup bash ~/projects/jdl-production-core/scripts/start-swarm-daemon.sh &
 
 ```bash
 cd ~/projects/jdl-production-core
-jdl update                            # git pull --ff-only + reinstall, one command
+jdl update                            # pull + reinstall + re-wire .env + refresh the learning/risk schema
 bash scripts/security-audit.sh        # optional: quick secret/config audit after updating
 ```
 
 `jdl update` refuses to pull over uncommitted local changes unless you pass `--force`.
+From the repo, `bash setup.sh update` runs the same sequence (and a full install if
+nothing is installed yet). `bash setup.sh rebuild` is the faster refresh when the
+code is already pulled (package, native extension, `.env`, schema, import check).
 
 ---
 
@@ -329,6 +332,10 @@ termux-wake-lock                      # prevent CPU sleep (needs Termux:API)
 nohup jdl supervisor &                # auto-restart daemon
 jdl show flashloans                   # stream live activity (from a 2nd shell)
 jdl status                            # one-shot: daemon liveness, execs, revenue
+jdl config                            # effective config, every secret redacted
+jdl risk                              # risk gate: breaker, daily P&L, kill switch
+jdl lanes                             # execution lanes (--verify reads owner() on-chain)
+jdl reconcile                         # stuck funds in the receiver
 pkill -f 'jdl supervisor'             # stop the daemon
 
 # ── Always-on across reboots ───────────────────────────────────
@@ -336,7 +343,7 @@ bash setup.sh swarm-boot              # install Termux:Boot hook (needs Termux:B
 nohup bash ~/projects/jdl-production-core/scripts/start-swarm-daemon.sh &   # start now
 
 # ── Maintenance ────────────────────────────────────────────────
-cd ~/projects/jdl-production-core && jdl update   # git pull + reinstall
+cd ~/projects/jdl-production-core && jdl update   # pull + reinstall + re-wire .env + schema
 bash scripts/security-audit.sh                    # quick secret/config audit
 jdl --help                                        # list every jdl subcommand
 ```

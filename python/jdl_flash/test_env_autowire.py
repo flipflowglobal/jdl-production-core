@@ -163,6 +163,33 @@ def main():
         ew.set_values({"PRIVATE_KEY": ""}, target=sv_target, template=template)
         check(ew.parse_env_file(sv_target).get("PRIVATE_KEY") == "0xfeed",
               "set_values: a blank answer leaves the existing value intact")
+
+        # ── env_status: read-only key states, never a value ──
+        status_target = tmp / "status" / ".env"
+        status_target.parent.mkdir(parents=True)
+        status_target.write_text(
+            "PRIVATE_KEY=0xdeadbeef\n"
+            "ALCHEMY_ARB_KEY=<set-via-secrets-manager>\n"
+            "CHAIN_ID=42161\n"
+        )
+        status = ew.env_status(target=status_target, template=template)
+        states = {row["key"]: row["state"] for row in status["keys"]}
+        check(states.get("PRIVATE_KEY") == "set", "env_status: a real value is 'set'")
+        check(states.get("ALCHEMY_ARB_KEY") == "placeholder",
+              "env_status: a placeholder value is 'placeholder'")
+        check(states.get("FLASH_CONTRACT_ADDRESS") == "missing",
+              "env_status: a template key absent from the file is 'missing'")
+        check(states.get("CHAIN_ID") == "set", "env_status: non-placeholder existing key is 'set'")
+        check(set(status["unresolved"]) == {"ALCHEMY_ARB_KEY", "FLASH_CONTRACT_ADDRESS"},
+              "env_status: unresolved is exactly the non-set keys")
+        check("0xdeadbeef" not in repr(status) and "set-via-secrets-manager" not in repr(status),
+              "env_status: never returns a value")
+        before = status_target.read_bytes()
+        ew.env_status(target=status_target, template=template)
+        check(status_target.read_bytes() == before, "env_status does not modify the file")
+        missing_status = ew.env_status(target=tmp / "status" / "nope.env", template=template)
+        check(missing_status["exists"] is False and not (tmp / "status" / "nope.env").exists(),
+              "env_status: a missing target is reported missing and never created")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

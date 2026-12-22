@@ -104,6 +104,13 @@ _PACKAGED_TESTS = [
     # empty/corrupt states, HTML escaping + CSP/no-JS meta refresh, HTML/JSON
     # routes, 404/405 handling and the --out/--json CLI.
     "test_training_page.py",
+    # The one-shot engine operations behind `jdl scan/quote/edges/size/…`:
+    # every report built from injected live objects, exit codes per outcome,
+    # and the guarantee that inspection never writes the learning/risk ledger.
+    "test_ops.py",
+    # The advanced integrator's menus: prediction models, ridge regression,
+    # injected optimizer/triangular/swarm wiring, and EOF-safe main().
+    "test_flash_pro.py",
 ]
 
 
@@ -138,8 +145,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 def cmd_pro(_args: argparse.Namespace) -> int:
     from jdl_flash.flash_pro import main as flash_pro_main
 
-    flash_pro_main()
-    return 0
+    return int(flash_pro_main() or 0)
 
 
 def cmd_swarm(_args: argparse.Namespace) -> int:
@@ -160,6 +166,74 @@ def cmd_training(args: argparse.Namespace) -> int:
     from jdl_flash import training_page
 
     return training_page.run(args)
+
+
+def cmd_ops(args: argparse.Namespace) -> int:
+    """Dispatch a one-shot engine operation to its implementation in ops.py.
+
+    Every one-shot operation shares this handler; `args.ops_handler` names the
+    exact function (run_scan, run_lanes, …), which keeps the parser table the
+    single place a command is declared instead of one boilerplate wrapper per
+    command.
+    """
+    from jdl_flash import ops
+
+    handler = getattr(ops, args.ops_handler)
+    return int(handler(args))
+
+
+# Steps after the code install in `jdl update`, isolated in one function so the
+# update tests can replace it wholesale: the real one rewrites ~/jdl/.env (from
+# values already on this machine) and opens the live ledger, which a test must
+# never do.
+def _post_update_steps() -> int:
+    """Re-wire .env, migrate the learning/risk schema, prove the import path.
+
+    Prints key names and states only, never a value: this file holds the
+    private key. Returns 0 unless the installed package does not resolve to
+    this checkout (a broken install is an update failure; a locked database or
+    an unresolved optional key is a warning the operator can fix later).
+    """
+    rc = 0
+    try:
+        from jdl_flash.env_autowire import autowire
+
+        report = autowire(quiet=True)
+        for key in sorted(report["filled"]):
+            print(f"  ✓ {key} wired")
+        if report["unresolved"]:
+            print(f"  ⚠ still need a human: {', '.join(report['unresolved'])}")
+    except Exception as exc:
+        print(f"  ⚠ .env re-wire skipped: {type(exc).__name__}: {exc}")
+
+    try:
+        from jdl_flash import flash_loan_engine as engine
+        from jdl_flash.learning_loop import ensure_schema
+        from jdl_flash.risk_limits import RiskGovernor
+
+        db = engine.DB_PATH
+        db.parent.mkdir(parents=True, exist_ok=True)
+        ensure_schema(db)
+        RiskGovernor(db_path=db).close()
+        print(f"  ✓ learning + risk schema ready: {db}")
+    except Exception as exc:
+        print(f"  ⚠ schema refresh skipped: {type(exc).__name__}: {exc}")
+        print("    (a running engine can hold the database; stop it and re-run `jdl update`)")
+
+    try:
+        import jdl_flash
+
+        resolved = Path(jdl_flash.__file__).resolve()
+        expected = _python_dir().resolve()
+        if str(resolved).startswith(str(expected) + os.sep):
+            print(f"  ✓ jdl_flash → {resolved}")
+        else:
+            print(f"  ✗ jdl_flash resolves outside this checkout: {resolved} (expected under {expected})")
+            rc = 1
+    except Exception as exc:
+        print(f"  ✗ could not import jdl_flash: {type(exc).__name__}: {exc}")
+        rc = 1
+    return rc
 
 
 def cmd_supervisor(args: argparse.Namespace) -> int:
@@ -273,6 +347,11 @@ def cmd_update(args: argparse.Namespace) -> int:
         print("  ▶ rebuilding jdl_native's Cython extension (best-effort — the ctypes/")
         print("    subprocess/pure-python fallbacks keep working either way, see POLYGLOT.md) …")
         _run_subprocess([sys.executable, "setup.py", "build_ext", "--inplace"], cwd=str(native_setup.parent))
+
+    print("  ▶ re-wiring ~/jdl/.env and refreshing the learning/risk schema …")
+    if _post_update_steps() != 0:
+        print("  ✗ post-update steps failed (the package update itself succeeded).")
+        return 1
 
     print("  ✓ update complete — run `jdl test` to confirm everything still passes.")
     return 0
@@ -662,6 +741,108 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _training_page.add_arguments(p_training)
     p_training.set_defaults(func=cmd_training)
+
+    # ── one-shot engine operations ──────────────────────────────────────
+    # The non-interactive form of each engine menu action. All share cmd_ops;
+    # ops_handler names the implementation in ops.py. Inspection commands are
+    # read-only: they never write the learning, opportunity or risk ledger.
+    p_scan = sub.add_parser("scan", help="one live best round trip at a loan size (read-only)")
+    p_scan.add_argument("--loan", type=float, default=None,
+                        help="loan size in USD (default: the engine's REAL_LOAN_USD)")
+    p_scan.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_scan.set_defaults(func=cmd_ops, ops_handler="run_scan")
+
+    p_quote = sub.add_parser("quote", help="both directions of every scanned pool (read-only)")
+    p_quote.add_argument("--loan", type=float, default=None, help="loan size in USD")
+    p_quote.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_quote.set_defaults(func=cmd_ops, ops_handler="run_quote")
+
+    p_edges = sub.add_parser("edges", help="every pool pair's round-trip profit, ranked (read-only)")
+    p_edges.add_argument("--loan", type=float, default=None, help="loan size in USD")
+    p_edges.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_edges.set_defaults(func=cmd_ops, ops_handler="run_edges")
+
+    p_size = sub.add_parser("size", help="most profitable loan size in a range (read-only)")
+    p_size.add_argument("--lo", type=float, default=None, help="lowest loan size in USD (default: 100)")
+    p_size.add_argument("--hi", type=float, default=None, help="highest loan size in USD (default: MAX_LOAN_USD)")
+    p_size.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_size.set_defaults(func=cmd_ops, ops_handler="run_size")
+
+    p_tri = sub.add_parser("triangular", help="3-hop A→B→C→A route enumeration (read-only)")
+    p_tri.add_argument("--start", default="USDC", help="start/borrowed token symbol (default: USDC)")
+    p_tri.add_argument("--amount", type=float, default=None, help="loan size in USD")
+    p_tri.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_tri.set_defaults(func=cmd_ops, ops_handler="run_triangular")
+
+    p_fx = sub.add_parser("fx", help="currency-loop graph, closest loops and pair signals (read-only)")
+    p_fx.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_fx.set_defaults(func=cmd_ops, ops_handler="run_fx")
+
+    p_analytics = sub.add_parser("analytics", help="pattern score, Hurst and volatility regime on a live series")
+    p_analytics.add_argument("--samples", type=int, default=40, help="WETH→USDC reads to sample (default: 40)")
+    p_analytics.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_analytics.set_defaults(func=cmd_ops, ops_handler="run_analytics")
+
+    p_calldata = sub.add_parser("calldata", help="encode the best route into receiver calldata (read-only)")
+    p_calldata.add_argument("--loan", type=float, default=None, help="loan size in USD")
+    p_calldata.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_calldata.set_defaults(func=cmd_ops, ops_handler="run_calldata")
+
+    p_protocols = sub.add_parser("protocols", help="ranked lending sources with live liquidity (read-only)")
+    p_protocols.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_protocols.set_defaults(func=cmd_ops, ops_handler="run_protocols")
+
+    p_revenue = sub.add_parser("revenue", help="confirmed revenue and recent rows (read-only)")
+    p_revenue.add_argument("--limit", type=int, default=15, help="history rows to show (default: 15)")
+    p_revenue.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_revenue.set_defaults(func=cmd_ops, ops_handler="run_revenue")
+
+    p_config = sub.add_parser("config", help="effective configuration with every secret redacted")
+    p_config.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_config.set_defaults(func=cmd_ops, ops_handler="run_config")
+
+    p_risk = sub.add_parser("risk", help="risk gate status, or reset the breaker")
+    p_risk.add_argument("action", nargs="?", default="status", choices=["status", "reset"],
+                        help="status (default) or reset (clears the breaker, not the halt file)")
+    p_risk.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_risk.set_defaults(func=cmd_ops, ops_handler="run_risk")
+
+    p_lanes = sub.add_parser("lanes", help="configured execution lanes and their contract ownership")
+    p_lanes.add_argument("--verify", action="store_true",
+                         help="read owner() on-chain for each lane (never prints a key)")
+    p_lanes.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_lanes.set_defaults(func=cmd_ops, ops_handler="run_lanes")
+
+    p_reconcile = sub.add_parser("reconcile", help="check the receiver for stuck funds")
+    p_reconcile.add_argument("--contract", default=None,
+                             help="receiver to check (default: FLASH_CONTRACT_ADDRESS)")
+    p_reconcile.add_argument("--warn-usd", type=float, default=1.0,
+                             help="token balance above which funds count as stuck (default: 1.0)")
+    p_reconcile.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_reconcile.set_defaults(func=cmd_ops, ops_handler="run_reconcile")
+
+    p_env = sub.add_parser("env", help=".env key states, or wire it from every .env on this machine")
+    p_env.add_argument("action", nargs="?", default="status", choices=["status", "wire"],
+                       help="status (default): which keys are set/placeholder/missing, no values; "
+                            "wire: fill them from other .env files")
+    p_env.set_defaults(func=cmd_ops, ops_handler="run_env")
+
+    sub.add_parser(
+        "daemon", help="run the engine loop headless (no menu; same loop as `jdl supervisor` uses)"
+    ).set_defaults(func=cmd_ops, ops_handler="run_daemon")
+
+    p_edge_reality = sub.add_parser(
+        "edge-reality",
+        help="read-only edge-reality report from daemon logs + ledger "
+             "(--json, --db, --log, --env, --gas-usd)",
+    )
+    p_edge_reality.add_argument("--log", action="append", default=None,
+                                help="daemon log path(s); repeatable")
+    p_edge_reality.add_argument("--db", default=None, help="ledger database path")
+    p_edge_reality.add_argument("--env", default=None, help=".env path used for the cost assumptions")
+    p_edge_reality.add_argument("--gas-usd", type=float, default=None, help="override the gas cost estimate")
+    p_edge_reality.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p_edge_reality.set_defaults(func=cmd_ops, ops_handler="run_edge_reality")
 
     # Go-live readiness preflight: every blocking precondition for trading.
     from jdl_flash.readiness import main as _readiness_main

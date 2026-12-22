@@ -199,6 +199,14 @@ jdl training --out training.html   # render one page atomically and exit
 jdl training --json                # print the JSON model and exit
 ```
 
+The same read-only rule covers the inspection one-shots: `jdl scan`, `quote`,
+`edges`, `size`, `triangular`, `fx`, `analytics`, `calldata`, `protocols`,
+`revenue`, `config`, `lanes`, `risk`, `env status`, `reconcile` and
+`edge-reality` never write the learning, opportunity or risk ledger. They print
+what the live system returned and exit non-zero only when there is nothing real
+to report (`NOT_READY`, `NO_QUOTE`, `NO_EDGE`, a mismatch, …). `jdl env wire`
+is the one that writes — and it writes only `~/jdl/.env`, never prints a value.
+
 The server opens SQLite `mode=ro` with `PRAGMA query_only=ON`, never creates a
 missing database file or tables, and reports `ok` / `empty` / `missing` / `corrupt` /
 `unreadable` honestly. The HTML page needs no JavaScript, auto-refreshes every 5 s

@@ -44,6 +44,8 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │                    execution forced off (no send)  │
 │   training_page.py · `jdl training`: read-only     │
 │                    view of the training ledger     │
+│   ops.py         · one-shot `jdl` engine ops:      │
+│                    scan/quote/size/fx/lanes/risk…  │
 │   learning_loop.py · quote/gate/outcome ledger     │
 │   config.py      · typed, validating env readers   │
 │   venues.py      · USDC/WETH pools on 4 exchanges  │
@@ -118,7 +120,11 @@ with no duplicated logic. Other verbs:
 | `./start.sh status` | Daemon liveness, executions, revenue |
 | `./start.sh dryrun` | Real-data dry-run cycles (`jdl dryrun`); execution forced off, nothing broadcast |
 | `./start.sh training` | Read-only training-data page (`jdl training`) |
-| `./start.sh update` | `git pull` + reinstall |
+| `./start.sh update` | `git pull` + reinstall + re-wire `.env` + refresh the learning/risk schema |
+| `./start.sh pro` | Advanced 8-module integrator |
+| `./start.sh daemon` | Headless engine loop (no menu) |
+| `./start.sh scan\|quote\|edges\|size\|triangular\|fx\|analytics\|calldata\|protocols\|revenue` | One-shot read-only engine operations (`jdl --help`) |
+| `./start.sh reconcile\|lanes\|risk\|env\|config\|edge-reality` | Inspection: stuck funds, lanes, risk gate, `.env` states, effective config, edge-reality report |
 
 Extra args pass through: `./start.sh setup --no-start`, `./start.sh test --quick`.
 
@@ -176,11 +182,28 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl status` | One-shot snapshot: daemon liveness, execution count, revenue |
 | `jdl dryrun [--cycles N] [--interval SEC] [--json]` | Run real-data cycles with execution forced off for the whole run; prints each cycle's true result (`TESTNET` / `OFFLINE` / `NO_EDGE` / `DRY` / `ERROR`) and persists quotes/decisions as `dry_run=1`. `--cycles 0` runs until Ctrl+C, `--interval` overrides the daemon cadence, `--json` emits NDJSON |
 | `jdl training [--host H] [--port P] [--refresh SEC] [--limit N] [--db PATH] [--out FILE] [--json]` | Read-only page (`/`) + `/data.json` over the learning loop's training data (quotes, gate decisions, risk outcomes, route allocation); never creates or migrates the database. `--out` writes one HTML page and exits, `--json` prints the model and exits |
+| `jdl scan [--loan USD] [--json]` | One live best round trip at a loan size; read-only (no ledger writes) |
+| `jdl quote [--loan USD] [--json]` | Both directions of every scanned pool |
+| `jdl edges [--loan USD] [--json]` | Every pool pair's round-trip profit, ranked (losses included) |
+| `jdl size [--lo USD] [--hi USD] [--json]` | Most profitable loan size in a range |
+| `jdl triangular [--start SYM] [--amount USD] [--json]` | 3-hop A→B→C→A route enumeration |
+| `jdl fx [--json]` | Currency-loop graph, closest loops, pair basis/peg signals |
+| `jdl analytics [--samples N] [--json]` | Pattern score, Hurst and volatility regime on a live WETH/USDC series |
+| `jdl calldata [--loan USD] [--json]` | Encode the best route into `initiateFlashLoan` calldata |
+| `jdl protocols [--json]` | Ranked lending sources with live liquidity |
+| `jdl revenue [--limit N] [--json]` | Confirmed revenue and recent ledger rows |
+| `jdl config [--json]` | Effective configuration with every secret redacted |
+| `jdl risk [status\|reset] [--json]` | Risk gate status, or reset the breaker (never the halt file or the daily ledger) |
+| `jdl lanes [--verify] [--json]` | Execution lanes and contract ownership; never prints a key. Exit 0 = configured/verified, 1 = error/mismatch, 2 = unverified |
+| `jdl reconcile [--contract ADDR] [--warn-usd N] [--json]` | Check the receiver for stuck funds |
+| `jdl env [status\|wire]` | `.env` key states (never values), or fill them from other `.env` files on this machine |
+| `jdl daemon` | Run the engine loop headless (no menu; what the supervisor runs) |
+| `jdl edge-reality [--json] [--db PATH] [--log PATH] [--env PATH] [--gas-usd N]` | Read-only edge-reality report from daemon logs + ledger |
 | `jdl show flashloans [--interval N] [--once]` | Stream live activity/logs (`--once` for a single snapshot) |
 | `jdl integrate [--watch] [--interval N]` | Verify wiring: `.env`, RPC, contract, daemon (`--watch` loops) |
 | `jdl install` | Detect platform, install every dependency (python/node/hardhat/foundry/rust), auto-wire `.env` |
 | `jdl install-swarm-boot` | Install the always-on scanner's boot hook (Termux:Boot, or manual steps elsewhere) |
-| `jdl update [--force]` | `git pull` + reinstall — brings `jdl`/`flashloan`/`flashpro` up to date |
+| `jdl update [--force]` | `git pull` + reinstall + re-wire `.env` + refresh the learning/risk schema — brings `jdl`/`flashloan`/`flashpro` and their state up to date |
 | `jdl test [system] [--filter STR]` | Run the full test suite (same suites CI runs); `system` also auto-heals `.env` and retries |
 
 ### Console scripts (from `python/pyproject.toml`)
@@ -196,6 +219,8 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | Command | What it does |
 |---------|--------------|
 | `bash setup.sh` | Install only |
+| `bash setup.sh update` | Pull + reinstall + re-wire `.env` + refresh the schema (`jdl update`; a full install if nothing is installed yet) |
+| `bash setup.sh rebuild` | Fast refresh of an existing install: package, native extension, `.env`, schema, import check |
 | `bash setup.sh run` | Install + launch engine (`jdl start flashloan`) |
 | `bash setup.sh test` | Install + run the full test suite (`jdl test`) |
 | `bash setup.sh termux` | Termux-specific guided install |
@@ -205,7 +230,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 
 | Command | What it does |
 |---------|--------------|
-| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (83/83) |
+| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (128/128) |
 | `python3 -m jdl_flash.test_swarm_runtime` | Swarm runtime suite |
 | `python3 -m jdl_flash.test_bot_swarm` | Bot swarm suite |
 | `python3 -m jdl_flash.test_wallet_lanes` | Wallet-lanes suite |
@@ -344,7 +369,7 @@ malformed values; see `config.py`.
 | Suite | Command | Result |
 |-------|---------|--------|
 | **Full suite (all languages, mirrors CI)** | `bash scripts/run-all-tests.sh` | python + rust + node + solidity |
-| Python engine | `python3 -m jdl_flash.test_flash_engine` | 83/83 |
+| Python engine | `python3 -m jdl_flash.test_flash_engine` | 128/128 |
 | Config readers | `python3 jdl_flash/test_config.py` | 62/62 |
 | Risk governor | `python3 jdl_flash/test_risk_limits.py` | 224/224 |
 | Python (everything — same as CI) | `jdl test` | all suites |

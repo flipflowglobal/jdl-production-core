@@ -570,6 +570,30 @@ def test_advanced_integration():
     check('quote_fn passes real positive output',
           adv._quote_fn(USDC_NATIVE, WETH_ARB_T, 10**6, 500) is not None)
 
+    # Regression: TriangularScanner speaks in symbols ('USDC'), the quoter in
+    # addresses. _quote_fn used to hand the symbol straight to _w3_cs, which
+    # raised; TriangularScanner._safe_quote swallowed that as "no route", so
+    # every triangular scan reported 0 routes no matter the market. The adapter
+    # must resolve symbols through ADV_TOKENS before quoting.
+    seen = {}
+
+    class _RecordingQ(_Q):
+        def quote(self, ti, to, amt, fee):
+            seen[(ti, to)] = (amt, fee)
+            return super().quote(ti, to, amt, fee)
+
+    adv.quoter = _RecordingQ()
+    out = adv._quote_fn('USDC', 'WETH', 10**6, 500)
+    check('quote_fn resolves token symbols (regression: triangular scan was always empty)',
+          out is not None, str(out))
+    check('quote_fn resolved USDC/WETH to the registry addresses',
+          seen.get((ADV_TOKENS['USDC'][0], ADV_TOKENS['WETH'][0])) == (10**6, 500), str(seen))
+    check('quote_fn rejects an unknown token symbol cleanly',
+          adv._quote_fn('NOPE', 'WETH', 10**6, 500) is None)
+    check('quote_fn still accepts raw addresses',
+          adv._quote_fn(USDC_NATIVE, WETH_ARB_T, 10**6, 500) is not None)
+    adv.quoter = _Q()  # restore
+
     # optimizer maximises to the cap when edge is positive (maximise profits)
     opt = adv.optimal_loan_size(1_000, 50_000, 500, 3000)
     check('optimal_size > 0 on positive edge', opt['size_usd'] > 0, f"${opt['size_usd']:,.0f}")

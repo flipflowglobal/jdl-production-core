@@ -165,6 +165,50 @@ def default_template() -> Path:
     return repo_root() / ".env.template"
 
 
+def env_status(
+    target: Path = CANONICAL_ENV,
+    template: Optional[Path] = None,
+) -> Dict[str, object]:
+    """Read-only state of every expected key in `target` — never a value.
+
+    For each key named by the template plus every key already present in the
+    file, reports one of:
+
+    ``set``          present and not a placeholder
+    ``placeholder``  present but empty or an obvious placeholder
+    ``missing``      not present at all
+
+    Returns ``{"target", "exists", "keys": [{"key", "state"}], "set",
+    "unresolved"}``. ``unresolved`` is exactly what a human still has to fill
+    in; it never contains a value, which is what makes this safe to print and
+    to paste into an issue. Nothing is created or written: unlike
+    :func:`autowire`, this does not even seed a missing target file.
+    """
+    target = Path(target)
+    template = template or default_template()
+    template_keys = list(parse_env_file(template).keys()) if template.is_file() else []
+    current = parse_env_file(target) if target.is_file() else {}
+    all_keys = list(dict.fromkeys(template_keys + list(current.keys())))
+
+    rows: List[Dict[str, str]] = []
+    for key in all_keys:
+        if key not in current:
+            state = "missing"
+        elif is_placeholder(current[key]):
+            state = "placeholder"
+        else:
+            state = "set"
+        rows.append({"key": key, "state": state})
+
+    return {
+        "target": str(target),
+        "exists": target.is_file(),
+        "keys": rows,
+        "set": [r["key"] for r in rows if r["state"] == "set"],
+        "unresolved": [r["key"] for r in rows if r["state"] != "set"],
+    }
+
+
 def _sort_key(path: Path) -> tuple:
     # Templates/examples are last resort — they're the source of placeholders
     # in the first place, so a real value living elsewhere always wins.
@@ -216,9 +260,11 @@ def autowire(
         _write_back(target, filled)
 
     if not quiet:
-        for key, (val, src) in filled.items():
-            shown = val if len(val) <= 10 else val[:6] + "…"
-            print(f"  ✓ {key} <- {shown}  (found in {src})")
+        # Key names and source paths only: this file holds the private key, and
+        # a "masked" prefix of a secret is still a leak (the first six hex chars
+        # of a key are 24 bits of it). Nothing here ever prints a value.
+        for key, (_val, src) in filled.items():
+            print(f"  ✓ {key} <- {src}")
         for key in remaining:
             print(f"  ✗ {key} still unresolved — not found in any .env file on this machine")
 
