@@ -160,6 +160,29 @@ def test_thompson_sampling_allocator():
     a1 = ThompsonSamplingAllocator(["x", "y"], rng=random.Random(99)).allocate(100, samples=2000)
     a2 = ThompsonSamplingAllocator(["x", "y"], rng=random.Random(99)).allocate(100, samples=2000)
     check(a1 == a2, "deterministic with same seed")
+    # aggregate evidence == repeated single updates (O(1) seeding)
+    agg = ThompsonSamplingAllocator(["u", "v"], prior_alpha=1, prior_beta=1, rng=random.Random(5))
+    agg.add_evidence("u", 7, 3)
+    agg.add_evidence("v", 0, 9)
+    check(abs(agg.arms["u"].alpha - 8.0) < 1e-12 and abs(agg.arms["u"].beta - 4.0) < 1e-12,
+          "add_evidence adds alpha/beta directly")
+    one = ThompsonSamplingAllocator(["u", "v"], prior_alpha=1, prior_beta=1, rng=random.Random(5))
+    for _ in range(7): one.update("u", True)
+    for _ in range(3): one.update("u", False)
+    for _ in range(9): one.update("v", False)
+    d_agg = agg.allocate(500, samples=3000)
+    d_one = one.allocate(500, samples=3000)
+    check(d_agg == d_one, "aggregate evidence yields identical allocation to unit updates")
+    try:
+        agg.add_evidence("u", -1, 0)
+        check(False, "negative evidence rejected")
+    except ValueError:
+        check(True, "negative evidence rejected")
+    try:
+        agg.add_evidence("missing", 1, 0)
+        check(False, "unknown arm rejected")
+    except ValueError:
+        check(True, "unknown arm rejected")
 
 
 def test_cornish_fisher_var_cvar():

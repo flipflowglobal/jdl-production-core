@@ -4,13 +4,17 @@
 # Supports: Ubuntu/Debian · Termux (Android) · UserLAnd
 # Usage:
 #   bash setup.sh          — install only
+#   bash setup.sh rebuild  — refresh the installed package + native extension,
+#                            re-wire .env, migrate the learning/risk schema and
+#                            verify the import path (fast: no system/Node
+#                            installs; native rebuild uses cargo if present)
 #   bash setup.sh run      — install + launch engine
-#   bash setup.sh test     — install + run 79-test suite
+#   bash setup.sh test     — install + run the full packaged test suite
 #   bash setup.sh termux   — Termux-specific guided install
 #   bash setup.sh swarm-boot — install the always-on parallel-scanner boot hook
 #                              (Termux:Boot on Termux; prints manual steps elsewhere)
 # ═══════════════════════════════════════════════════════════
-set -e
+set -euo pipefail
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -29,7 +33,7 @@ cat << 'BANNER'
  ██╔══╝  ██║     ██╔══██║╚════██║██╔══██║
  ██║     ███████╗██║  ██║███████║██║  ██║
  ╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝
-  ZERO-GAS FLASH LOAN ENGINE  ·  SETUP v2
+  ZERO-GAS FLASH LOAN ENGINE  ·  SETUP v3
 BANNER
 echo -e "${RESET}"
 
@@ -44,6 +48,110 @@ ok()    { echo -e "${GREEN}✓ $1${RESET}"; }
 warn()  { echo -e "${YELLOW}⚠ $1${RESET}"; }
 fail()  { echo -e "${RED}✗ $1${RESET}"; exit 1; }
 info()  { echo -e "${DIM}  $1${RESET}"; }
+
+VERB="${1:-}"
+# pip flags as an array so multi-word flags survive expansion without relying
+# on word splitting (ShellCheck SC2086). --no-cache-dir is appended on Termux
+# after platform detection.
+PIP_FLAGS=(--quiet)
+
+# ── Refresh helpers ──────────────────────────────────────────
+# Shared by the normal install and the `rebuild` fast path so the two can
+# never drift: both reinstall the editable package, rebuild the native
+# extension, re-wire .env and migrate the persisted learning/risk schema.
+
+rebuild_native() {
+    local native_dir="$SCRIPT_DIR/python/jdl_native"
+    if [ ! -f "$native_dir/setup.py" ]; then
+        warn "python/jdl_native/setup.py not found — skipping native rebuild"
+        return 0
+    fi
+    # The Cython extension links against the Rust cdylib, so rebuild the Rust
+    # side first when the toolchain is present. Both steps are best-effort:
+    # jdl_native's ctypes/subprocess/pure-Python fallbacks are the contract.
+    if command -v cargo >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/rust/hotpath/Cargo.toml" ]; then
+        step "Rebuilding rust/hotpath (release, best-effort)..."
+        if ( cd "$SCRIPT_DIR/rust/hotpath" && cargo build --release --quiet ); then
+            ok "rust/hotpath rebuilt"
+        else
+            warn "rust/hotpath rebuild failed — jdl_native falls back (POLYGLOT.md)"
+        fi
+    fi
+    if ! "$VENV_DIR/bin/python" -c 'import Cython' >/dev/null 2>&1; then
+        warn "Cython not installed — skipping jdl_native rebuild (ctypes/subprocess/pure-Python fallbacks still work)"
+        return 0
+    fi
+    step "Rebuilding jdl_native Cython extension (best-effort)..."
+    if ( cd "$native_dir" && "$VENV_DIR/bin/python" setup.py build_ext --inplace ); then
+        ok "jdl_native rebuilt"
+    else
+        warn "jdl_native build failed — ctypes/subprocess/pure-Python fallbacks still work (POLYGLOT.md)"
+    fi
+}
+
+refresh_install() {
+    step "Refreshing Python dependencies (requirements_flash.txt)..."
+    pip install "${PIP_FLAGS[@]}" -r "$SCRIPT_DIR/python/requirements_flash.txt"
+    # Keeps the legacy web3 5.x line importable too; a no-op on 6.x.
+    pip install "${PIP_FLAGS[@]}" --no-deps --upgrade 'parsimonious>=0.10'
+    step "Reinstalling jdl_flash in editable mode (picks up every source change)..."
+    pip install "${PIP_FLAGS[@]}" -e "$SCRIPT_DIR/python"
+    ok "Editable install refreshed — jdl/flashloan/flashpro entry points current"
+    rebuild_native
+}
+
+wire_env() {
+    step "Wiring $ENV_FILE from every .env file reachable on this machine..."
+    mkdir -p "$ENV_DIR"
+    local autowire_out unresolved_line unresolved
+    autowire_out=$($PYTHON -c "
+from jdl_flash.env_autowire import autowire
+report = autowire()
+print('UNRESOLVED:' + ','.join(report['unresolved']))
+" 2>&1)
+    echo "$autowire_out" | grep -v '^UNRESOLVED:' || true
+    unresolved_line=$(echo "$autowire_out" | grep '^UNRESOLVED:' || true)
+    unresolved="${unresolved_line#UNRESOLVED:}"
+    if [ -n "$unresolved" ]; then
+        warn "Still need a human for: $unresolved"
+        echo -e "  ${YELLOW}Nobody on this machine has ever set these — add them by hand:  nano $ENV_FILE${RESET}"
+    else
+        ok "$ENV_FILE fully wired — no manual edits needed"
+    fi
+}
+
+init_learning_schema() {
+    step "Initializing learning + risk schema (idempotent)..."
+    if ! "$VENV_DIR/bin/python" - <<'PY'
+from jdl_flash import flash_loan_engine as engine
+from jdl_flash.learning_loop import ensure_schema
+from jdl_flash.risk_limits import RiskGovernor
+
+db = engine.DB_PATH
+db.parent.mkdir(parents=True, exist_ok=True)
+ensure_schema(db)
+RiskGovernor(db_path=db).close()
+print(f"  schema ready: {db}")
+PY
+    then
+        fail "schema initialization failed — if the engine is running, stop it (pkill -f 'jdl supervisor') and re-run."
+    fi
+    ok "Learning tables + risk_events.route ready"
+}
+
+verify_import_path() {
+    step "Verifying the installed package resolves to this checkout..."
+    local resolved
+    resolved=$("$VENV_DIR/bin/python" -c 'import pathlib, jdl_flash; print(pathlib.Path(jdl_flash.__file__).resolve())') \
+        || fail "could not import jdl_flash with $VENV_DIR/bin/python"
+    case "$resolved" in
+        "$SCRIPT_DIR/python/"*) ok "jdl_flash → $resolved" ;;
+        *) fail "jdl_flash resolves outside this checkout: $resolved (expected under $SCRIPT_DIR/python)" ;;
+    esac
+    "$VENV_DIR/bin/jdl" --help >/dev/null 2>&1 \
+        || fail "the jdl entry point is broken — run: pip install -e \"$SCRIPT_DIR/python\""
+    ok "jdl entry point responds"
+}
 
 # ── Detect environment ───────────────────────────────────────
 # Termux is detected by its RUNTIME env (TERMUX_VERSION/PREFIX/pkg), NOT by the
@@ -74,12 +182,20 @@ else
 fi
 echo
 
+if [ "$IS_TERMUX" = "1" ]; then
+    PIP_FLAGS+=(--no-cache-dir)
+fi
+
 # ── Termux pre-flight: ensure required packages installed ────
 if [ "$IS_TERMUX" = "1" ]; then
     step "Checking Termux packages..."
+    # Capture the list once: `pkg list-installed | grep -q` is unsafe under
+    # pipefail (grep -q exits at the first match, SIGPIPEs pkg, and the
+    # pipeline then reports failure even though the package was found).
+    INSTALLED_PKGS="$(pkg list-installed 2>/dev/null || true)"
     MISSING_PKGS=""
     for pkg in python git openssl libffi clang make; do
-        if ! pkg list-installed 2>/dev/null | grep -q "^$pkg"; then
+        if ! grep -q "^$pkg" <<< "$INSTALLED_PKGS"; then
             MISSING_PKGS="$MISSING_PKGS $pkg"
         fi
     done
@@ -90,7 +206,7 @@ if [ "$IS_TERMUX" = "1" ]; then
     fi
     # Pre-compiled wheels for deps that CANNOT build from source on Android:
     #  • python-rpds-py  — rpds-py (jsonschema dep, needs Rust otherwise)
-    #  • python-psutil   — psutil (web3 5.31.4 → ipfshttpclient → multiaddr → psutil;
+    #  • python-psutil   — psutil (legacy web3 5.x → ipfshttpclient → multiaddr → psutil;
     #                       its build backend rejects Android → "platform android is
     #                       not supported"). The --system-site-packages venv below
     #                       then sees these so pip never tries to compile them.
@@ -156,8 +272,8 @@ if [ "$IS_TERMUX" = "1" ]; then
     # --system-site-packages lets the venv see pkg-installed packages
     # (e.g. python-rpds-py) so pip doesn't build them from source on Android.
     EXISTING_SYSPKGS=0
-    if [ -d "$VENV_DIR" ]; then
-        EXISTING_SYSPKGS=$(grep -ic "include-system-site-packages = true" "$VENV_DIR/pyvenv.cfg" 2>/dev/null || echo 0)
+    if [ -d "$VENV_DIR" ] && grep -qi "include-system-site-packages = true" "$VENV_DIR/pyvenv.cfg" 2>/dev/null; then
+        EXISTING_SYSPKGS=1
     fi
     if [ ! -d "$VENV_DIR" ] || [ "$EXISTING_SYSPKGS" -eq 0 ]; then
         [ -d "$VENV_DIR" ] && { warn "Recreating venv with --system-site-packages for Termux..."; rm -rf "$VENV_DIR"; }
@@ -188,23 +304,30 @@ if ! command -v pip &>/dev/null; then
     ok "pip bootstrapped"
 fi
 
+# ── 2b. `rebuild` fast path ──────────────────────────────────
+# Refresh an existing checkout without re-running the system/Node/Foundry
+# installs: editable package, native extension, .env wiring, learning/risk
+# schema, and a proof that imports resolve here. Idempotent by construction.
+if [ "$VERB" = "rebuild" ]; then
+    refresh_install
+    wire_env
+    init_learning_schema
+    verify_import_path
+    echo
+    ok "Rebuild complete — jdl now runs this checkout."
+    info "Next: ./start.sh test   ·   ./start.sh status   ·   ./start.sh start"
+    exit 0
+fi
+
 # ── 3. Install dependencies ───────────────────────────────────
 step "Installing Python dependencies..."
 info "Using web3 6.x — no psutil, no pydantic-core Rust build, Android-compatible"
 
-PIP_FLAGS="--quiet"
-[ "$IS_TERMUX" = "1" ] && PIP_FLAGS="--quiet --no-cache-dir"
-
-pip install $PIP_FLAGS --upgrade pip
-pip install $PIP_FLAGS -r "$SCRIPT_DIR/python/requirements_flash.txt"
-# CRITICAL: web3 5.31.4 ships parsimonious 0.8.x (`from inspect import getargspec`),
-# removed in Python 3.9+ → `import web3` crashes and the engine says
-# "web3 not installed". Override it (can't be a normal pin: eth-abi 2.2.0 caps
-# parsimonious<0.9.0). --no-deps avoids re-triggering the resolver.
-pip install $PIP_FLAGS --no-deps --upgrade 'parsimonious>=0.10'
-# Install the package so `jdl` (and flashloan/flashpro) are available everywhere.
-pip install $PIP_FLAGS -e "$SCRIPT_DIR/python"
-ok "Dependencies installed (web3 5.31.4 + parsimonious fix); 'jdl' command ready"
+pip install "${PIP_FLAGS[@]}" --upgrade pip
+# Requirements + editable install + native rebuild all live in refresh_install(),
+# shared with `setup.sh rebuild`, so a fresh install and a refresh can never
+# drift apart. The .env/schema/import checks run again after the polyglot steps.
+refresh_install
 
 # ── 3b/3c/3d. Node.js + Foundry + Rust — the optional server-side polyglot
 # stack (node/ + rust/hotpath/, see POLYGLOT.md) ──────────────────────
@@ -298,22 +421,15 @@ mkdir -p "$DATA_DIR"
 ok "Data directory ready"
 
 # ── 5. Environment file — auto-wired, no manual copy-paste ────
-step "Wiring $ENV_FILE from every .env file reachable on this machine..."
-mkdir -p "$ENV_DIR"
-AUTOWIRE_OUT=$($PYTHON -c "
-from jdl_flash.env_autowire import autowire
-report = autowire()
-print('UNRESOLVED:' + ','.join(report['unresolved']))
-" 2>&1)
-echo "$AUTOWIRE_OUT" | grep -v '^UNRESOLVED:' || true
-UNRESOLVED_LINE=$(echo "$AUTOWIRE_OUT" | grep '^UNRESOLVED:' || true)
-UNRESOLVED="${UNRESOLVED_LINE#UNRESOLVED:}"
-if [ -n "$UNRESOLVED" ]; then
-    warn "Still need a human for: $UNRESOLVED"
-    echo -e "  ${YELLOW}Nobody on this machine has ever set these — add them by hand:  nano $ENV_FILE${RESET}"
-else
-    ok "$ENV_FILE fully wired — no manual edits needed"
-fi
+wire_env
+
+# ── 5b. Persisted learning/risk schema ────────────────────────
+# Creates quote_observations, learning_decisions and the risk_events.route
+# migration in the engine's own database. Idempotent: safe on every setup.
+init_learning_schema
+
+# ── 5c. Prove the install resolves to THIS checkout ───────────
+verify_import_path
 
 # ── 6. Summary ───────────────────────────────────────────────
 echo
@@ -336,8 +452,9 @@ echo -e "  ${DIM}Any value \`jdl integrate\` flags as unresolved has never been 
 echo -e "  machine — add it by hand: nano $ENV_FILE${RESET}"
 echo
 echo -e "  ${BOLD}Plain-English CLI — 'jdl --help' lists every command:${RESET}"
-echo -e "  ${DIM}install (this script) · start flashloan · test system · supervisor ·"
+echo -e "  ${DIM}install (this script) · rebuild · start flashloan · test system · supervisor ·"
 echo -e "  show flashloans · integrate · update · status · deploy${RESET}"
+echo -e "  ${DIM}After pulling code changes: bash setup.sh rebuild  (or ./start.sh rebuild)${RESET}"
 echo
 
 if [ "$IS_TERMUX" = "1" ]; then
@@ -359,17 +476,17 @@ fi
 # none of that, and one code path here used to launch it directly under the
 # `run`/`termux` verbs; it has since been removed, and `jdl start flashloan` is
 # the one engine every doc and command (README_FLASH.md, start.sh, TERMUX.md)
-# launches. Likewise `test` used to run only test_flash_engine.py (79
-# tests) directly, silently skipping the 3 suites added alongside the risk
-# gate — `jdl test` is the full, current suite (17, at last count) and the
-# same command CI runs, so this is the one place that can never drift from it.
-if [ "$1" = "run" ] || [ "$1" = "termux" ]; then
+# launches. Likewise `test` used to run only test_flash_engine.py directly,
+# silently skipping every other suite — `jdl test` runs every module registered
+# in cli.py's _PACKAGED_TESTS and is the same command CI runs, so this is the
+# one place that can never drift from it.
+if [ "$VERB" = "run" ] || [ "$VERB" = "termux" ]; then
     echo -e "${CYAN}Launching Flash Loan Engine...${RESET}"
     "$VENV_DIR/bin/jdl" start flashloan
-elif [ "$1" = "test" ]; then
+elif [ "$VERB" = "test" ]; then
     echo -e "${CYAN}Running full test suite (jdl test)...${RESET}"
     "$VENV_DIR/bin/jdl" test
-elif [ "$1" = "swarm-boot" ]; then
+elif [ "$VERB" = "swarm-boot" ]; then
     # Wires up constant, unattended parallel-scanner opportunity scanning
     # (swarm_daemon.py, supervised by flash_supervisor.py) so it survives
     # reboots/crashes instead of only running while a terminal is open.

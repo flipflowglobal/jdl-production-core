@@ -81,11 +81,12 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple, Union
+from typing import Any, Callable, Iterator, List, Optional, Tuple, Union
 
 __all__ = [
     "RiskDecision",
@@ -128,7 +129,8 @@ CREATE TABLE IF NOT EXISTS risk_events (
     outcome TEXT NOT NULL,
     net_usd REAL NOT NULL DEFAULT 0.0,
     gas_usd REAL NOT NULL DEFAULT 0.0,
-    detail  TEXT
+    detail  TEXT,
+    route   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_risk_events_day ON risk_events(day);
 CREATE TABLE IF NOT EXISTS risk_state (
@@ -830,6 +832,18 @@ class RiskGovernor:
         )
         with self._connect() as con:
             con.executescript(_SCHEMA)
+            # Ledgers created before route attribution lack this column. Add it
+            # in place (existing rows default to '' = unattributed) rather than
+            # requiring a manual migration; the route index is created after
+            # the column is guaranteed to exist.
+            existing = {row[1] for row in con.execute("PRAGMA table_info(risk_events)")}
+            if "route" not in existing:
+                con.execute(
+                    "ALTER TABLE risk_events ADD COLUMN route TEXT NOT NULL DEFAULT ''"
+                )
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_risk_events_route ON risk_events(route)"
+            )
 
     # ── storage ─────────────────────────────────────────────────────────────
 
@@ -861,6 +875,21 @@ class RiskGovernor:
             self._shared.close()
             self._shared = None
 
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        """Yield the governor's database connection under its lock.
+
+        Related tables that must live in the same database as ``risk_events``
+        (the learning loop's decision/observation records, or an ``:memory:``
+        governor's state) write through this instead of opening a fresh
+        connection: a new connection to ``:memory:`` is a different empty
+        database. Commits on normal exit; the caller must not close the
+        connection.
+        """
+        with self._lock:
+            with self._connect() as con:
+                yield con
+
     def _get_state(self, key: str, default: float = 0.0) -> float:
         with self._connect() as con:
             row = con.execute(
@@ -891,6 +920,34 @@ class RiskGovernor:
     def cooldown_remaining_s(self) -> float:
         """Seconds until the breaker closes; 0.0 when it is not open."""
         return max(0.0, self._get_state(_KEY_COOLDOWN_UNTIL, 0.0) - self.clock())
+
+    def outcome_counts(self, route: Optional[str] = None) -> Tuple[int, int]:
+        """``(successes, failures)`` recorded in ``risk_events``.
+
+        With ``route``, counts only rows attributed to that route. Skips,
+        blocks and transient failures are deliberately excluded: they are
+        decisions or transport facts, not fill outcomes, and must not move a
+        fill-rate posterior. Reads through the governor's own connection so an
+        in-memory governor sees its own writes.
+        """
+        with self._lock, self._connect() as con:
+            if route is None:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(outcome = ?), 0), "
+                    "       COALESCE(SUM(outcome = ?), 0) "
+                    "FROM risk_events WHERE outcome IN (?, ?)",
+                    (OUTCOME_SUCCESS, OUTCOME_FAILURE, OUTCOME_SUCCESS, OUTCOME_FAILURE),
+                ).fetchone()
+            else:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(outcome = ?), 0), "
+                    "       COALESCE(SUM(outcome = ?), 0) "
+                    "FROM risk_events WHERE route = ? AND outcome IN (?, ?)",
+                    (OUTCOME_SUCCESS, OUTCOME_FAILURE, route, OUTCOME_SUCCESS, OUTCOME_FAILURE),
+                ).fetchone()
+        if not row:
+            return (0, 0)
+        return (int(row[0] or 0), int(row[1] or 0))
 
     def daily_net_usd(self, ts: Optional[float] = None) -> float:
         """Net USD across the current UTC day: profit earned minus gas burned.
@@ -1001,7 +1058,8 @@ class RiskGovernor:
 
     # ── write-side ──────────────────────────────────────────────────────────
 
-    def _record(self, outcome: str, net_usd: float, gas_usd: float, detail: str) -> None:
+    def _record(self, outcome: str, net_usd: float, gas_usd: float, detail: str,
+                route: str = "") -> None:
         # Any non-blocked outcome means the gate let something through, so the
         # current halt (if any) is over and the next block starts a fresh row.
         # Deliberately keyed off recorded activity rather than off check()
@@ -1010,33 +1068,41 @@ class RiskGovernor:
         if outcome != OUTCOME_BLOCKED:
             self._last_blocked_code = None
         ts = self.clock()
+        route_text = route.strip() if isinstance(route, str) else str(route)
         with self._connect() as con:
             con.execute(
-                "INSERT INTO risk_events(ts, day, outcome, net_usd, gas_usd, detail) "
-                "VALUES(?, ?, ?, ?, ?, ?)",
-                (ts, _utc_day(ts), outcome, float(net_usd), float(gas_usd), detail),
+                "INSERT INTO risk_events(ts, day, outcome, net_usd, gas_usd, detail, route) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (ts, _utc_day(ts), outcome, float(net_usd), float(gas_usd), detail,
+                 route_text),
             )
 
-    def record_success(self, net_usd: float, gas_usd: float = 0.0, detail: str = "") -> None:
+    def record_success(self, net_usd: float, gas_usd: float = 0.0, detail: str = "",
+                       *, route: str = "") -> None:
         """Log a confirmed on-chain execution and close the breaker.
 
         ``net_usd`` is profit *before* gas; gas is subtracted by the ledger so a
         "successful" trade that cost more in gas than it earned still counts
         against the daily cap, which is the only honest accounting.
+
+        ``route`` is the optional structured route identifier (e.g.
+        ``"uniswap-3000 -> uniswap-500"``) the learning loop attributes fill
+        outcomes to; it is stored in ``risk_events.route``.
         """
         with self._lock:
-            self._record(OUTCOME_SUCCESS, net_usd, gas_usd, detail)
+            self._record(OUTCOME_SUCCESS, net_usd, gas_usd, detail, route=route)
             self._set_state(_KEY_CONSECUTIVE, 0.0)
             self._set_state(_KEY_COOLDOWN_UNTIL, 0.0)
 
-    def record_failure(self, gas_usd: float = 0.0, detail: str = "") -> RiskDecision:
+    def record_failure(self, gas_usd: float = 0.0, detail: str = "",
+                       *, route: str = "") -> RiskDecision:
         """Log a failed/reverted attempt and advance the breaker.
 
         Returns the resulting state as a :class:`RiskDecision` so the caller can
         log the cooldown without a second round-trip.
         """
         with self._lock:
-            self._record(OUTCOME_FAILURE, 0.0, gas_usd, detail)
+            self._record(OUTCOME_FAILURE, 0.0, gas_usd, detail, route=route)
             failures = self.consecutive_failures() + 1
             self._set_state(_KEY_CONSECUTIVE, float(failures))
 
@@ -1069,7 +1135,7 @@ class RiskGovernor:
                 retry_after_s=cooldown,
             )
 
-    def record_skip(self, detail: str = "") -> None:
+    def record_skip(self, detail: str = "", *, route: str = "") -> None:
         """Log an opportunity the engine declined to broadcast.
 
         Nothing reached the chain, so this costs no gas, does not count toward
@@ -1081,7 +1147,7 @@ class RiskGovernor:
         would stop the bot trading within minutes of ordinary scanning.
         """
         with self._lock:
-            self._record(OUTCOME_SKIPPED, 0.0, 0.0, detail)
+            self._record(OUTCOME_SKIPPED, 0.0, 0.0, detail, route=route)
 
     def record_broadcast_failure(
         self,
@@ -1090,6 +1156,7 @@ class RiskGovernor:
         gas_usd: float = 0.0,
         detail: str = "",
         message: Any = None,
+        route: str = "",
     ) -> RiskDecision:
         """Record a transaction that failed to broadcast, classified by cause.
 
@@ -1139,7 +1206,8 @@ class RiskGovernor:
             dropped = _uncommitted_gas(gas_usd)
             note = f" (uncommitted gas ${dropped:.4f} not charged)" if dropped else ""
             with self._lock:
-                self._record(OUTCOME_TRANSIENT, 0.0, 0.0, f"{event_detail}{note}")
+                self._record(OUTCOME_TRANSIENT, 0.0, 0.0, f"{event_detail}{note}",
+                             route=route)
             return RiskDecision(
                 True,
                 ALLOW,
@@ -1148,12 +1216,12 @@ class RiskGovernor:
             )
 
         gas = _uncommitted_gas(gas_usd)
-        decision = self.record_failure(gas, event_detail)
+        decision = self.record_failure(gas, event_detail, route=route)
         if not decision.allowed:
             _LOG.warning("risk: broadcast failure (%s) — %s", resolved.value, decision.reason)
         return decision
 
-    def record_blocked(self, decision: RiskDecision) -> None:
+    def record_blocked(self, decision: RiskDecision, *, route: str = "") -> None:
         """Audit-log a trade this governor refused, for after-the-fact review.
 
         Consecutive blocks carrying the same code collapse to a single row. A
@@ -1167,7 +1235,8 @@ class RiskGovernor:
             if decision.code == self._last_blocked_code:
                 return
             self._last_blocked_code = decision.code
-            self._record(OUTCOME_BLOCKED, 0.0, 0.0, f"{decision.code}: {decision.reason}")
+            self._record(OUTCOME_BLOCKED, 0.0, 0.0, f"{decision.code}: {decision.reason}",
+                         route=route)
 
     def reset_breaker(self) -> None:
         """Operator override: clear the failure count and any open cooldown."""

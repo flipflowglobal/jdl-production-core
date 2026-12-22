@@ -83,6 +83,17 @@ _PACKAGED_TESTS = [
     # and therefore CI — actually runs it; it shipped unregistered, which made
     # ~1,200 lines of redaction and probe assertions dead code.
     "test_connectivity.py",
+    # The decision math library: constant-product arbitrage geometry, the
+    # execution EV / conservative Beta lower-credible-bound gate, Kelly sizing,
+    # Thompson allocation with evidence replay, and Cornish-Fisher VaR/CVaR.
+    "test_quant_decision.py",
+    # The persisted learning loop: quote observations -> route/global fill
+    # posteriors -> EV gate decisions -> risk_events outcome attribution, and
+    # the engine wiring of each write into the scanner, cycle and swarm paths.
+    "test_learning_loop.py",
+    # The read-only edge-reality analyzer that measures whether any real fill
+    # has ever landed before trusting the decision gate's assumptions.
+    "test_edge_reality.py",
 ]
 
 
@@ -388,6 +399,23 @@ def _print_risk_status() -> None:
         print(f"  Risk gate:         unavailable ({exc})")
 
 
+def _print_learning_status() -> None:
+    """Learning loop: quote density, fill posterior and gate decisions per route.
+
+    Read-only and best-effort — a status command must never fail because of a
+    diagnostic. Reads the same shared ledger the engine writes.
+    """
+    try:
+        from jdl_flash import learning_loop as ll
+
+        text = ll.render_snapshot(ll.learning_snapshot())
+    except Exception as exc:  # pragma: no cover - diagnostics only
+        print(f"  Learning loop:     unavailable ({exc})")
+        return
+    for line in text.splitlines():
+        print(f"  {line}")
+
+
 def _ledger_summary(fs) -> tuple[str, str]:
     """(executions, revenue) as display strings from the supervisor's ledger reads.
 
@@ -412,6 +440,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(f"  Revenue:           {revenue}  (confirmed trades; profit is swept to the owner wallet each trade)")
     print(f"  Data dir:          {fs.DATA_DIR}")
     _print_risk_status()
+    _print_learning_status()
     return 0
 
 
