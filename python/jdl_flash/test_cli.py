@@ -69,6 +69,8 @@ def main():
         "integrate": cli.cmd_integrate,
         "testnet-flash": cli.cmd_testnet_flash,
         "golive": cli.cmd_golive,
+        "dryrun": cli.cmd_dryrun,
+        "training": cli.cmd_training,
     }
     for name, expected_func in routing.items():
         args = parser.parse_args([name])
@@ -96,6 +98,37 @@ def main():
     args = parser.parse_args(["show"])
     check(args.target == "flashloans", "'show' with no target defaults to 'flashloans'")
     check(args.interval == 5.0 and args.once is False, "'show' defaults: interval=5.0, once=False")
+
+    args = parser.parse_args(["dryrun"])
+    check(args.func is cli.cmd_dryrun and args.cycles == 1
+          and args.interval is None and args.json_mode is False,
+          "'dryrun' defaults: cycles=1, interval=None (daemon cadence), json off")
+    args = parser.parse_args(["dryrun", "--cycles", "0", "--interval", "2.5", "--json"])
+    check(args.cycles == 0 and args.interval == 2.5 and args.json_mode is True,
+          "'dryrun --cycles 0 --interval 2.5 --json' threads all options")
+
+    args = parser.parse_args(["training"])
+    check(args.func is cli.cmd_training and args.host == "127.0.0.1"
+          and args.port == 8788 and args.refresh == 5.0 and args.limit == 100
+          and args.db is None and args.out is None and args.json_out is False,
+          "'training' defaults: 127.0.0.1:8788, refresh 5, limit 100, no out/json")
+    args = parser.parse_args([
+        "training", "--host", "0.0.0.0", "--port", "0", "--refresh", "2",
+        "--limit", "10", "--db", "/tmp/x.db", "--out", "page.html",
+    ])
+    check(args.host == "0.0.0.0" and args.port == 0 and args.refresh == 2.0
+          and args.limit == 10 and args.db == "/tmp/x.db"
+          and args.out == "page.html" and args.json_out is False,
+          "'training' threads host/port/refresh/limit/db/out")
+    args = parser.parse_args(["training", "--json"])
+    check(args.json_out is True and args.out is None,
+          "'training --json' sets json_out")
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            parser.parse_args(["training", "--out", "page.html", "--json"])
+        check(False, "'training --out --json' is rejected by argparse")
+    except SystemExit as exc:
+        check(exc.code == 2, "'training --out --json' exits 2")
 
     args = parser.parse_args(["integrate", "--watch", "--interval", "3"])
     check(args.watch is True and args.interval == 3.0, "'integrate --watch --interval 3' threads both through")
@@ -129,6 +162,37 @@ def main():
               "cmd_testnet_flash runs the Sepolia flash-loan test and returns its exit code")
     finally:
         ttf.main = real_flash_main
+
+    # ── dryrun / training handlers forward their arguments ──
+    from jdl_flash import dryrun as dryrun_mod
+    real_run_cli = dryrun_mod.run_cli
+    dryrun_calls = []
+    try:
+        dryrun_mod.run_cli = lambda cycles, interval, json_mode: (
+            dryrun_calls.append((cycles, interval, json_mode)) or 7
+        )
+        rc = cli.cmd_dryrun(SimpleNamespace(cycles=3, interval=1.5, json_mode=True))
+        check(rc == 7 and dryrun_calls == [(3, 1.5, True)],
+              "cmd_dryrun forwards cycles/interval/json to dryrun.run_cli: "
+              + str((rc, dryrun_calls)))
+    finally:
+        dryrun_mod.run_cli = real_run_cli
+
+    from jdl_flash import training_page as training_mod
+    real_training_run = training_mod.run
+    training_calls = []
+    try:
+        training_mod.run = lambda a: training_calls.append(a) or 5
+        ns = SimpleNamespace(
+            host="127.0.0.1", port=0, refresh=5.0, limit=10,
+            db=None, out=None, json_out=True,
+        )
+        rc = cli.cmd_training(ns)
+        check(rc == 5 and training_calls == [ns],
+              "cmd_training forwards the parsed namespace to training_page.run: "
+              + str((rc, training_calls)))
+    finally:
+        training_mod.run = real_training_run
 
     args = parser.parse_args(["collect", "sepolia", "--borrow", "--wait", "5"])
     check(args.func is cli.cmd_collect and args.target == "sepolia" and args.options == ["--borrow", "--wait", "5"],
@@ -253,8 +317,17 @@ def main():
     result = subprocess.run(["jdl", "--help"], capture_output=True, text=True)
     check(result.returncode == 0, "installed `jdl` console-script runs")
     check("install-swarm-boot" in result.stdout, "`jdl --help` lists every subcommand")
-    for name in ("install", "start", "show", "integrate"):
+    for name in ("install", "start", "show", "integrate", "dryrun", "training"):
         check(name in result.stdout, f"`jdl --help` lists the '{name}' subcommand")
+    for sub, needles in (
+        ("dryrun", ("--cycles", "--interval", "--json")),
+        ("training", ("--host", "--port", "--refresh", "--limit", "--db", "--out", "--json")),
+    ):
+        sub_help = subprocess.run(["jdl", sub, "--help"], capture_output=True, text=True)
+        check(sub_help.returncode == 0
+              and all(n in sub_help.stdout for n in needles),
+              f"`jdl {sub} --help` exits 0 and documents {needles}: "
+              + (sub_help.stdout[:160] or sub_help.stderr[:160]))
 
     print(f"\nResults: {passed}/{passed + failed} passed")
     return 0 if failed == 0 else 1

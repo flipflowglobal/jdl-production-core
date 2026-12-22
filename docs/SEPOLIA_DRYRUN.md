@@ -169,6 +169,42 @@ Run `jdl golive`. Its `mainnet` step sets `CHAIN_ID=42161` and restores your mai
 receiver in `~/jdl/.env`. If you switched by hand, restore your copy:
 `cp ~/jdl/.env.mainnet ~/jdl/.env`.
 
+## 4. Real-data dry-run cycles and the training page
+
+Once back on Arbitrum One (`CHAIN_ID=42161`) — a funded wallet and deployed receiver
+are **not** required to observe — run one or more real cycles with execution forced
+off:
+
+```bash
+jdl dryrun                         # one real cycle, nothing broadcast
+jdl dryrun --cycles 0              # continuous until Ctrl+C (daemon cadence)
+jdl dryrun --cycles 0 --interval 5 --json   # NDJSON, one object per cycle
+```
+
+Each cycle uses the real RPC pool, QuoterV2 quotes, FX loop search, EV gate and ABI
+calldata path. `LIVE_EXECUTION` is forced off for the whole run (and restored
+afterwards), so even `LIVE_EXECUTION=1` cannot broadcast during a dry run. Reported
+modes are honest: `OFFLINE` (no RPC), `NO_EDGE` (the real best quote is still shown
+even below `MIN_PROFIT_USD`), `DRY` (edge cleared the floor; gate verdict and
+calldata status shown, nothing sent), `TESTNET` (on `CHAIN_ID=421614` the scan
+routes are mainnet pools, so no fabricated testnet edge is reported — use
+`jdl testnet-flash` for the Sepolia rehearsal), or `ERROR`. Each real quote and gate
+decision is recorded in the learning ledger with `dry_run=1` / `live_exec=0`.
+
+The learning loop's data is visible read-only at any time:
+
+```bash
+jdl training                       # http://127.0.0.1:8788/ and /data.json
+jdl training --out training.html   # render one page atomically and exit
+jdl training --json                # print the JSON model and exit
+```
+
+The server opens SQLite `mode=ro` with `PRAGMA query_only=ON`, never creates a
+missing database file or tables, and reports `ok` / `empty` / `missing` / `corrupt` /
+`unreadable` honestly. The HTML page needs no JavaScript, auto-refreshes every 5 s
+by meta tag (`--refresh 0` disables) and is escaped; the default bind is loopback
+(`127.0.0.1`) because there is no authentication.
+
 ---
 
 ## The Gelato relay dry-run — retired
