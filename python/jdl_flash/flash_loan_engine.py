@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -1239,12 +1240,34 @@ class RealQuoteScanner:
         """An Opportunity for a quoted round trip that clears MIN_PROFIT_USD, else None."""
         profit_base, buy, sell, usdc_out, weth_mid = best
         profit_usd = profit_base / 1e6
+        route = f'{buy.label} -> {sell.label}'
+        # Persist every best quote the scanner prices — positive, negative and
+        # sub-floor alike — so route edge density is measured from the full
+        # quote stream. Recording happens before the MIN_PROFIT_USD early
+        # return: a route that never clears is exactly the evidence needed to
+        # scan it less. Best-effort so a ledger hiccup never breaks scanning.
+        gas_usd = 0.0
+        feed_gas = getattr(self.feed, 'gas_usd', None)
+        if callable(feed_gas):
+            try:
+                gas_usd = max(0.0, float(feed_gas() or 0.0))
+            except Exception as ex:
+                logging.warning(f'quote observation: gas_usd read failed: {ex}')
+        try:
+            from jdl_flash import learning_loop as _ll
+            _ll.record_quote_observation(
+                route=route, loan_usd=loan_usdc, profit_usd=profit_usd,
+                gas_usd=gas_usd, clears_min_profit=profit_usd >= MIN_PROFIT_USD,
+                dry_run=not LIVE_EXEC, live_exec=bool(LIVE_EXEC),
+                chain_id=CHAIN_ID, buy_pool=buy.address, sell_pool=sell.address,
+                source='POOL_QUOTERS', db_path=DB_PATH)
+        except Exception as ex:
+            logging.warning(f'quote observation not recorded: {ex}')
         if profit_usd < MIN_PROFIT_USD:
             return None                              # no real edge (expected, efficient market)
         spread = profit_usd / max(loan_usdc, 1e-9)
         # Router mode only ever scans Uniswap pools, whose fee tiers protocol 0 takes.
         direct = self.trade_mode() != 'router'
-        route = f'{buy.label} -> {sell.label}'
         db_exec("""
             INSERT INTO opportunities(id,type,chain,protocol,profit_usd,status,details,found_at)
             VALUES(?,?,?,?,?,?,?,?)""",
@@ -1733,6 +1756,30 @@ def realize_execution(tx_hash: str, route: str, opp: 'Opportunity', priv_key: st
             return profit, (est_gas_usd if gas is None else gas), True
     return opp.profit_usd, est_gas_usd, False
 
+def _risk_record(risk, method: str, *args, route: Optional[str] = None, **kwargs):
+    """Call a RiskGovernor record_* method, passing ``route`` only if accepted.
+
+    Route attribution is structured metadata on ``risk_events`` that the
+    learning loop's posterior reads. Offline test stand-ins for the governor
+    accept bare positional arguments only, and an older governor may predate
+    the keyword; probing the signature keeps attribution from turning a working
+    ledger write into a TypeError. A TypeError raised *inside* a real method is
+    never swallowed, because support is decided by the signature, not an except.
+    """
+    fn = getattr(risk, method)
+    if route is not None:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_route = "route" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if accepts_route:
+            return fn(*args, route=route, **kwargs)
+    return fn(*args, **kwargs)
+
+
 def build_risk_governor():
     """The RiskGovernor this process trades under, wired from module config.
 
@@ -1941,6 +1988,27 @@ class FlashDaemon:
         route = execution_route()
         tx_hash = None
         mode    = 'SCAN'
+        # The learning loop's EV gate runs for every found opportunity, in every
+        # mode, and persists its verdict: route fill posterior (from real
+        # ``risk_events`` outcomes) -> conservative p_fill lower bound -> EV.
+        # In LIVE mode a denied gate — or one that could not be evaluated — stops
+        # the broadcast; in DRY/SCAN modes the decision is recorded for learning.
+        gate = None
+        try:
+            from jdl_flash import learning_loop as _ll
+            if CONTRACT and WEB3_OK and LIVE_EXEC:
+                learn_mode = _ll.MODE_LIVE
+            elif CONTRACT and WEB3_OK:
+                learn_mode = _ll.MODE_DRY
+            else:
+                learn_mode = _ll.MODE_SCAN
+            gate = _ll.evaluate_trade(
+                route=opp.route_label, loan_usd=opp.loan_usd,
+                profit_usd=opp.profit_usd, gas_usd=gas_usd,
+                mode=learn_mode, chain_id=CHAIN_ID)
+        except Exception as ex:
+            logging.error(f'learning gate: {ex}')
+            gate = None
         try:
             if CONTRACT and WEB3_OK and LIVE_EXEC:
                 # Risk gate — the last thing between a projected edge and a signed
@@ -1948,9 +2016,17 @@ class FlashDaemon:
                 # the daily loss cap, an oversized loan or a sub-floor profit.
                 decision = self.risk.check(opp.loan_usd, opp.profit_usd)
                 if not decision.allowed:
-                    self.risk.record_blocked(decision)
+                    _risk_record(self.risk, 'record_blocked', decision, route=opp.route_label)
                     self.blocked += 1
                     mode = 'BLOCKED'
+                elif gate is None or not gate.allowed:
+                    reason = gate.reason if gate is not None else 'EV gate evaluation failed'
+                    _risk_record(
+                        self.risk, 'record_skip',
+                        f'{route} {opp.type} {opp.asset} — EV gate denied: {reason}',
+                        route=opp.route_label)
+                    logging.warning(f'ev gate denied: {reason}')
+                    mode = 'GATE'
                 else:
                     # True once something has actually been put on the wire, so a
                     # route the executor declined (costing nothing) is never
@@ -1998,17 +2074,22 @@ class FlashDaemon:
                         # not the quote-time projection (see realize_execution).
                         real_profit, real_gas, realized = realize_execution(
                             tx_hash, route, opp, PRIV_KEY, CONTRACT, gas_usd, eth_p)
-                        self.risk.record_success(real_profit, real_gas, tx_hash)
+                        _risk_record(self.risk, 'record_success', real_profit, real_gas,
+                                     tx_hash, route=opp.route_label)
                     elif broadcast:
-                        tripped = self.risk.record_failure(
-                            gas_usd, f'{route} {opp.type} {opp.asset} — broadcast unconfirmed')
+                        tripped = _risk_record(
+                            self.risk, 'record_failure',
+                            gas_usd, f'{route} {opp.type} {opp.asset} — broadcast unconfirmed',
+                            route=opp.route_label)
                         if not tripped.allowed:
                             print(f"  {C.RED}  ⏸ {tripped.reason}{C.RESET}")
                             logging.warning(f'risk: {tripped.reason}')
                     else:
-                        self.risk.record_skip(
+                        _risk_record(
+                            self.risk, 'record_skip',
                             f'{route} {opp.type} {opp.asset} — not broadcast '
-                            f'(pre-flight simulation or executor declined)')
+                            f'(pre-flight simulation or executor declined)',
+                            route=opp.route_label)
             elif CONTRACT and WEB3_OK and not LIVE_EXEC:
                 build_initiate_calldata(opp)                 # prove calldata path, never broadcast
                 mode = 'DRY'
@@ -2029,6 +2110,10 @@ class FlashDaemon:
                 print(f"  {C.CYAN}  revenue ${total:,.2f} recorded · profit swept to the owner wallet in this tx{C.RESET}")
             elif mode == 'BLOCKED':
                 print(f"  {C.BYELLOW}  ⏸ RISK BLOCK{C.RESET} {decision.reason} — "
+                      f"{C.DIM}not broadcast, not recorded{C.RESET}")
+            elif mode == 'GATE':
+                reason = gate.reason if gate is not None else 'EV gate evaluation failed'
+                print(f"  {C.BYELLOW}  ⏸ EV GATE{C.RESET} {reason} — "
                       f"{C.DIM}not broadcast, not recorded{C.RESET}")
             elif mode == 'FAILED':
                 self.errors += 1
@@ -2739,9 +2824,40 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
             if len(path) != 3 or len(fees) != 2 or None in fees:
                 return None  # only 2-hop base→mid→base is directly executable here
             projected = float(opp.get('net_profit_usd', 0.0))
+            route_label = f"SWARM {'->'.join(str(p) for p in path)} [{fees[0]}/{fees[1]}]"
+            # Learning loop: the hot-path edge is a real quote observation, and
+            # its EV gate decides whether to attempt it. Both writes go through
+            # the governor's own connection (risk.session()): the swarm governor
+            # can be an in-memory instance where a fresh connection would be a
+            # different, empty database — and tests must never touch the
+            # operator's live ledger from an in-memory governor.
+            gate = None
+            try:
+                from jdl_flash import learning_loop as _ll
+                with risk.session() as con:
+                    _ll.record_quote_observation(
+                        route=route_label, loan_usd=loan_usd,
+                        profit_usd=projected + gas_usd, gas_usd=gas_usd,
+                        clears_min_profit=projected > MIN_PROFIT_USD,
+                        dry_run=not LIVE_EXEC, live_exec=bool(LIVE_EXEC),
+                        chain_id=CHAIN_ID, source='SWARM_HOTPATH', connection=con)
+                    gate = _ll.evaluate_trade(
+                        route=route_label, loan_usd=loan_usd,
+                        profit_usd=projected + gas_usd, gas_usd=gas_usd,
+                        mode=_ll.MODE_SWARM, chain_id=CHAIN_ID, connection=con)
+            except Exception as ex:
+                logging.error(f'swarm learning gate: {ex}')
+                gate = None
+            if gate is None or not gate.allowed:
+                reason = gate.reason if gate is not None else 'EV gate evaluation failed'
+                _risk_record(
+                    risk, 'record_skip',
+                    f'SWARM {"→".join(path)} — EV gate denied: {reason}',
+                    route=route_label)
+                return None
             decision = risk.check(loan_usd, projected)
             if not decision.allowed:
-                risk.record_blocked(decision)
+                _risk_record(risk, 'record_blocked', decision, route=route_label)
                 logging.warning(f'swarm: risk block — {decision.reason}')
                 return None
             lane = lanes[lane_idx % len(lanes)]
@@ -2752,7 +2868,7 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
                 type='SWARM', asset=ADV_TOKENS[path[0]][0], token_inter=ADV_TOKENS[mid][0],
                 loan_usd=loan_usd, profit_usd=float(opp.get('net_profit_usd', 0.0)),
                 buy_fee=int(fees[0]), sell_fee=int(fees[1]), dex_type=0,
-                source='UNISWAP_V3')
+                source='UNISWAP_V3', route=route_label)
             with lane_locks[lane_idx % len(lanes)]:
                 # Honor the lane's reserved nonce (nonce-lane safety) when supported.
                 if _send_takes_nonce:
@@ -2766,7 +2882,8 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
                 # the executor declined) — no gas spent, so this is a skip, not a
                 # breaker-tripping failure. See cycle_run for why the distinction
                 # matters: reverting routes are the normal case, not an incident.
-                risk.record_skip(f'SWARM {"→".join(path)} not broadcast')
+                _risk_record(risk, 'record_skip',
+                             f'SWARM {"→".join(path)} not broadcast', route=route_label)
                 return None
             # Real-data-only audit trail (mirrors cycle_run): a broadcast hash is
             # not proof of success. Gelato already waited for ExecSuccess; the
@@ -2774,7 +2891,10 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
             # _receipt_status no-ops to None with no live w3, so tests never hit the
             # network (and simply don't record — which the wiring tests don't check).
             if not GELATO_ENABLED and _receipt_status(tx_hash) != 1:
-                risk.record_failure(gas_usd, f'SWARM {tx_hash} did not confirm status==1')
+                _risk_record(
+                    risk, 'record_failure',
+                    gas_usd, f'SWARM {tx_hash} did not confirm status==1',
+                    route=route_label)
                 return None
             # `net_profit_usd` from the Rust hot path is ALREADY net of gas
             # (rust/hotpath/src/lib.rs: gross_gain - premium - gas_usd), whereas
@@ -2788,7 +2908,8 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
             real_profit, real_gas, realized = realize_execution(
                 tx_hash, 'GELATO' if GELATO_ENABLED else 'DIRECT', o,
                 lane.priv_key, lane.contract, gas_usd, eth_usd)
-            risk.record_success(real_profit, real_gas, tx_hash)
+            _risk_record(risk, 'record_success', real_profit, real_gas, tx_hash,
+                         route=route_label)
             try:
                 RevenueTracker.log('SWARM', 'SWARM', o.asset, o.loan_usd,
                                    real_profit, real_gas, tx_hash, 1,

@@ -574,6 +574,26 @@ class ThompsonSamplingAllocator:
             raise ValueError(f"unknown arm {arm_name!r}")
         self._arms[arm_name].update(bool(success))
 
+    def add_evidence(self, arm_name: str, successes: int, failures: int) -> None:
+        """Add aggregate Bernoulli evidence to one arm in O(1).
+
+        Equivalent to ``update(True)`` repeated ``successes`` times and
+        ``update(False)`` repeated ``failures`` times, without the loop. This is
+        how persisted observation counts seed the bandit at startup.
+
+        Raises ValueError for an unknown arm or non-int / negative counts.
+        """
+        if arm_name not in self._arms:
+            raise ValueError(f"unknown arm {arm_name!r}")
+        if not isinstance(successes, int) or not isinstance(failures, int):
+            raise ValueError(
+                f"successes and failures must be ints, got {successes!r}/{failures!r}")
+        if successes < 0 or failures < 0:
+            raise ValueError(
+                f"successes and failures must be >= 0, got {successes}/{failures}")
+        self._arms[arm_name].alpha += float(successes)
+        self._arms[arm_name].beta += float(failures)
+
     def allocate(self, total_budget: int, samples: int = 2000) -> Dict[str, int]:
         """Return integer scan counts per arm summing to total_budget.
 
