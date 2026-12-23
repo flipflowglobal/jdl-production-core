@@ -331,6 +331,7 @@ To see what the engine actually sees right now without waiting on a daemon — a
 jdl dryrun                        # one real cycle; flags restored afterwards
 jdl dryrun --cycles 0             # continuous until Ctrl+C, daemon cadence
 jdl dryrun --cycles 0 --interval 5 --json   # NDJSON: one JSON object per cycle
+jdl dryrun --cycles 0 --train-report        # continuous + the learning snapshot at the end
 ```
 
 Every cycle uses the same real path as the engine (RPC failover, QuoterV2 quotes,
@@ -343,6 +344,20 @@ both engine and scanner flags are restored in `finally`. Each real quote and gat
 decision is persisted with `dry_run=1` / `live_exec=0`, feeding the learning loop
 without being counted as live revenue. Exit codes: `0` done or interrupted,
 `2` invalid arguments.
+
+At the end, the footer aggregates the real per-cycle values into a **projected**
+P&L (sum profit after the Aave premium, sum gas, sum net, best quote, gate
+allow/deny and EV). It is a projection from live quotes, never a simulated fill
+or realized revenue — nothing was broadcast. `--train-report` then prints the
+read-only learning snapshot, so you can see what the loop learned from the run:
+
+```bash
+jdl dryrun --cycles 0 --train-report
+```
+
+On Arbitrum Sepolia every cycle honestly reports `TESTNET`: the scan routes are
+Arbitrum One pools and do not exist there. No edge is ever invented; use
+`jdl testnet-flash` to rehearse the transaction path on Sepolia with test funds.
 
 ### Unattended
 

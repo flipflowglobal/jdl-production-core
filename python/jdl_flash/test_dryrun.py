@@ -315,13 +315,52 @@ def test_validation_and_helpers():
     else:
         check(False, "_json_safe rejects unknown object types instead of stringifying")
 
+    summary = dryrun.summarize_results([
+        {"mode": "NO_EDGE",
+         "quote": {"route": "a", "loan_usd": 1000.0, "profit_usd": -0.5,
+                   "gas_usd": 0.03, "net_usd": -0.53, "clears_min_profit": False}},
+        {"mode": "DRY",
+         "quote": {"route": "b", "loan_usd": 1000.0, "profit_usd": 2.0,
+                   "gas_usd": 0.05, "net_usd": 1.95, "clears_min_profit": True},
+         "edge": {"net_usd": 1.9},
+         "gate": {"allowed": True, "expected_value_usd": 1.2}},
+        {"mode": "TESTNET", "quote": None, "edge": None, "gate": None},
+        # A malformed result must not poison the aggregate.
+        {"mode": "ERROR",
+         "quote": {"route": "c", "profit_usd": float("nan"), "gas_usd": "x",
+                   "net_usd": float("inf")}},
+    ])
+    check(summary["quoted_cycles"] == 3 and summary["clears_min_profit"] == 1
+          and summary["edges"] == 1,
+          "summarize_results counts quoted cycles, clears and edges",
+          str(summary))
+    check(abs(summary["sum_profit_usd"] - 1.5) < 1e-12
+          and abs(summary["sum_gas_usd"] - 0.08) < 1e-12
+          and abs(summary["sum_net_usd"] - 1.42) < 1e-12,
+          "summarize_results sums the real profit/gas/net", str(summary))
+    check(summary["best_quote"]["route"] == "b"
+          and abs(summary["best_quote"]["net_usd"] - 1.95) < 1e-12,
+          "summarize_results keeps the best net quote", str(summary["best_quote"]))
+    check(summary["gate_allowed"] == 1 and summary["gate_denied"] == 0
+          and abs(summary["gate_ev_sum_usd"] - 1.2) < 1e-12,
+          "summarize_results counts gate verdicts and sums EV", str(summary))
+    check(all(math.isfinite(v) for v in (
+              summary["sum_profit_usd"], summary["sum_gas_usd"], summary["sum_net_usd"])),
+          "summarize_results turns NaN/inf into finite values")
+    empty = dryrun.summarize_results([])
+    check(empty["quoted_cycles"] == 0 and empty["best_quote"] is None
+          and empty["sum_net_usd"] == 0.0,
+          "summarize_results of nothing is empty, not an error")
+
     parser = dryrun.build_parser()
     defaults = parser.parse_args([])
-    check(defaults.cycles == 1 and defaults.interval is None and defaults.json_mode is False,
-          "build_parser defaults: cycles=1, interval=None, json off")
-    parsed = parser.parse_args(["--cycles", "4", "--interval", "0.25", "--json"])
-    check(parsed.cycles == 4 and parsed.interval == 0.25 and parsed.json_mode is True,
-          "build_parser parses --cycles/--interval/--json")
+    check(defaults.cycles == 1 and defaults.interval is None and defaults.json_mode is False
+          and defaults.train_report is False,
+          "build_parser defaults: cycles=1, interval=None, json off, train report off")
+    parsed = parser.parse_args(["--cycles", "4", "--interval", "0.25", "--json", "--train-report"])
+    check(parsed.cycles == 4 and parsed.interval == 0.25 and parsed.json_mode is True
+          and parsed.train_report is True,
+          "build_parser parses --cycles/--interval/--json/--train-report")
 
     saved_live = engine.LIVE_EXEC
     engine.LIVE_EXEC = True
@@ -381,6 +420,7 @@ def test_no_edge_real_scanner_loop_and_flags():
                     results = asyncio.run(dryrun.run_cycles(
                         cycles=2, interval=0.125, daemon=d,
                         stream=stream, sleep=fake_sleep,
+                        train_report=True, training_db=db,
                     ))
             except _ForbiddenBroadcast as exc:
                 check(False, "no executor is called during dry-run cycles", str(exc))
@@ -456,6 +496,15 @@ def test_no_edge_real_scanner_loop_and_flags():
             check("dry-run finished: 2 cycle(s)" in text and "modes: NO_EDGE×2" in text
                   and "errors: 0" in text and "broadcasts: 0" in text,
                   "footer summarises the actual modes/errors/broadcasts", text[-220:])
+            check("POTENTIAL P&L" in text and "NOT realized" in text,
+                  "footer labels the P&L as a projection, not realized", text[-700:])
+            check("sum profit: $-1.0000" in text and "sum gas: $0.0600" in text
+                  and "sum net: $-1.0600" in text,
+                  "footer sums the real per-cycle profit/gas/net", text[-700:])
+            check("best quote net: $-0.5300" in text and "TRAINING:" in text,
+                  "footer reports the best quote and the training contribution", text[-700:])
+            check("TRAINING SNAPSHOT (read-only):" in text and "quotes=2" in text,
+                  "train_report prints the read-only learning snapshot", text[-900:])
             check("best quote:" in cycle_out.getvalue()
                   and "not broadcast, not recorded" in cycle_out.getvalue(),
                   "human cycle output shows the best real quote and no broadcast",
@@ -559,6 +608,10 @@ def test_dry_mode_calldata_gate_no_broadcast():
                   and "route: GELATO" in text,
                   "footer summarises DRY×1 and zero broadcasts on the GELATO route",
                   text[-220:])
+            check("clears MIN_PROFIT: 1" in text and "sum profit: $+4.5000" in text
+                  and "gate: allowed 1 / denied 0" in text,
+                  "footer projects the clearing quote's profit and gate verdict",
+                  text[-500:])
 
 
 def test_dry_without_web3_and_gate_denied():
@@ -1083,6 +1136,14 @@ def test_run_sync_and_cli():
             line = json_stream.getvalue().strip()
             check(len(jresults) == 1 and json.loads(line)["mode"] == "TESTNET",
                   "run(json_mode=True) emits one valid NDJSON object", line)
+            train_err = io.StringIO()
+            json_stream = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(train_err):
+                dryrun.run(cycles=1, json_mode=True, train_report=True, stream=json_stream)
+            check(len(json_stream.getvalue().strip().splitlines()) == 1
+                  and "TRAINING SNAPSHOT" in train_err.getvalue(),
+                  "in --json mode the training report goes to stderr, keeping stdout NDJSON",
+                  train_err.getvalue()[:200])
         finally:
             engine.get_w3 = saved_get_w3
 
@@ -1116,7 +1177,8 @@ def test_run_sync_and_cli():
     try:
         dryrun.run = fake_run
         check(dryrun.run_cli(2, 0.5, True) == 0
-              and calls == [{"cycles": 2, "interval": 0.5, "json_mode": True}],
+              and calls == [{"cycles": 2, "interval": 0.5, "json_mode": True,
+                             "train_report": False}],
               "run_cli forwards validated args to run() and returns 0", str(calls))
 
         def _interrupt(**kwargs):

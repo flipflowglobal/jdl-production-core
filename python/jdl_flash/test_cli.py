@@ -127,11 +127,13 @@ def main():
 
     args = parser.parse_args(["dryrun"])
     check(args.func is cli.cmd_dryrun and args.cycles == 1
-          and args.interval is None and args.json_mode is False,
-          "'dryrun' defaults: cycles=1, interval=None (daemon cadence), json off")
-    args = parser.parse_args(["dryrun", "--cycles", "0", "--interval", "2.5", "--json"])
-    check(args.cycles == 0 and args.interval == 2.5 and args.json_mode is True,
-          "'dryrun --cycles 0 --interval 2.5 --json' threads all options")
+          and args.interval is None and args.json_mode is False
+          and args.train_report is False,
+          "'dryrun' defaults: cycles=1, interval=None (daemon cadence), json off, no train report")
+    args = parser.parse_args(["dryrun", "--cycles", "0", "--interval", "2.5", "--json", "--train-report"])
+    check(args.cycles == 0 and args.interval == 2.5 and args.json_mode is True
+          and args.train_report is True,
+          "'dryrun --cycles 0 --interval 2.5 --json --train-report' threads all options")
 
     args = parser.parse_args(["training"])
     check(args.func is cli.cmd_training and args.host == "127.0.0.1"
@@ -194,12 +196,13 @@ def main():
     real_run_cli = dryrun_mod.run_cli
     dryrun_calls = []
     try:
-        dryrun_mod.run_cli = lambda cycles, interval, json_mode: (
-            dryrun_calls.append((cycles, interval, json_mode)) or 7
+        dryrun_mod.run_cli = lambda cycles, interval, json_mode, train_report=False: (
+            dryrun_calls.append((cycles, interval, json_mode, train_report)) or 7
         )
-        rc = cli.cmd_dryrun(SimpleNamespace(cycles=3, interval=1.5, json_mode=True))
-        check(rc == 7 and dryrun_calls == [(3, 1.5, True)],
-              "cmd_dryrun forwards cycles/interval/json to dryrun.run_cli: "
+        rc = cli.cmd_dryrun(SimpleNamespace(cycles=3, interval=1.5, json_mode=True,
+                                           train_report=True))
+        check(rc == 7 and dryrun_calls == [(3, 1.5, True, True)],
+              "cmd_dryrun forwards cycles/interval/json/train_report to dryrun.run_cli: "
               + str((rc, dryrun_calls)))
     finally:
         dryrun_mod.run_cli = real_run_cli
@@ -362,7 +365,7 @@ def main():
                  "reconcile", "env", "daemon", "edge-reality", "pro"):
         check(name in result.stdout, f"`jdl --help` lists the '{name}' subcommand")
     for sub, needles in (
-        ("dryrun", ("--cycles", "--interval", "--json")),
+        ("dryrun", ("--cycles", "--interval", "--json", "--train-report")),
         ("training", ("--host", "--port", "--refresh", "--limit", "--db", "--out", "--json")),
         ("risk", ("status", "reset", "--json")),
         ("lanes", ("--verify", "--json")),

@@ -30,10 +30,24 @@ What a cycle reports (per cycle, and as NDJSON with ``--json``)
   ABI calldata status are reported, and nothing is broadcast;
 - ``ERROR``    — an exception inside the cycle (logged with its reason).
 
+The human footer then aggregates the *real* values those cycles returned into
+a projected P&L (sum profit after the Aave premium, sum gas, sum net, best
+quote, gate allow/deny and EV) and states what this run fed to the learning
+loop. It is a projection from live quotes, never a simulated fill and never
+realized revenue: nothing was broadcast, so there is no fill to measure. With
+``--train-report`` the read-only learning snapshot is printed afterwards, so
+the "training" half is visible rather than assumed.
+
 ``--cycles 0`` runs continuously until Ctrl+C, sleeping ``--interval`` seconds
 between cycles (default: the daemon's own market-aware cadence, recomputed
 each cycle). ``--cycles N`` runs exactly N cycles and does not sleep after the
 last one.
+
+Chain: the run uses whatever ``CHAIN_ID`` this process is configured for. On
+Arbitrum One the quotes are the real mainnet pools. On Arbitrum Sepolia the
+scan routes do not exist, so every cycle honestly reports ``TESTNET`` and no
+edge is ever invented; use ``jdl testnet-flash`` to rehearse the transaction
+path there with test funds.
 
 Complexity
 ----------
@@ -57,6 +71,7 @@ __all__ = [
     "run",
     "run_cycles",
     "run_cli",
+    "summarize_results",
     "add_arguments",
     "build_parser",
     "main",
@@ -149,6 +164,82 @@ def _write_header(out: TextIO, cycles: int, fixed_interval: Optional[float]) -> 
     out.flush()
 
 
+def _number(value: Any) -> float:
+    """A finite float or 0.0. Never lets NaN/inf poison an aggregate."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def summarize_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate a dry run's real per-cycle values into a projected P&L.
+
+    Every figure is derived from what the engine actually returned for live
+    quotes: ``profit_usd`` is the QuoterV2 round-trip output minus the loan and
+    Aave premium at quote time, ``gas_usd`` is the live gas estimate, and
+    ``net_usd`` is their difference. It is a **projection**, not a simulated
+    fill and not realized revenue -- nothing was broadcast, so there is no fill
+    to measure. ``best_quote`` is the highest net quote seen, losses included.
+
+    Gate counts come from the persisted EV decisions (``allowed``/``denied``)
+    and ``gate_ev_sum_usd`` is the sum of their expected values.
+
+    Malformed or non-finite entries are treated as 0 rather than raising: this
+    runs in a footer that must print even after a partial failure.
+    """
+    quoted = clears = edges = gate_allowed = gate_denied = 0
+    sum_profit = sum_gas = sum_net = edge_net = ev_sum = 0.0
+    best: Optional[Dict[str, Any]] = None
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        quote = result.get("quote")
+        if isinstance(quote, dict):
+            quoted += 1
+            profit = _number(quote.get("profit_usd"))
+            gas = _number(quote.get("gas_usd"))
+            net = _number(quote.get("net_usd"))
+            sum_profit += profit
+            sum_gas += gas
+            sum_net += net
+            if quote.get("clears_min_profit") is True:
+                clears += 1
+            if best is None or net > best["net_usd"]:
+                best = {
+                    "route": quote.get("route"),
+                    "loan_usd": _number(quote.get("loan_usd")),
+                    "profit_usd": profit,
+                    "gas_usd": gas,
+                    "net_usd": net,
+                }
+        edge = result.get("edge")
+        if isinstance(edge, dict):
+            edges += 1
+            edge_net += _number(edge.get("net_usd"))
+        gate = result.get("gate")
+        if isinstance(gate, dict):
+            if gate.get("allowed") is True:
+                gate_allowed += 1
+            else:
+                gate_denied += 1
+            ev_sum += _number(gate.get("expected_value_usd"))
+    return {
+        "quoted_cycles": quoted,
+        "clears_min_profit": clears,
+        "edges": edges,
+        "sum_profit_usd": sum_profit,
+        "sum_gas_usd": sum_gas,
+        "sum_net_usd": sum_net,
+        "edge_sum_net_usd": edge_net,
+        "best_quote": best,
+        "gate_allowed": gate_allowed,
+        "gate_denied": gate_denied,
+        "gate_ev_sum_usd": ev_sum,
+    }
+
+
 def _write_footer(out: TextIO, results: List[Dict[str, Any]], interrupted: bool) -> None:
     """Human-mode closing summary built only from the results actually seen."""
     modes = Counter(str(r.get("mode", "UNKNOWN")) for r in results)
@@ -160,8 +251,55 @@ def _write_footer(out: TextIO, results: List[Dict[str, Any]], interrupted: bool)
         "────────────────────────────────────────────────────────────────\n"
         f"  dry-run {lead} {len(results)} cycle(s)   modes: {mode_text}   "
         f"errors: {errors}   broadcasts: {broadcasts}\n"
-        f"  LIVE_EXECUTION is restored to its pre-run value when this process exits.\n"
     )
+    s = summarize_results(results)
+    out.write("  POTENTIAL P&L (projection from live quotes — NOT realized):\n")
+    if s["quoted_cycles"]:
+        out.write(
+            f"    quoted cycles: {s['quoted_cycles']}   clears MIN_PROFIT: {s['clears_min_profit']}"
+            f"   edges: {s['edges']}\n"
+            f"    sum profit: ${s['sum_profit_usd']:+,.4f} (after premium, before gas)"
+            f"   sum gas: ${s['sum_gas_usd']:,.4f}   sum net: ${s['sum_net_usd']:+,.4f}\n"
+        )
+        best = s["best_quote"]
+        if best is not None:
+            out.write(
+                f"    best quote net: ${best['net_usd']:+,.4f}  {best['route'] or '-'}"
+                f"  loan ${best['loan_usd']:,.0f}\n"
+            )
+        out.write(
+            f"    gate: allowed {s['gate_allowed']} / denied {s['gate_denied']}"
+            f"   EV sum ${s['gate_ev_sum_usd']:+,.4f}\n"
+        )
+    else:
+        out.write("    no real quote was returned, so there is nothing to project.\n")
+    out.write(
+        f"  TRAINING: this run's {s['quoted_cycles']} two-leg quote(s), {s['edges']} edge(s) and "
+        f"{s['gate_allowed'] + s['gate_denied']} gate decision(s) were recorded with dry_run=1\n"
+        "    (--train-report prints what the learning loop has learned so far).\n"
+        "  LIVE_EXECUTION is restored to its pre-run value when this process exits.\n"
+    )
+    out.flush()
+
+
+def _write_training_report(out: TextIO, db_path: Optional[Any] = None) -> None:
+    """Print the read-only learning snapshot: what the loop knows after the run.
+
+    Read-only by construction: ``learning_snapshot`` only SELECTs, and this is
+    the same data ``jdl training`` serves. A failure (locked/corrupt/missing
+    ledger) is reported with its type instead of being hidden.
+    """
+    out.write("  TRAINING SNAPSHOT (read-only):\n")
+    try:
+        from jdl_flash import learning_loop as ll
+
+        text = ll.render_snapshot(ll.learning_snapshot(db_path=db_path))
+    except Exception as exc:
+        out.write(f"    unavailable: {type(exc).__name__}: {exc}\n")
+        out.flush()
+        return
+    for line in text.splitlines():
+        out.write(f"    {line}\n")
     out.flush()
 
 
@@ -173,6 +311,8 @@ async def run_cycles(
     daemon: Optional[Any] = None,
     stream: Optional[TextIO] = None,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    train_report: bool = False,
+    training_db: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Run real-data dry-run cycles and return each cycle's structured result.
 
@@ -190,6 +330,10 @@ async def run_cycles(
     ``stream`` and redirects any stray human output from the cycle to stderr,
     keeping stdout machine-readable. Human mode writes a banner and summary
     around the cycle output.
+
+    ``train_report`` prints the read-only learning snapshot after the run
+    (``training_db`` selects the ledger; default: the engine's). In
+    ``json_mode`` it goes to stderr so stdout stays pure NDJSON.
 
     Raises ValueError for invalid ``cycles``/``interval``. Cycle-level errors
     are returned as results with ``mode == 'ERROR'`` (the engine records the
@@ -254,6 +398,8 @@ async def run_cycles(
             scanner.force_dry_run = saved_force
         if header_written and not json_mode:
             _write_footer(out, results, interrupted)
+        if train_report:
+            _write_training_report(sys.stderr if json_mode else out, training_db)
     return results
 
 
@@ -264,6 +410,8 @@ def run(
     json_mode: bool = False,
     daemon: Optional[Any] = None,
     stream: Optional[TextIO] = None,
+    train_report: bool = False,
+    training_db: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Synchronous entry point: ``asyncio.run(run_cycles(...))``.
 
@@ -273,7 +421,8 @@ def run(
     """
     return asyncio.run(
         run_cycles(cycles=cycles, interval=interval, json_mode=json_mode,
-                   daemon=daemon, stream=stream)
+                   daemon=daemon, stream=stream, train_report=train_report,
+                   training_db=training_db)
     )
 
 
@@ -291,6 +440,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--json", dest="json_mode", action="store_true",
         help="emit one JSON object per cycle on stdout (NDJSON)",
     )
+    parser.add_argument(
+        "--train-report", action="store_true",
+        help="after the run, print the read-only learning snapshot (what was learned); "
+             "in --json mode it goes to stderr so stdout stays NDJSON",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -304,7 +458,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_cli(cycles: int, interval: Optional[float], json_mode: bool) -> int:
+def run_cli(cycles: int, interval: Optional[float], json_mode: bool,
+            train_report: bool = False) -> int:
     """CLI behaviour shared by ``jdl dryrun`` and ``python -m jdl_flash.dryrun``.
 
     Exit codes: 0 done or interrupted with Ctrl+C; 2 invalid arguments.
@@ -312,7 +467,8 @@ def run_cli(cycles: int, interval: Optional[float], json_mode: bool) -> int:
     try:
         _validate_cycles(cycles)
         _validate_interval(interval)
-        run(cycles=cycles, interval=interval, json_mode=json_mode)
+        run(cycles=cycles, interval=interval, json_mode=json_mode,
+            train_report=train_report)
     except ValueError as exc:
         print(f"jdl dryrun: error: {exc}", file=sys.stderr)
         return 2
@@ -326,7 +482,7 @@ def run_cli(cycles: int, interval: Optional[float], json_mode: bool) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return run_cli(args.cycles, args.interval, args.json_mode)
+    return run_cli(args.cycles, args.interval, args.json_mode, args.train_report)
 
 
 if __name__ == "__main__":
