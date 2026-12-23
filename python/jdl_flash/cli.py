@@ -158,7 +158,7 @@ def cmd_dryrun(args: argparse.Namespace) -> int:
     """`jdl dryrun` — real-data cycles with execution forced off; never broadcasts."""
     from jdl_flash import dryrun
 
-    return dryrun.run_cli(args.cycles, args.interval, args.json_mode)
+    return dryrun.run_cli(args.cycles, args.interval, args.json_mode, args.train_report)
 
 
 def cmd_training(args: argparse.Namespace) -> int:

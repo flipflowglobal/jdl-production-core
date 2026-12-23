@@ -179,6 +179,7 @@ off:
 jdl dryrun                         # one real cycle, nothing broadcast
 jdl dryrun --cycles 0              # continuous until Ctrl+C (daemon cadence)
 jdl dryrun --cycles 0 --interval 5 --json   # NDJSON, one object per cycle
+jdl dryrun --cycles 0 --train-report        # continuous + learning snapshot at the end
 ```
 
 Each cycle uses the real RPC pool, QuoterV2 quotes, FX loop search, EV gate and ABI
@@ -190,6 +191,11 @@ calldata status shown, nothing sent), `TESTNET` (on `CHAIN_ID=421614` the scan
 routes are mainnet pools, so no fabricated testnet edge is reported — use
 `jdl testnet-flash` for the Sepolia rehearsal), or `ERROR`. Each real quote and gate
 decision is recorded in the learning ledger with `dry_run=1` / `live_exec=0`.
+
+The footer projects the potential P&L from those real quotes (sum profit after the
+Aave premium, gas, net, best quote, gate verdicts). It is a **projection**, not a
+simulated fill and not realized revenue: nothing was broadcast. `--train-report`
+then prints the read-only learning snapshot of what the loop learned.
 
 The learning loop's data is visible read-only at any time:
 
