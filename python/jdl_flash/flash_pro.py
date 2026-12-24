@@ -178,6 +178,7 @@ def menu_main(fp: FlashPro) -> None:
     print("[7] Triangular Scanner 3-hop arbitrage cycle enumeration")
     print("[8] Bot Swarm         Parallel multi-worker bot orchestration")
     print("[9] System Info       Display module versions and status")
+    print("[10] Dry-Run & Training  Real-data dry cycles, win/loss value, EV gate & ledger")
     print("[0] Exit")
     print()
 
@@ -540,6 +541,20 @@ def menu_swarm(fp: FlashPro) -> None:
     _pause()
 
 
+def menu_dryrun(fp: FlashPro) -> None:
+    """Dry-run automation & training page (shared with the engine TUI).
+
+    Runs the real ``dryrun.run_cycles`` path with execution forced off, so
+    nothing is broadcast; each cycle's real quote is valued for what it would
+    have been worth if filled and what the live floor + EV gate would do with
+    it, and the learning-ledger delta is shown. The page owns its prompts and
+    waits; it returns here when the operator presses [0].
+    """
+    from jdl_flash import dryrun_tui
+
+    dryrun_tui.run_page()
+
+
 def menu_info(fp: FlashPro) -> None:
     """System info menu."""
     _clear()
@@ -603,6 +618,8 @@ def main() -> int:
             menu_swarm(fp)
         elif choice == "9":
             menu_info(fp)
+        elif choice == "10":
+            menu_dryrun(fp)
         else:
             print(f"Unknown choice: {choice}")
 
