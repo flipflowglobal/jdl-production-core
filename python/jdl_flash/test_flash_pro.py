@@ -167,6 +167,22 @@ def main() -> int:
     _rc, out = _run_with_input([""], fp.menu_info, pro)
     check("✗" not in out, "menu_info: every advertised module imports")
 
+    # ── dry-run & training page [10] (shared page module) ──
+    result, out = _run_with_input([], fp.menu_main, pro)
+    check(result is None and "[10] Dry-Run & Training" in out
+          and "Real-data dry cycles" in out,
+          "menu_main: advertises [10] Dry-Run & Training")
+    rc, out = _run_with_input(["10", "0", "0"], fp.main)
+    check(rc == 0 and "DRY-RUN AUTOMATION & TRAINING" in out
+          and "Leaving dry-run page." in out and "Goodbye." in out
+          and "Unknown choice" not in out,
+          "main: dispatches [10] to the shared dry-run/training page, then exits")
+    rc, out = _run_with_input(["10"], fp.main)
+    check(rc == 0 and "DRY-RUN AUTOMATION & TRAINING" in out
+          and "Leaving dry-run page." in out and "Input closed." in out
+          and "Goodbye." not in out,
+          "main: EOF inside [10] page leaves the page, then EOF closes the app")
+
     print(f"\nResults: {passed}/{passed + failed} passed")
     return 0 if failed == 0 else 1
 

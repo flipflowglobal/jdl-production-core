@@ -36,7 +36,9 @@ quote, gate allow/deny and EV) and states what this run fed to the learning
 loop. It is a projection from live quotes, never a simulated fill and never
 realized revenue: nothing was broadcast, so there is no fill to measure. With
 ``--train-report`` the read-only learning snapshot is printed afterwards, so
-the "training" half is visible rather than assumed.
+the "training" half is visible rather than assumed. Callers embedding the loop
+(``dryrun_tui.py``) can pass ``on_result(result, index)`` to observe each cycle
+as it completes.
 
 ``--cycles 0`` runs continuously until Ctrl+C, sleeping ``--interval`` seconds
 between cycles (default: the daemon's own market-aware cadence, recomputed
@@ -313,6 +315,7 @@ async def run_cycles(
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     train_report: bool = False,
     training_db: Optional[Any] = None,
+    on_result: Optional[Callable[[Dict[str, Any], int], None]] = None,
 ) -> List[Dict[str, Any]]:
     """Run real-data dry-run cycles and return each cycle's structured result.
 
@@ -334,6 +337,12 @@ async def run_cycles(
     ``train_report`` prints the read-only learning snapshot after the run
     (``training_db`` selects the ledger; default: the engine's). In
     ``json_mode`` it goes to stderr so stdout stays pure NDJSON.
+
+    ``on_result(result, index)`` is called once per completed cycle (1-based
+    index within this run) after the result is appended and emitted. It is the
+    hook the TUI page uses to show each outcome as it lands; an exception from
+    the callback propagates (the finally block still restores every flag and
+    writes the footer).
 
     Raises ValueError for invalid ``cycles``/``interval``. Cycle-level errors
     are returned as results with ``mode == 'ERROR'`` (the engine records the
@@ -382,6 +391,8 @@ async def run_cycles(
             if json_mode:
                 out.write(json.dumps(_json_safe(result), allow_nan=False) + "\n")
                 out.flush()
+            if on_result is not None:
+                on_result(result, len(results))
             more = cycles_n == 0 or len(results) < cycles_n
             if more:
                 delay = fixed if fixed is not None else _next_delay(d)
@@ -412,6 +423,7 @@ def run(
     stream: Optional[TextIO] = None,
     train_report: bool = False,
     training_db: Optional[Any] = None,
+    on_result: Optional[Callable[[Dict[str, Any], int], None]] = None,
 ) -> List[Dict[str, Any]]:
     """Synchronous entry point: ``asyncio.run(run_cycles(...))``.
 
@@ -422,7 +434,7 @@ def run(
     return asyncio.run(
         run_cycles(cycles=cycles, interval=interval, json_mode=json_mode,
                    daemon=daemon, stream=stream, train_report=train_report,
-                   training_db=training_db)
+                   training_db=training_db, on_result=on_result)
     )
 
 

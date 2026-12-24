@@ -197,6 +197,20 @@ Aave premium, gas, net, best quote, gate verdicts). It is a **projection**, not 
 simulated fill and not realized revenue: nothing was broadcast. `--train-report`
 then prints the read-only learning snapshot of what the loop learned.
 
+For an interactive session, open the Dry-Run & Training page from the engine menu
+`[d]` or from `jdl pro` menu `[10]`. Options `[1]`/`[2]`/`[3]` run one, N, or a
+continuous loop of real cycles (execution forced off); `[4]` sets the interval;
+`[5]` shows this session's wins/losses ledger; `[6]` shows the read-only training
+snapshot. Each outcome row is derived only from the returned real quote: its
+if-filled net is classified `WIN`/`LOSS`/`FLAT`, and the live decision is
+`EXECUTE` (value = quote net) only when an edge cleared the floor and the EV gate
+allowed it, otherwise `SKIP` at `$0` (tracking avoided losses and skipped positive
+quotes); `NO DATA` when the chain returned no real quote (`TESTNET`/`OFFLINE`/
+`ERROR`). After each run the page shows the learning-ledger delta (quotes,
+clears, gate decisions, quoted net, ledger totals). The page never broadcasts and
+records no revenue — all values are projections from live quotes, not realized
+fills.
+
 The learning loop's data is visible read-only at any time:
 
 ```bash

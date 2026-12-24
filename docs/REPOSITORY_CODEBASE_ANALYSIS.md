@@ -85,6 +85,7 @@ document no longer matches the index.
 │   │   ├── deploy_mock_router.py
 │   │   ├── deploy_receiver.py
 │   │   ├── dryrun.py
+│   │   ├── dryrun_tui.py
 │   │   ├── edge_reality.py
 │   │   ├── engine_daemon.py
 │   │   ├── env_autowire.py
@@ -121,6 +122,7 @@ document no longer matches the index.
 │   │   ├── test_connectivity.py
 │   │   ├── test_db_guard.py
 │   │   ├── test_dryrun.py
+│   │   ├── test_dryrun_tui.py
 │   │   ├── test_edge_reality.py
 │   │   ├── test_env_autowire.py
 │   │   ├── test_env_wiring.py
@@ -218,7 +220,7 @@ document no longer matches the index.
 └── TERMUX.md
 ```
 
-21 directories, 186 files
+21 directories, 188 files
 
 ## File List
 
@@ -298,6 +300,7 @@ python/jdl_flash/deploy_gelato.py
 python/jdl_flash/deploy_mock_router.py
 python/jdl_flash/deploy_receiver.py
 python/jdl_flash/dryrun.py
+python/jdl_flash/dryrun_tui.py
 python/jdl_flash/edge_reality.py
 python/jdl_flash/engine_daemon.py
 python/jdl_flash/env_autowire.py
@@ -334,6 +337,7 @@ python/jdl_flash/test_config_validation.py
 python/jdl_flash/test_connectivity.py
 python/jdl_flash/test_db_guard.py
 python/jdl_flash/test_dryrun.py
+python/jdl_flash/test_dryrun_tui.py
 python/jdl_flash/test_edge_reality.py
 python/jdl_flash/test_env_autowire.py
 python/jdl_flash/test_env_wiring.py

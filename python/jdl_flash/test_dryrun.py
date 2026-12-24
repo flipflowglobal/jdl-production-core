@@ -1213,6 +1213,113 @@ def test_run_sync_and_cli():
         dryrun.run = real_run
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+#  on_result callback (used by the TUI page)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def test_on_result_callback():
+    section("on_result: per-cycle observation, identity, failures, sync forwarding")
+    db = _fresh_db("on_result")
+    with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,
+                        CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False):
+        _prepare_db(db)
+        with _daemon(db, market=_market_profitable) as d:
+            observed = []
+
+            stream = io.StringIO()
+            delays = []
+
+            async def record_sleep(delay):
+                delays.append(delay)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                results = asyncio.run(dryrun.run_cycles(
+                    cycles=2, interval=0.01, daemon=d, stream=stream,
+                    sleep=record_sleep,
+                    on_result=lambda res, idx: observed.append((res, idx)),
+                ))
+            check(len(results) == 2, "two real cycles returned", str(len(results)))
+            check([idx for _, idx in observed] == [1, 2],
+                  "on_result receives 1-based indices in completion order",
+                  str([idx for _, idx in observed]))
+            check(len(observed) == 2
+                  and all(observed[i][0] is results[i] for i in range(2)),
+                  "on_result receives the same result objects returned by run_cycles")
+            check(all(r["mode"] == "DRY" and r["dry_run"] is True
+                      and r["tx_hash"] is None for r in results),
+                  "callback observed real DRY results with no broadcast",
+                  str([r["mode"] for r in results]))
+            check(delays == [0.01],
+                  "one interval sleep between the two cycles", str(delays))
+            check(engine.LIVE_EXEC is True and d.rqs.force_dry_run is False,
+                  "run_cycles restores flags after the callback run")
+
+            # run() forwards on_result to run_cycles.
+            sync_seen = []
+            sync_stream = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()):
+                sync_results = dryrun.run(
+                    cycles=1, daemon=d, stream=sync_stream,
+                    on_result=lambda res, idx: sync_seen.append((res, idx)))
+            check(len(sync_results) == 1 and len(sync_seen) == 1
+                  and sync_seen[0][0] is sync_results[0]
+                  and sync_seen[0][1] == 1,
+                  "run() forwards on_result and preserves result identity",
+                  f"{len(sync_results)} {len(sync_seen)}")
+            check(engine.LIVE_EXEC is True and d.rqs.force_dry_run is False,
+                  "run() restores flags after the callback run")
+
+    # Callback exception: propagates, flags restored, footer covers results so far.
+    db2 = _fresh_db("on_result_raise")
+    with _engine_config(DB_PATH=db2, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,
+                        CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False):
+        _prepare_db(db2)
+        with _daemon(db2, market=_market_profitable) as d2:
+            seen = []
+
+            def boom(res, idx):
+                seen.append((res, idx))
+                if idx == 2:
+                    raise RuntimeError("callback boom")
+
+            stream = io.StringIO()
+            raises = []
+
+            async def record_sleep(delay):
+                raises.append(delay)
+
+            err = None
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    asyncio.run(dryrun.run_cycles(
+                        cycles=3, interval=0.01, daemon=d2, stream=stream,
+                        sleep=record_sleep, on_result=boom,
+                    ))
+            except RuntimeError as exc:
+                err = exc
+            text = stream.getvalue()
+            check(err is not None and "callback boom" in str(err),
+                  "an exception from on_result propagates out of run_cycles",
+                  str(err))
+            check([idx for _, idx in seen] == [1, 2],
+                  "callback ran for each result before raising",
+                  str([idx for _, idx in seen]))
+            check(engine.LIVE_EXEC is True and d2.rqs.force_dry_run is False,
+                  "callback exception still restores LIVE_EXEC and force_dry_run",
+                  f"{engine.LIVE_EXEC} {d2.rqs.force_dry_run}")
+            check("dry-run finished: 2 cycle(s)" in text
+                  and "modes: DRY×2" in text,
+                  "footer reports the cycles completed before the callback raised",
+                  text)
+            check(raises == [0.01],
+                  "no sleep occurred after the raising cycle", str(raises))
+            obs = _rows(db2, "SELECT COUNT(*) FROM quote_observations")[0][0]
+            check(obs == 2,
+                  "only completed cycles persisted quote observations", str(obs))
+
+
 def main():
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  Dry-Run Cycle Tests                                      ║")
@@ -1227,6 +1334,7 @@ def main():
         test_interrupt_continuous_and_restore_paths()
         test_ndjson_output_is_clean_and_strict()
         test_run_sync_and_cli()
+        test_on_result_callback()
     finally:
         _SUITE_DB.close()
 

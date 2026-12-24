@@ -104,6 +104,11 @@ _PACKAGED_TESTS = [
     # empty/corrupt states, HTML escaping + CSP/no-JS meta refresh, HTML/JSON
     # routes, 404/405 handling and the --out/--json CLI.
     "test_training_page.py",
+    # The dry-run automation & training terminal page: per-outcome valuation
+    # (if-filled win/loss + live floor/EV-gate decision and value), real
+    # dryrun.run_cycles on a live FlashDaemon in an isolated ledger, training
+    # ledger deltas, and both the engine [d] and pro [10] entry points.
+    "test_dryrun_tui.py",
     # The one-shot engine operations behind `jdl scan/quote/edges/size/…`:
     # every report built from injected live objects, exit codes per outcome,
     # and the guarantee that inspection never writes the learning/risk ledger.

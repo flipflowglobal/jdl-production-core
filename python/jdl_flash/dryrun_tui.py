@@ -1,0 +1,1081 @@
+"""
+dryrun_tui.py — terminal page for dry-run automation, win/loss valuation and
+learning-loop training.
+
+Why this exists
+---------------
+``jdl dryrun`` answers "what does the engine see right now without risking
+money?", and ``jdl training`` shows what the learning loop has recorded. This
+module puts both behind one interactive terminal page so an operator can run
+single cycles or an unattended loop and read, cycle by cycle, what each real
+quote would have been worth **if it had run live**:
+
+* ``net_if_filled_usd`` — the real QuoterV2 round trip minus the Aave premium
+  and the live gas estimate, i.e. the true value of that outcome at quoted
+  prices. Positive = WIN, negative = LOSS. This is a projection from live
+  quotes, never a simulated fill and never realized revenue.
+* ``live_action`` / ``live_value_usd`` — what the live path would actually do
+  with that quote under the same strategy floor and EV gate the engine uses:
+  ``EXECUTE`` (the gate allowed it; value = the quote net) or ``SKIP`` (below
+  ``MIN_PROFIT_USD``, gate denied, gate unavailable, no quote; value = $0).
+  ``expected_value_usd`` is the gate's conservative p_fill-weighted EV.
+* ``EXECUTE`` here is the strategy decision (floor + EV gate). The live path
+  also applies the risk governor and executor pre-flight at broadcast time;
+  those are not exercised by a dry run and the page says so.
+
+Every cycle is executed by ``dryrun.run_cycles``: the same real RPC failover,
+QuoterV2 quotes, FX search, EV gate, ABI calldata path and forced-off
+``LIVE_EXEC`` lock. Each quote and gate decision is persisted with
+``dry_run=1`` / ``live_exec=0``, so running a page cycle is also a training
+cycle for the learning loop. The page reads the learning snapshot before and
+after each run and reports the exact delta (quotes, clears, decisions).
+
+Honesty contract
+----------------
+- No value is invented: outcomes are derived only from the structured result a
+  cycle returned. ``TESTNET`` / ``OFFLINE`` / ``ERROR`` cycles show no quote,
+  no win/loss and their real reason.
+- The page never broadcasts and never records revenue; the summary says so.
+- A snapshot failure (locked/corrupt database) is shown with its exception
+  type, never replaced by zeros.
+- Arithmetic tolerates malformed/NaN fields without crashing the page.
+
+Complexity
+----------
+Per cycle: O(1) local valuation plus the scanner's own RPC/quote work; the page
+keeps one outcome dict per cycle in memory. Rendering a summary is O(n) in the
+session's outcomes; the ledger view shows at most the last ``limit`` rows.
+Engine chatter during a run is discarded into an O(1) sink, not buffered.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import math
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, TextIO, Tuple
+
+from jdl_flash import dryrun
+from jdl_flash import flash_loan_engine as engine
+
+__all__ = [
+    "EXECUTE",
+    "SKIP",
+    "NO_DATA",
+    "outcome_from_result",
+    "summarize_outcomes",
+    "training_update",
+    "render_outcome_row",
+    "render_outcomes_table",
+    "render_summary",
+    "render_training_update",
+    "render_training_snapshot",
+    "render_page",
+    "run_page_async",
+    "run_page",
+]
+
+EXECUTE = "EXECUTE"
+SKIP = "SKIP"
+NO_DATA = "NO DATA"
+
+_ANSI = {
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "red": "\033[31m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "cyan": "\033[36m",
+    "bright_green": "\033[92m",
+    "bright_yellow": "\033[93m",
+    "bright_cyan": "\033[96m",
+}
+
+_CHAIN_NAMES = {42161: "Arbitrum One", 421614: "Arbitrum Sepolia"}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Terminal helpers
+# ═══════════════════════════════════════════════════════════════════════════
+
+class _DiscardStream(io.TextIOBase):
+    """Bounded sink for engine chatter: accepts writes, stores nothing.
+
+    ``dryrun.run_cycles`` asks ``cycle_run`` to print human output; the page
+    already renders each cycle from the structured result, so that text is
+    discarded. A StringIO buffer would grow without bound during a continuous
+    (``cycles=0``) run.
+    """
+
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _finite_opt(value: Any) -> Optional[float]:
+    """A finite float, or None for missing/NaN/inf/bool/unparseable input."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _int_opt(value: Any) -> int:
+    """An integer count, or 0; never lets malformed data crash a render."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0
+    return int(number) if math.isfinite(number) else 0
+
+
+def _signed_usd(value: Optional[float]) -> str:
+    if value is None:
+        return "-"
+    return f"${value:+,.4f}"
+
+
+def _clip(text: Any, width: int) -> str:
+    value = str(text or "").replace("\n", " ").strip()
+    if len(value) <= width:
+        return value
+    return value[: max(0, width - 1)] + "…"
+
+
+def _color(text: str, style: str, enabled: bool) -> str:
+    if not enabled or style not in _ANSI:
+        return text
+    return f"{_ANSI[style]}{text}{_ANSI['reset']}"
+
+
+def _color_enabled(stream: TextIO) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _clear(out: TextIO) -> None:
+    """Clear only a real terminal; a pipe/log gets no escape codes."""
+    if _color_enabled(out):
+        out.write("\033[2J\033[H")
+        out.flush()
+
+
+def _prompt(text: str) -> Optional[str]:
+    """input() that returns None on EOF/Ctrl-C instead of raising."""
+    try:
+        return input(text)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Valuation: one real cycle result -> its true value if run live
+# ═══════════════════════════════════════════════════════════════════════════
+
+def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Map one dry-run cycle result to its win/loss and live-decision value.
+
+    Reads only what the engine returned for that cycle. The priced outcome is
+    the opportunity (``edge``) when one was found, else the best real quote
+    (``quote``): ``profit_usd`` is already after the Aave premium and
+    ``net_if_filled_usd = profit_usd - gas_usd`` is the value at quoted prices.
+
+    ``live_action`` applies the live path's two strategy gates to that outcome:
+    an ``edge`` must exist (the strategy floor was cleared) and the EV gate
+    must have allowed it — then ``EXECUTE`` with ``live_value_usd`` equal to
+    the quote net. Anything else is ``SKIP`` with value 0 (nothing would be
+    sent). With no priced outcome at all it is ``NO DATA`` with value 0.
+    ``expected_value_usd`` carries the gate's p_fill-weighted EV when present.
+
+    Fields that are missing, non-numeric or non-finite are never coerced into
+    a number; a malformed ``gate.allowed`` is not treated as True.
+    """
+    if not isinstance(result, dict):
+        result = {}
+    mode = str(result.get("mode") or "UNKNOWN")
+    reason = str(result.get("reason") or "")
+    edge = result.get("edge") if isinstance(result.get("edge"), dict) else None
+    quote = result.get("quote") if isinstance(result.get("quote"), dict) else None
+    gate = result.get("gate") if isinstance(result.get("gate"), dict) else None
+
+    route = ""
+    loan: Optional[float] = None
+    profit: Optional[float] = None
+    gas: Optional[float] = None
+    net: Optional[float] = None
+    for mapping in (edge, quote):
+        if not isinstance(mapping, dict):
+            continue
+        if not route:
+            route = str(mapping.get("route") or "")
+        if loan is None:
+            loan = _finite_opt(mapping.get("loan_usd"))
+        if profit is None:
+            profit = _finite_opt(mapping.get("profit_usd"))
+        if gas is None:
+            gas = _finite_opt(mapping.get("gas_usd"))
+        if net is None:
+            net = _finite_opt(mapping.get("net_usd"))
+    if net is None and profit is not None and gas is not None:
+        net = profit - gas
+
+    gate_allowed: Optional[bool] = None
+    p_fill: Optional[float] = None
+    expected_value: Optional[float] = None
+    gate_reason = ""
+    if gate is not None:
+        allowed_raw = gate.get("allowed")
+        if allowed_raw is True:
+            gate_allowed = True
+        elif allowed_raw is False:
+            gate_allowed = False
+        p_fill = _finite_opt(gate.get("p_fill"))
+        expected_value = _finite_opt(gate.get("expected_value_usd"))
+        gate_reason = str(gate.get("reason") or "")
+
+    clears: Optional[bool] = None
+    if edge is not None:
+        clears = True
+    elif quote is not None and "clears_min_profit" in quote:
+        clears = quote.get("clears_min_profit") is True
+
+    if net is None:
+        quote_outcome = "NO QUOTE"
+    elif net > 0.0:
+        quote_outcome = "WIN"
+    elif net < 0.0:
+        quote_outcome = "LOSS"
+    else:
+        quote_outcome = "FLAT"
+
+    has_edge = edge is not None
+    if net is None:
+        live_action = NO_DATA
+        live_value = 0.0
+        live_note = reason or mode
+    elif has_edge and gate_allowed is True:
+        live_action = EXECUTE
+        live_value = net
+        if p_fill is not None:
+            live_note = f"EV gate allowed (p_fill >= {p_fill:.4g})"
+        else:
+            live_note = "EV gate allowed"
+    elif has_edge:
+        live_action = SKIP
+        live_value = 0.0
+        if gate is None:
+            live_note = "EV gate unavailable"
+        elif gate_allowed is False:
+            live_note = f"EV gate denied: {gate_reason}" if gate_reason else "EV gate denied"
+        else:
+            live_note = "EV gate verdict missing"
+    else:
+        live_action = SKIP
+        live_value = 0.0
+        if mode == "NO_EDGE":
+            live_note = "below MIN_PROFIT_USD"
+        else:
+            live_note = reason or "no live opportunity"
+
+    cycle_raw = result.get("cycle")
+    cycle = cycle_raw if isinstance(cycle_raw, int) and not isinstance(cycle_raw, bool) else 0
+    return {
+        "cycle": cycle,
+        "time": str(result.get("time") or ""),
+        "mode": mode,
+        "reason": reason,
+        "route": route,
+        "loan_usd": loan,
+        "profit_usd": profit,
+        "gas_usd": gas,
+        "net_if_filled_usd": net,
+        "quote_outcome": quote_outcome,
+        "has_edge": has_edge,
+        "gate_allowed": gate_allowed,
+        "p_fill": p_fill,
+        "expected_value_usd": expected_value,
+        "gate_reason": gate_reason,
+        "live_action": live_action,
+        "live_value_usd": live_value,
+        "live_note": live_note,
+        "broadcast": bool(result.get("tx_hash")),
+        "clears_min_profit": clears,
+    }
+
+
+def summarize_outcomes(outcomes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate outcomes into wins/losses and the live-engine projection.
+
+    ``wins``/``losses`` count the real quoted values at quoted prices
+    (``net_if_filled_usd``) — a win if positive, a loss if negative. The live
+    view counts only outcomes the engine's floor + EV gate would ``EXECUTE``;
+    skipped negative quotes are reported separately as ``avoided_loss_usd`` and
+    skipped positive quotes as ``skipped_positive_usd`` (their if-filled value
+    that the live gate declines to risk). Non-dict entries are skipped;
+    non-finite numbers are ignored.
+    """
+    wins = losses = flat = no_quote = 0
+    wins_usd = losses_usd = 0.0
+    best_win: Optional[Dict[str, Any]] = None
+    worst_loss: Optional[Dict[str, Any]] = None
+    executed = skipped = no_data = 0
+    executed_net = executed_ev = 0.0
+    executed_wins = executed_losses = 0
+    executed_loss_usd = 0.0
+    avoided_loss = skipped_positive = 0.0
+    gate_allowed = gate_denied = 0
+    gate_ev_sum = 0.0
+    broadcasts = 0
+    modes: Counter[str] = Counter()
+    cycles = 0
+
+    for raw in outcomes:
+        if not isinstance(raw, dict):
+            continue
+        cycles += 1
+        modes[str(raw.get("mode") or "UNKNOWN")] += 1
+        net = _finite_opt(raw.get("net_if_filled_usd"))
+        action = str(raw.get("live_action") or NO_DATA)
+        expected = _finite_opt(raw.get("expected_value_usd"))
+        if raw.get("gate_allowed") is True:
+            gate_allowed += 1
+        elif raw.get("gate_allowed") is False:
+            gate_denied += 1
+        if expected is not None:
+            gate_ev_sum += expected
+        if raw.get("broadcast") is True:
+            broadcasts += 1
+
+        if net is None:
+            no_quote += 1
+        else:
+            if net > 0.0:
+                wins += 1
+                wins_usd += net
+                if best_win is None or net > best_win["net_if_filled_usd"]:
+                    best_win = {
+                        "route": str(raw.get("route") or ""),
+                        "loan_usd": _finite_opt(raw.get("loan_usd")),
+                        "net_if_filled_usd": net,
+                        "cycle": raw.get("cycle", 0),
+                    }
+            elif net < 0.0:
+                losses += 1
+                losses_usd += net
+                if worst_loss is None or net < worst_loss["net_if_filled_usd"]:
+                    worst_loss = {
+                        "route": str(raw.get("route") or ""),
+                        "loan_usd": _finite_opt(raw.get("loan_usd")),
+                        "net_if_filled_usd": net,
+                        "cycle": raw.get("cycle", 0),
+                    }
+            else:
+                flat += 1
+
+        if action == EXECUTE:
+            executed += 1
+            live_value = _finite_opt(raw.get("live_value_usd"))
+            if live_value is None:
+                live_value = net if net is not None else 0.0
+            executed_net += live_value
+            if live_value > 0.0:
+                executed_wins += 1
+            elif live_value < 0.0:
+                executed_losses += 1
+                executed_loss_usd += live_value
+            if expected is not None:
+                executed_ev += expected
+        elif action == SKIP:
+            skipped += 1
+            if net is not None:
+                if net < 0.0:
+                    avoided_loss += -net
+                elif net > 0.0:
+                    skipped_positive += net
+        else:
+            no_data += 1
+
+    mode_text = ", ".join(f"{name}×{count}" for name, count in sorted(modes.items()))
+    return {
+        "cycles": cycles,
+        "quoted": wins + losses + flat,
+        "wins": wins,
+        "losses": losses,
+        "flat": flat,
+        "no_quote": no_quote,
+        "wins_usd": wins_usd,
+        "losses_usd": losses_usd,
+        "quote_net_usd": wins_usd + losses_usd,
+        "best_win": best_win,
+        "worst_loss": worst_loss,
+        "executed": executed,
+        "skipped": skipped,
+        "no_data": no_data,
+        "executed_wins": executed_wins,
+        "executed_losses": executed_losses,
+        "executed_net_usd": executed_net,
+        "executed_loss_usd": executed_loss_usd,
+        "executed_ev_usd": executed_ev,
+        "avoided_loss_usd": avoided_loss,
+        "skipped_positive_usd": skipped_positive,
+        "gate_allowed": gate_allowed,
+        "gate_denied": gate_denied,
+        "gate_ev_sum_usd": gate_ev_sum,
+        "broadcasts": broadcasts,
+        "modes": dict(modes),
+        "mode_text": mode_text,
+        "live_projected_net_usd": executed_net,
+        "live_projected_expected_usd": executed_ev,
+    }
+
+
+def training_update(before: Optional[Dict[str, Any]],
+                    after: Optional[Dict[str, Any]],
+                    *,
+                    error: Optional[str] = None) -> Dict[str, Any]:
+    """Build the per-run training delta from two read-only snapshots.
+
+    A missing ``before`` (new ledger file) is treated as all zeros, so the
+    delta equals the new ledger totals. ``error`` carries any snapshot failure
+    verbatim; the caller renders it instead of pretending nothing changed.
+    """
+    if error:
+        return {"error": str(error), "before": before, "after": after, "delta": None}
+    if not isinstance(after, dict):
+        return {"error": None, "before": before, "after": None, "delta": None}
+    base = before if isinstance(before, dict) else {}
+
+    def count(snap: Dict[str, Any], key: str) -> int:
+        return _int_opt(snap.get(key))
+
+    def number(snap: Dict[str, Any], key: str) -> float:
+        value = _finite_opt(snap.get(key))
+        return value if value is not None else 0.0
+
+    delta = {
+        "quotes": count(after, "quotes_total") - count(base, "quotes_total"),
+        "clears": count(after, "quotes_clears") - count(base, "quotes_clears"),
+        "quoted_net_usd": number(after, "quoted_net_sum_usd") - number(base, "quoted_net_sum_usd"),
+        "decisions_allowed": count(after, "decisions_allowed") - count(base, "decisions_allowed"),
+        "decisions_denied": count(after, "decisions_denied") - count(base, "decisions_denied"),
+        "outcomes_successes": count(after, "outcomes_successes") - count(base, "outcomes_successes"),
+        "outcomes_failures": count(after, "outcomes_failures") - count(base, "outcomes_failures"),
+    }
+    return {
+        "error": None,
+        "before": before if isinstance(before, dict) else None,
+        "after": after,
+        "delta": delta,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Rendering
+# ═══════════════════════════════════════════════════════════════════════════
+
+_OUTCOMES_HEADER = (
+    "  #   time      mode     result   if-filled net  gate  EV         "
+    "live     live value  route / why"
+)
+
+
+def render_outcome_row(outcome: Dict[str, Any], index: int, *, color: bool = False) -> str:
+    """One outcome line: quote value, gate, and what live would have done."""
+    if not isinstance(outcome, dict):
+        outcome = outcome_from_result({})
+    mode = _clip(outcome.get("mode") or "UNKNOWN", 8)
+    time_s = _clip(outcome.get("time") or "-", 8)
+    result_label = str(outcome.get("quote_outcome") or "NO QUOTE")
+    net = _finite_opt(outcome.get("net_if_filled_usd"))
+    gate_allowed = outcome.get("gate_allowed")
+    gate_label = "allow" if gate_allowed is True else ("deny" if gate_allowed is False else "—")
+    ev = _finite_opt(outcome.get("expected_value_usd"))
+    ev_label = _signed_usd(ev) if ev is not None else "—"
+    action = str(outcome.get("live_action") or NO_DATA)
+    live_value = _finite_opt(outcome.get("live_value_usd"))
+    if live_value is None:
+        live_value = 0.0
+    route = _clip(outcome.get("route") or "-", 28)
+    note = _clip(outcome.get("live_note") or "", 60)
+
+    padded_result = f"{result_label:<8}"
+    if result_label == "WIN":
+        padded_result = _color(padded_result, "bright_green", color)
+    elif result_label == "LOSS":
+        padded_result = _color(padded_result, "red", color)
+    else:
+        padded_result = _color(padded_result, "dim", color)
+    padded_action = f"{action:<8}"
+    if action == EXECUTE:
+        padded_action = _color(padded_action, "bright_green", color)
+    elif action == SKIP:
+        padded_action = _color(padded_action, "bright_yellow", color)
+    else:
+        padded_action = _color(padded_action, "dim", color)
+    net_text = _signed_usd(net)
+    if net is not None:
+        net_text = _color(
+            f"{net_text:>13}",
+            "bright_green" if net > 0 else ("red" if net < 0 else "dim"),
+            color,
+        )
+    else:
+        net_text = f"{net_text:>13}"
+
+    line = (
+        f"  {index:>3} {time_s:<8} {mode:<8} {padded_result} "
+        f"{net_text}  {gate_label:<5} {ev_label:>10}  "
+        f"{padded_action} {_signed_usd(live_value):>10}  {route}"
+    )
+    if note:
+        line += f"  [{note}]"
+    return line
+
+
+def render_outcomes_table(outcomes: Sequence[Dict[str, Any]], *,
+                          limit: int = 50, color: bool = False) -> str:
+    """The session ledger: header plus the last ``limit`` outcome rows.
+
+    ``limit <= 0`` shows every outcome in the session.
+    """
+    items = [o for o in outcomes if isinstance(o, dict)]
+    if not items:
+        return "  no outcomes in this session yet — run [1], [2] or [3]."
+    lines = [_OUTCOMES_HEADER]
+    shown = items[-limit:] if limit and limit > 0 and len(items) > limit else items
+    start = len(items) - len(shown)
+    if len(shown) < len(items):
+        lines.append(f"  (showing the last {len(shown)} of {len(items)} cycles)")
+    for offset, outcome in enumerate(shown):
+        lines.append(render_outcome_row(outcome, start + offset + 1, color=color))
+    return "\n".join(lines)
+
+
+def render_summary(summary: Dict[str, Any], *, title: str = "THIS RUN",
+                   color: bool = False) -> str:
+    """The win/loss and live-value projection built from real quotes."""
+    if not isinstance(summary, dict):
+        summary = summarize_outcomes([])
+    title_text = _color(
+        f"── {title} — real quotes valued if filled at quote · NOT realized ──",
+        "bright_cyan", color,
+    )
+    lines = [f"  {title_text}"]
+    lines.append(
+        f"    cycles {summary.get('cycles', 0)}   quoted {summary.get('quoted', 0)}"
+        f"   no quote {summary.get('no_quote', 0)}"
+        f"   modes: {summary.get('mode_text') or 'none'}"
+    )
+    if summary.get("quoted", 0):
+        lines.append(
+            f"    IF FILLED AT QUOTE:  WINS {summary.get('wins', 0)}  "
+            f"{_signed_usd(_finite_opt(summary.get('wins_usd')) or 0.0)}   "
+            f"LOSSES {summary.get('losses', 0)}  "
+            f"{_signed_usd(_finite_opt(summary.get('losses_usd')) or 0.0)}   "
+            f"net {_signed_usd(_finite_opt(summary.get('quote_net_usd')) or 0.0)}"
+        )
+        best = summary.get("best_win")
+        if isinstance(best, dict):
+            loan = _finite_opt(best.get("loan_usd"))
+            loan_text = f"loan ${loan:,.0f}" if loan is not None else "loan n/a"
+            lines.append(
+                f"      best win:  {_signed_usd(_finite_opt(best.get('net_if_filled_usd')))}"
+                f"  {_clip(best.get('route') or '-', 34)}  ({loan_text})"
+            )
+        worst = summary.get("worst_loss")
+        if isinstance(worst, dict):
+            loan = _finite_opt(worst.get("loan_usd"))
+            loan_text = f"loan ${loan:,.0f}" if loan is not None else "loan n/a"
+            lines.append(
+                f"      worst loss: {_signed_usd(_finite_opt(worst.get('net_if_filled_usd')))}"
+                f"  {_clip(worst.get('route') or '-', 34)}  ({loan_text})"
+            )
+    else:
+        lines.append("    IF FILLED AT QUOTE:  no real quote returned — nothing to value")
+    lines.append(
+        f"    LIVE ENGINE (floor + EV gate):  EXECUTE {summary.get('executed', 0)}  "
+        f"net {_signed_usd(_finite_opt(summary.get('executed_net_usd')) or 0.0)}  "
+        f"expected (p_fill-weighted) "
+        f"{_signed_usd(_finite_opt(summary.get('executed_ev_usd')) or 0.0)}"
+    )
+    lines.append(
+        f"                                    SKIP {summary.get('skipped', 0)}  value $0.0000  "
+        f"(avoided loss {_signed_usd(_finite_opt(summary.get('avoided_loss_usd')) or 0.0)}; "
+        f"skipped positive quotes "
+        f"{_signed_usd(_finite_opt(summary.get('skipped_positive_usd')) or 0.0)}; "
+        f"no data {summary.get('no_data', 0)})"
+    )
+    lines.append(
+        f"    gate: allow {summary.get('gate_allowed', 0)} / deny {summary.get('gate_denied', 0)}"
+        f"   EV sum {_signed_usd(_finite_opt(summary.get('gate_ev_sum_usd')) or 0.0)}"
+        f"   broadcasts {summary.get('broadcasts', 0)}"
+    )
+    if summary.get("broadcasts", 0):
+        lines.append(
+            "    WARNING: a dry-run result carried a tx_hash — investigate; no revenue is counted here."
+        )
+    lines.append(
+        "    projection, not a fill: nothing was broadcast and no revenue was recorded."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _ledger_now_line(after: Dict[str, Any]) -> str:
+    return (
+        f"    ledger now: quotes={_int_opt(after.get('quotes_total'))} "
+        f"clears={_int_opt(after.get('quotes_clears'))} "
+        f"quoted_net_sum={_signed_usd(_finite_opt(after.get('quoted_net_sum_usd')) or 0.0)} "
+        f"p_fill mean={(_finite_opt(after.get('p_fill_mean')) or 0.0):.4f} "
+        f"lower={(_finite_opt(after.get('p_fill_lower')) or 0.0):.4g} "
+        f"decisions allow={_int_opt(after.get('decisions_allowed'))} "
+        f"deny={_int_opt(after.get('decisions_denied'))}"
+    )
+
+
+def render_training_update(update: Dict[str, Any], *, color: bool = False) -> str:
+    """What this run added to the learning ledger (and the ledger now)."""
+    title = _color("── TRAINING (learning ledger — quotes/decisions persisted dry_run=1) ──",
+                   "cyan", color)
+    lines = [f"  {title}"]
+    if not isinstance(update, dict):
+        update = {"error": "malformed training update", "after": None, "delta": None}
+    if update.get("error"):
+        lines.append(f"    snapshot warning: {update.get('error')}")
+    after = update.get("after")
+    delta = update.get("delta")
+    if isinstance(delta, dict):
+        decisions = _int_opt(delta.get("decisions_allowed")) + _int_opt(delta.get("decisions_denied"))
+        lines.append(
+            f"    this run: {_int_opt(delta.get('quotes')):+d} quote(s), "
+            f"{_int_opt(delta.get('clears')):+d} clear(s), "
+            f"{decisions:+d} gate decision(s) "
+            f"(allow {_int_opt(delta.get('decisions_allowed')):+d} / "
+            f"deny {_int_opt(delta.get('decisions_denied')):+d}), "
+            f"quoted net {_signed_usd(_finite_opt(delta.get('quoted_net_usd')) or 0.0)}"
+        )
+    if isinstance(after, dict):
+        lines.append(_ledger_now_line(after))
+        lines.append(
+            f"    outcomes: ok={_int_opt(after.get('outcomes_successes'))} "
+            f"fail={_int_opt(after.get('outcomes_failures'))} "
+            f"routes={len(after.get('routes') or {})}"
+        )
+    elif not update.get("error"):
+        lines.append("    no training ledger yet — the engine creates it when the first run starts.")
+    lines.append("    [6] shows the full read-only training snapshot (quotes/decisions/route allocation).")
+    return "\n".join(lines) + "\n"
+
+
+def render_training_snapshot(snapshot: Optional[Dict[str, Any]],
+                             error: Optional[str] = None, *,
+                             color: bool = False) -> str:
+    """The full ``render_snapshot`` view, or the honest reason it is absent."""
+    title = _color("── TRAINING LEDGER SNAPSHOT (read-only) ──", "cyan", color)
+    lines = [f"  {title}"]
+    if error:
+        lines.append(f"    unavailable: {error}")
+        return "\n".join(lines)
+    if not isinstance(snapshot, dict):
+        lines.append("    no training ledger yet — run a cycle first (the engine creates the DB on start).")
+        return "\n".join(lines)
+    try:
+        from jdl_flash import learning_loop as ll
+
+        text = ll.render_snapshot(snapshot)
+    except Exception as exc:  # report the real failure, never zeros
+        lines.append(f"    unavailable: {type(exc).__name__}: {exc}")
+        return "\n".join(lines)
+    for line in text.splitlines():
+        lines.append(f"    {line}")
+    return "\n".join(lines)
+
+
+def render_page(*, outcomes: Sequence[Dict[str, Any]],
+                interval: Optional[float],
+                daemon_error: Optional[str] = None,
+                last_training: Optional[Dict[str, Any]] = None,
+                color: bool = False) -> str:
+    """The dashboard body: configuration, session status, menu."""
+    chain = _CHAIN_NAMES.get(engine.CHAIN_ID, f"chain {engine.CHAIN_ID}")
+    contract = (engine.CONTRACT[:10] + "…" + engine.CONTRACT[-8:]) if engine.CONTRACT else "not set"
+    interval_text = "daemon cadence" if interval is None else f"{interval:g}s"
+    title = _color("╭─ DRY-RUN AUTOMATION & TRAINING ─────────────────────────────────────╮",
+                   "cyan", color)
+    lines = [
+        "",
+        title,
+        "  real on-chain data · LIVE_EXECUTION forced OFF for every cycle · nothing broadcasts",
+        f"  chain: {chain} ({engine.CHAIN_ID})   contract: {contract}   route: {engine.execution_route()}",
+        f"  floor MIN_PROFIT_USD=${engine.MIN_PROFIT_USD:g}   interval: {interval_text}   db: {engine.DB_PATH}",
+    ]
+    if getattr(engine, "IS_TESTNET", False):
+        lines.append(
+            "  NOTE: Sepolia — the scan pools are Arbitrum One contracts, so cycles report "
+            "TESTNET (no quote, no invented edge)."
+        )
+    lines += [
+        "  net = real QuoterV2 round-trip − Aave premium − live gas estimate. LIVE applies the",
+        "  same floor + EV gate the live path uses (risk governor + pre-flight run only live);",
+        "  projection only — no fill, no revenue.",
+        "",
+    ]
+    s = summarize_outcomes(outcomes)
+    if s["cycles"]:
+        lines.append(
+            f"  SESSION: {s['cycles']} cycle(s) · quoted {s['quoted']} · "
+            f"WINS {s['wins']} {_signed_usd(s['wins_usd'])} / "
+            f"LOSSES {s['losses']} {_signed_usd(s['losses_usd'])} · "
+            f"live EXECUTE {s['executed']} {_signed_usd(s['executed_net_usd'])} / "
+            f"SKIP {s['skipped']} · modes: {s['mode_text']}"
+        )
+    else:
+        lines.append("  SESSION: 0 cycles — run [1], [2] or [3] to read real live-quote outcomes.")
+    if daemon_error:
+        lines.append(f"  engine: NOT STARTED — {_clip(daemon_error, 70)} (option [1/2/3] retries)")
+    if isinstance(last_training, dict):
+        delta = last_training.get("delta")
+        after = last_training.get("after")
+        if isinstance(delta, dict) and isinstance(after, dict):
+            decisions = _int_opt(delta.get("decisions_allowed")) + _int_opt(delta.get("decisions_denied"))
+            lines.append(
+                f"  TRAINING (last run): {_int_opt(delta.get('quotes')):+d} quote(s), "
+                f"{decisions:+d} decision(s) · ledger quotes="
+                f"{_int_opt(after.get('quotes_total'))} clears="
+                f"{_int_opt(after.get('quotes_clears'))}"
+            )
+        elif last_training.get("error"):
+            lines.append(f"  TRAINING (last run): snapshot unavailable — {_clip(last_training.get('error'), 60)}")
+    lines += [
+        "",
+        "  [1] Run 1 real cycle (dry run; records dry_run=1 quotes/decisions)",
+        "  [2] Run N cycles",
+        "  [3] Automation loop until Ctrl+C (uses the interval above)",
+        "  [4] Set interval (blank = daemon cadence)",
+        "  [5] Wins & losses ledger (this session)",
+        "  [6] Training ledger snapshot (read-only)",
+        "  [0] Back",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Real engine wiring
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _default_daemon() -> Any:
+    """The real daemon: initialise the DB and construct ``FlashDaemon``."""
+    engine.init_db()
+    return engine.FlashDaemon()
+
+
+async def _default_runner(*, cycles: int, interval: Optional[float], daemon: Any,
+                          on_result: Callable[[Dict[str, Any], int], None]
+                          ) -> List[Dict[str, Any]]:
+    """Run the real dry-run loop, discarding its own human banner/footer."""
+    return await dryrun.run_cycles(
+        cycles=cycles,
+        interval=interval,
+        daemon=daemon,
+        stream=_DiscardStream(),
+        on_result=on_result,
+    )
+
+
+def _default_snapshot(db_path: Any) -> Dict[str, Any]:
+    from jdl_flash import learning_loop as ll
+
+    return ll.learning_snapshot(db_path=db_path)
+
+
+def _snapshot_state(snapshot_fn: Callable[..., Dict[str, Any]],
+                    snapshot_db: Optional[Any]
+                    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read a fresh snapshot if the ledger exists; never create the file."""
+    path = snapshot_db if snapshot_db is not None else engine.DB_PATH
+    try:
+        if not Path(str(path)).exists():
+            return None, None
+        snapshot = snapshot_fn(db_path=str(path))
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(snapshot, dict):
+        return None, f"snapshot returned {type(snapshot).__name__}, expected dict"
+    return snapshot, None
+
+
+async def _wait_enter(prompt: Callable[[str], Optional[str]]) -> bool:
+    """Pause; False when stdin closed or interrupted (leave the page cleanly)."""
+    return prompt("  Press ENTER to return… ") is not None
+
+
+async def run_page_async(
+    *,
+    out: Optional[TextIO] = None,
+    prompt: Optional[Callable[[str], Optional[str]]] = None,
+    daemon_factory: Optional[Callable[[], Any]] = None,
+    runner: Optional[Callable[..., Awaitable[List[Dict[str, Any]]]]] = None,
+    snapshot_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    snapshot_db: Optional[Any] = None,
+    clear_screen: bool = True,
+    color: Optional[bool] = None,
+) -> int:
+    """Run the interactive dry-run/training page until the operator leaves it.
+
+    All dependencies are injectable for tests and embedders: ``daemon_factory``
+    builds the engine daemon (default: real ``FlashDaemon``), ``runner`` is the
+    async cycle loop (default: ``dryrun.run_cycles``), ``snapshot_fn`` reads the
+    learning snapshot (default: ``learning_loop.learning_snapshot``) and
+    ``prompt`` is the input function. ``out`` defaults to stdout; colour and
+    screen clearing are enabled only for a TTY.
+
+    Returns 0 on Back / quit / EOF / Ctrl-C at a prompt. The real runner keeps
+    the full execution lock (``LIVE_EXEC`` forced False and scanner
+    ``force_dry_run`` forced True, restored in ``finally``) for every cycle.
+    Outcomes completed before a runner failure stay in the session ledger and
+    are summarised as a partial run.
+    """
+    stream: TextIO = out if out is not None else sys.stdout
+    ask = prompt if prompt is not None else _prompt
+    run_cycles = runner if runner is not None else _default_runner
+    make_snapshot = snapshot_fn if snapshot_fn is not None else _default_snapshot
+    make_daemon = daemon_factory if daemon_factory is not None else _default_daemon
+    use_color = color if color is not None else _color_enabled(stream)
+
+    outcomes: List[Dict[str, Any]] = []
+    interval: Optional[float] = None
+    daemon: Any = None
+    daemon_error: Optional[str] = None
+    last_training: Optional[Dict[str, Any]] = None
+
+    def show_page() -> None:
+        if clear_screen:
+            _clear(stream)
+        stream.write(render_page(
+            outcomes=outcomes, interval=interval, daemon_error=daemon_error,
+            last_training=last_training, color=use_color,
+        ))
+        stream.flush()
+
+    while True:
+        show_page()
+        raw = ask("  Select option > ")
+        if raw is None:
+            stream.write("\n  Leaving dry-run page.\n")
+            stream.flush()
+            return 0
+        choice = raw.strip().lower()
+        if choice in ("0", "b", "back", "q"):
+            stream.write("  Leaving dry-run page.\n")
+            stream.flush()
+            return 0
+
+        if choice == "4":
+            raw_interval = ask("  Interval seconds (blank = daemon cadence) > ")
+            if raw_interval is None:
+                stream.write("\n  Leaving dry-run page.\n")
+                stream.flush()
+                return 0
+            text = raw_interval.strip()
+            if not text:
+                interval = None
+            else:
+                try:
+                    interval = dryrun._validate_interval(text)
+                except ValueError as exc:
+                    stream.write(f"  Error: {exc}\n")
+                    stream.flush()
+                    if not await _wait_enter(ask):
+                        return 0
+                    continue
+            continue
+
+        if choice in ("1", "2", "3"):
+            if choice == "1":
+                cycles = 1
+            elif choice == "3":
+                cycles = 0
+            else:
+                raw_cycles = ask("  Cycles N > ")
+                if raw_cycles is None:
+                    stream.write("\n  Leaving dry-run page.\n")
+                    stream.flush()
+                    return 0
+                text = raw_cycles.strip()
+                try:
+                    parsed_cycles = int(text)
+                except ValueError:
+                    stream.write(f"  Error: cycles must be a positive integer, got {text!r}\n")
+                    stream.flush()
+                    if not await _wait_enter(ask):
+                        return 0
+                    continue
+                try:
+                    dryrun._validate_cycles(parsed_cycles)
+                except ValueError as exc:
+                    stream.write(f"  Error: {exc}\n")
+                    stream.flush()
+                    if not await _wait_enter(ask):
+                        return 0
+                    continue
+                if parsed_cycles == 0:
+                    stream.write("  Error: cycles must be >= 1; use [3] for the continuous loop\n")
+                    stream.flush()
+                    if not await _wait_enter(ask):
+                        return 0
+                    continue
+                cycles = parsed_cycles
+
+            if daemon is None:
+                try:
+                    daemon = make_daemon()
+                    daemon_error = None
+                except Exception as exc:
+                    daemon_error = f"{type(exc).__name__}: {exc}"
+                    stream.write(f"\n  Cannot start the engine: {daemon_error}\n")
+                    stream.flush()
+                    if not await _wait_enter(ask):
+                        return 0
+                    continue
+
+            plan = "continuous until Ctrl+C" if cycles == 0 else f"{cycles} cycle(s)"
+            stream.write(
+                f"\n  Running {plan} — real data, LIVE_EXECUTION forced OFF, nothing broadcast…\n"
+            )
+            stream.flush()
+            before, before_err = _snapshot_state(make_snapshot, snapshot_db)
+            run_start = len(outcomes)
+            printed = 0
+            streamed: List[Dict[str, Any]] = []
+
+            def on_result(result: Dict[str, Any], index: int) -> None:
+                nonlocal printed
+                outcome = outcome_from_result(result)
+                streamed.append(outcome)
+                stream.write(
+                    "  " + render_outcome_row(outcome, run_start + index, color=use_color) + "\n"
+                )
+                stream.flush()
+                printed += 1
+
+            failure: Optional[str] = None
+            results: Any = None
+            try:
+                with contextlib.redirect_stdout(_DiscardStream()):
+                    results = await run_cycles(
+                        cycles=cycles, interval=interval, daemon=daemon,
+                        on_result=on_result,
+                    )
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+            if failure is None and not isinstance(results, list):
+                failure = f"runner returned {type(results).__name__}, expected list"
+
+            if failure is not None:
+                run_outcomes = list(streamed)
+                if run_outcomes:
+                    outcomes.extend(run_outcomes)
+                after, after_err = _snapshot_state(make_snapshot, snapshot_db)
+                last_training = training_update(before, after, error=before_err or after_err)
+                if run_outcomes:
+                    stream.write(
+                        f"  Run failed after {len(run_outcomes)} cycle(s): {failure}\n"
+                    )
+                    stream.write(render_summary(
+                        summarize_outcomes(run_outcomes),
+                        title="THIS RUN (partial)", color=use_color,
+                    ))
+                else:
+                    stream.write(f"  Run failed: {failure}\n")
+                stream.write(render_training_update(last_training, color=use_color))
+                if len(outcomes) > len(run_outcomes):
+                    stream.write(render_summary(
+                        summarize_outcomes(outcomes),
+                        title="SESSION TOTAL", color=use_color,
+                    ))
+                stream.flush()
+                if not await _wait_enter(ask):
+                    return 0
+                continue
+
+            run_outcomes = [outcome_from_result(r) for r in results]
+            if printed == 0 and run_outcomes:
+                for offset, outcome in enumerate(run_outcomes):
+                    stream.write(
+                        "  " + render_outcome_row(
+                            outcome, run_start + offset + 1, color=use_color
+                        ) + "\n"
+                    )
+                stream.flush()
+            outcomes.extend(run_outcomes)
+
+            after, after_err = _snapshot_state(make_snapshot, snapshot_db)
+            last_training = training_update(before, after, error=before_err or after_err)
+            stream.write(render_summary(summarize_outcomes(run_outcomes),
+                                        title="THIS RUN", color=use_color))
+            stream.write(render_training_update(last_training, color=use_color))
+            if len(outcomes) > len(run_outcomes):
+                stream.write(render_summary(summarize_outcomes(outcomes),
+                                            title="SESSION TOTAL", color=use_color))
+            stream.flush()
+            if not await _wait_enter(ask):
+                return 0
+            continue
+
+        if choice == "5":
+            stream.write("\n" + render_outcomes_table(outcomes, color=use_color) + "\n")
+            stream.flush()
+            if not await _wait_enter(ask):
+                return 0
+            continue
+
+        if choice == "6":
+            snapshot, snap_err = _snapshot_state(make_snapshot, snapshot_db)
+            stream.write("\n" + render_training_snapshot(
+                snapshot, snap_err, color=use_color) + "\n")
+            stream.flush()
+            if not await _wait_enter(ask):
+                return 0
+            continue
+
+        stream.write(f"  Unknown choice: {choice}\n")
+        stream.flush()
+        if not await _wait_enter(ask):
+            return 0
+
+
+def run_page(
+    *,
+    out: Optional[TextIO] = None,
+    prompt: Optional[Callable[[str], Optional[str]]] = None,
+    daemon_factory: Optional[Callable[[], Any]] = None,
+    runner: Optional[Callable[..., Awaitable[List[Dict[str, Any]]]]] = None,
+    snapshot_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    snapshot_db: Optional[Any] = None,
+    clear_screen: bool = True,
+    color: Optional[bool] = None,
+) -> int:
+    """Synchronous entry point for ``jdl pro`` / embedders."""
+    return asyncio.run(run_page_async(
+        out=out, prompt=prompt, daemon_factory=daemon_factory, runner=runner,
+        snapshot_fn=snapshot_fn, snapshot_db=snapshot_db,
+        clear_screen=clear_screen, color=color,
+    ))
