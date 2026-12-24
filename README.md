@@ -42,8 +42,8 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 │   flash_loan_engine.py  · terminal UI, scan/exec   │
 │   dryrun.py      · `jdl dryrun`: real cycles,      │
 │                    execution forced off (no send)  │
-│   dryrun_tui.py  · Dry-Run & Training page: real   │
-│                    cycles, win/loss + EV value      │
+│   dryrun_tui.py  · Dry-Run dashboard (engine [d]): │
+│                    all results, win/loss, training │
 │   training_page.py · `jdl training`: read-only     │
 │                    view of the training ledger     │
 │   ops.py         · one-shot `jdl` engine ops:      │
@@ -168,7 +168,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 |---------|--------------|
 | `jdl run` | Launch the interactive engine (same as `flashloan`) |
 | `jdl start flashloan` | Plain-English alias for `jdl run` |
-| `jdl pro` | Launch the advanced 8-module integrator (same as `flashpro`; menu `[10]` opens the dry-run & training page) |
+| `jdl pro` | Launch the advanced 8-module integrator (same as `flashpro`; menu `[10]` opens the dry-run & training dashboard) |
 | `jdl swarm` | Run the always-on parallel scanner in the foreground (unattended, no menu) |
 | `jdl supervisor [engine\|swarm]` | Run a target under the auto-restart supervisor (default: engine) |
 | `jdl wallet new` | Create the owner key on this device; prints only the address (`--replace` backs up first) |
@@ -182,7 +182,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl golive [status\|stop] [--from STEP] [--dry-run-hours H]` | Every go-live step in order, check → fix → re-check, resumable (`scripts/golive.sh` = `jdl update` + this) |
 | `jdl connectivity` | Prove each runtime reaches the chain and is on the right chain id |
 | `jdl status` | One-shot snapshot: daemon liveness, execution count, revenue |
-| `jdl dryrun [--cycles N] [--interval SEC] [--json] [--train-report]` | Run real-data cycles with execution forced off for the whole run; prints each cycle's true result (`TESTNET` / `OFFLINE` / `NO_EDGE` / `DRY` / `ERROR`) and persists quotes/decisions as `dry_run=1`. The footer projects the potential P&L from those real quotes (clearly not realized); `--train-report` then prints the read-only learning snapshot. `--cycles 0` runs until Ctrl+C, `--interval` overrides the daemon cadence, `--json` emits NDJSON. The interactive version is the engine menu `[d]` or `jdl pro` menu `[10]` dry-run & training page |
+| `jdl dryrun [--cycles N] [--interval SEC] [--json] [--train-report]` | Run real-data cycles with execution forced off for the whole run; prints each cycle's true result (`TESTNET` / `OFFLINE` / `NO_EDGE` / `DRY` / `ERROR`) and persists quotes/decisions as `dry_run=1`. The footer projects the potential P&L from those real quotes (clearly not realized); `--train-report` then prints the read-only learning snapshot. `--cycles 0` runs until Ctrl+C, `--interval` overrides the daemon cadence, `--json` emits NDJSON. The dashboard version is the engine menu `[d]` or `jdl pro` menu `[10]` dry-run & training dashboard, which shows every cycle result and keeps all session results for review |
 | `jdl training [--host H] [--port P] [--refresh SEC] [--limit N] [--db PATH] [--out FILE] [--json]` | Read-only page (`/`) + `/data.json` over the learning loop's training data (quotes, gate decisions, risk outcomes, route allocation); never creates or migrates the database. `--out` writes one HTML page and exits, `--json` prints the model and exits |
 | `jdl scan [--loan USD] [--json]` | One live best round trip at a loan size; read-only (no ledger writes) |
 | `jdl quote [--loan USD] [--json]` | Both directions of every scanned pool |
@@ -208,14 +208,30 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | `jdl update [--force]` | `git pull` + reinstall + re-wire `.env` + refresh the learning/risk schema — brings `jdl`/`flashloan`/`flashpro` and their state up to date |
 | `jdl test [system] [--filter STR]` | Run the full test suite (same suites CI runs); `system` also auto-heals `.env` and retries |
 
-### Dry-run & training page (engine `[d]` · `jdl pro` `[10]`)
+### Dry-run & training dashboard (engine `[d]` · `jdl pro` `[10]`)
 
-Both terminal menus expose the same interactive page (`python/jdl_flash/dryrun_tui.py`).
-It drives the real `dryrun.run_cycles` path with `LIVE_EXECUTION` forced off and the
-scanner's dry-run flag forced on for every cycle, so nothing can broadcast. Use `[1]`
-for one cycle, `[2]` for N cycles, `[3]` for the continuous loop until Ctrl+C (using
-the `[4]` interval, blank = the daemon's market-aware cadence), `[5]` for the session
-wins/losses ledger and `[6]` for the read-only learning snapshot.
+Dry-run scanning is built into the dashboard. Both terminal menus expose the same
+interactive **Dry-Run & Training** dashboard (`python/jdl_flash/dryrun_tui.py`),
+which drives the real `dryrun.run_cycles` path with `LIVE_EXECUTION` forced off
+and the scanner's dry-run flag forced on for every cycle, so nothing can
+broadcast. `jdl dryrun` remains the headless/scriptable entry to the same cycle
+path.
+
+Use `[1]` for one dry-run scan cycle, `[2]` for N cycles, `[3]` for automated
+continuous cycling until Ctrl+C (using the `[4]` interval, blank = the daemon's
+market-aware cadence), `[5]` for the session results ledger and `[6]` for the
+read-only learning snapshot.
+
+- **Every result is shown in the dashboard.** Each cycle is streamed as its own
+  outcome row as it completes, including cycles produced by the automated loop
+  (`[3]`). The session ledger (`[5]`) lists **all** results from the session with
+  no row cap, and the dashboard session summary aggregates every cycle.
+- **The system learns from every result.** Each real quote and gate decision is
+  persisted to the learning ledger with `dry_run=1` / `live_exec=0`, so dry-run
+  scans train the same learning loop as live operation. Training deltas are read
+  before and after each run (`quotes`, `clears`, gate decisions, quoted net,
+  ledger totals), and `[6]` shows the read-only snapshot (`jdl training` serves
+  the same data).
 
 Each outcome row is built only from the real cycle result: its if-filled value at
 quoted prices (`WIN` when net > 0, `LOSS` when net < 0, `FLAT` at 0), the EV gate
@@ -223,10 +239,9 @@ verdict and expected value, and what the live engine would do with it — `EXECU
 (value = the quote net) only when an edge cleared `MIN_PROFIT_USD` **and** the EV
 gate allowed it; otherwise `SKIP` at `$0` (avoided loss / skipped positive quote);
 `NO DATA` when the chain returned no real quote (`TESTNET`/`OFFLINE`/`ERROR`).
-Training deltas are read before and after each run from the learning ledger
-(`quotes`, `clears`, gate decisions, quoted net, and ledger totals). Everything on
-the page is a **projection from live quotes**, never a simulated fill and never
-realized revenue: nothing is broadcast and no revenue row is written.
+Everything on the dashboard is a **projection from live quotes**, never a
+simulated fill and never realized revenue: nothing is broadcast and no revenue
+row is written.
 
 ### Console scripts (from `python/pyproject.toml`)
 
@@ -417,7 +432,7 @@ revenue lands in your wallet per trade — there is no balance to withdraw later
 | `jdl status` · engine menu `[4]` | Recorded net profit and execution history |
 | Engine menu `[r]` | Stuck-funds check: any non-dust token balance left in the receiver means a sequence failed part-way — recover it with `rescueTokens()` / `rescueETH()` |
 | Engine menu `[c]` · `jdl integrate` | Live RPC, chain-id and contract wiring check |
-| Engine menu `[d]` · `jdl pro` `[10]` | Dry-run automation & training page: real cycles with execution forced off, per-outcome if-filled win/loss value, live floor + EV-gate decision/value, session ledger and learning-ledger delta (projection only, never realized revenue) |
+| Engine menu `[d]` · `jdl pro` `[10]` | Dry-run automation & training dashboard: dry-run scan cycles with execution forced off, every cycle result shown and retained in the session ledger, per-outcome if-filled win/loss value, live floor + EV-gate decision/value, and learning-ledger delta from persisted `dry_run=1` results (projection only, never realized revenue) |
 
 ## License
 

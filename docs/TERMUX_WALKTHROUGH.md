@@ -172,10 +172,18 @@ You get the interactive terminal dashboard. Menu options:
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
 | `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
+| `[d]` | **Dry-Run & Training dashboard** — in-dashboard dry-run scan; every cycle result shown and retained, learning from persisted results |
 | `[0]` | Exit |
 
-The full menu (`[c]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
+The full menu (`[c]`, `[d]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
 [`README_FLASH.md`](README_FLASH.md#run).
+
+Dry-run scans live in the dashboard. Press **`[d]`** to run real cycles with
+execution forced off; `[1]`/`[2]`/`[3]` run one, N, or automated continuous
+cycles, every result is streamed to the dashboard as it completes, and `[5]`
+shows all results from the session (no row cap). Each quote and gate decision is
+persisted with `dry_run=1` / `live_exec=0` so the system learns from the results;
+`[6]` shows the read-only training snapshot. Nothing is broadcast.
 
 Press **`[9]`** first to confirm live on-chain protocol discovery is working, then
 **`[2]`** to scan for opportunities.

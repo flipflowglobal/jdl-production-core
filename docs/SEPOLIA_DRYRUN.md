@@ -171,6 +171,10 @@ receiver in `~/jdl/.env`. If you switched by hand, restore your copy:
 
 ## 4. Real-data dry-run cycles and the training page
 
+The dry-run scan is built into the engine dashboard: open the engine menu `[d]`
+(or `jdl pro` `[10]`) for the **Dry-Run & Training** dashboard. `jdl dryrun`
+below runs the same real-data cycle path headlessly/scriptably.
+
 Once back on Arbitrum One (`CHAIN_ID=42161`) — a funded wallet and deployed receiver
 are **not** required to observe — run one or more real cycles with execution forced
 off:
@@ -197,17 +201,24 @@ Aave premium, gas, net, best quote, gate verdicts). It is a **projection**, not 
 simulated fill and not realized revenue: nothing was broadcast. `--train-report`
 then prints the read-only learning snapshot of what the loop learned.
 
-For an interactive session, open the Dry-Run & Training page from the engine menu
-`[d]` or from `jdl pro` menu `[10]`. Options `[1]`/`[2]`/`[3]` run one, N, or a
-continuous loop of real cycles (execution forced off); `[4]` sets the interval;
-`[5]` shows this session's wins/losses ledger; `[6]` shows the read-only training
-snapshot. Each outcome row is derived only from the returned real quote: its
+For an interactive session, open the Dry-Run & Training dashboard from the
+engine menu `[d]` or from `jdl pro` menu `[10]`. Options `[1]`/`[2]`/`[3]` run
+one, N, or the automated continuous loop of real dry-run scan cycles (execution
+forced off); `[4]` sets the interval; `[5]` shows **all** results from this
+session (the complete wins/losses ledger, no row cap); `[6]` shows the read-only
+training snapshot. Each cycle result is printed to the dashboard as it
+completes, including every cycle of the automated loop, and the session summary
+aggregates all of them.
+
+Each outcome row is derived only from the returned real quote: its
 if-filled net is classified `WIN`/`LOSS`/`FLAT`, and the live decision is
 `EXECUTE` (value = quote net) only when an edge cleared the floor and the EV gate
 allowed it, otherwise `SKIP` at `$0` (tracking avoided losses and skipped positive
 quotes); `NO DATA` when the chain returned no real quote (`TESTNET`/`OFFLINE`/
-`ERROR`). After each run the page shows the learning-ledger delta (quotes,
-clears, gate decisions, quoted net, ledger totals). The page never broadcasts and
+`ERROR`). Every real quote and gate decision is persisted to the learning ledger
+with `dry_run=1` / `live_exec=0`, so the system learns from the dry-run results;
+after each run the dashboard shows the learning-ledger delta (quotes, clears,
+gate decisions, quoted net, ledger totals). The dashboard never broadcasts and
 records no revenue — all values are projections from live quotes, not realized
 fills.
 

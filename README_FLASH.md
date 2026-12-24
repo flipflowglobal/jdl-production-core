@@ -309,7 +309,7 @@ jdl start flashloan          # interactive dashboard (same as: jdl run, flashloa
 | `[7]` | Configuration — which keys are set |
 | `[8]` | Run the engine test suite |
 | `[9]` | Flash-loan sources on Arbitrum with live liquidity (the receiver uses Aave V3) |
-| `[d]` | Dry-Run & Training page — real cycles with execution forced off, if-filled win/loss value, live floor + EV-gate decision, session ledger and training snapshot |
+| `[d]` | **Dry-Run & Training dashboard** — the in-dashboard dry-run scan: stream every cycle result, retain all results in the session ledger, if-filled win/loss value, live floor + EV-gate decision, learning-ledger delta and training snapshot |
 | `[c]` | Test the on-chain connection |
 | `[x]` | Build the exact `initiateFlashLoan` calldata for the live best route (not sent) |
 | `[q]` `[o]` `[t]` | Real quote scan · optimal loan sizing · triangular 3-hop scan |
@@ -324,6 +324,11 @@ and the log: if the edges you see would not have covered gas, live mode would no
 have earned either.
 
 ### Real-data dry-run cycles (`jdl dryrun`)
+
+The dry-run scan is built into the engine dashboard: press `[d]` from
+`jdl start flashloan` / `jdl run`, or `[10]` in `jdl pro`, to open the
+**Dry-Run & Training** dashboard. `jdl dryrun` below is the headless/scriptable
+entry to the same real-data cycle path.
 
 To see what the engine actually sees right now without waiting on a daemon — and
 **without ever broadcasting**, even if `LIVE_EXECUTION=1` — run:
@@ -360,21 +365,33 @@ On Arbitrum Sepolia every cycle honestly reports `TESTNET`: the scan routes are
 Arbitrum One pools and do not exist there. No edge is ever invented; use
 `jdl testnet-flash` to rehearse the transaction path on Sepolia with test funds.
 
-### Interactive dry-run & training page (engine `[d]` / `jdl pro` `[10]`)
+### Interactive dry-run & training dashboard (engine `[d]` / `jdl pro` `[10]`)
 
-For an interactive session, open the shared **Dry-Run & Training** page from the
-engine menu `[d]` or from `jdl pro` menu `[10]`. The page drives the same real
-`dryrun.run_cycles` path with the execution lock forced on for every cycle:
+For an interactive session, open the shared **Dry-Run & Training** dashboard
+from the engine menu `[d]` or from `jdl pro` menu `[10]`. The dashboard drives
+the same real `dryrun.run_cycles` path with the execution lock forced on for
+every cycle:
 
 | Key | Action |
 |-----|--------|
-| `[1]` | Run 1 real dry cycle (records `dry_run=1` quotes/decisions) |
+| `[1]` | Run 1 real dry-run scan cycle (records `dry_run=1` quotes/decisions) |
 | `[2]` | Run N cycles (prompts for N >= 1) |
-| `[3]` | Continuous automation loop until Ctrl+C |
+| `[3]` | Automated continuous cycling loop until Ctrl+C |
 | `[4]` | Set interval seconds (blank = the daemon's market-aware cadence) |
-| `[5]` | Wins & losses ledger for this session |
+| `[5]` | All results for this session — wins & losses ledger (no row cap) |
 | `[6]` | Read-only learning-ledger training snapshot |
 | `[0]` | Back |
+
+- **All results are visible.** Every cycle prints its outcome row to the
+  dashboard as it completes — including every cycle from the automated `[3]`
+  loop — and the session ledger (`[5]`) lists every result from the session, not
+  just the latest ones. The dashboard session line and `THIS RUN`/`SESSION TOTAL`
+  summaries aggregate every cycle.
+- **The system learns from the results.** Each real quote and gate decision is
+  persisted to the learning ledger with `dry_run=1` / `live_exec=0`. After each
+  run the dashboard reads the snapshot before and after and prints the real
+  delta (quotes, clears, gate decisions, quoted net, ledger totals); `[6]` and
+  `jdl training` expose the accumulated training data read-only.
 
 Each outcome row shows what the real quote would have been worth **if filled**
 (`net = QuoterV2 round-trip − Aave premium − live gas estimate`; `WIN` if
@@ -382,11 +399,10 @@ positive, `LOSS` if negative, `FLAT` at zero), the EV-gate verdict and
 `expected_value_usd`, and the live engine decision: `EXECUTE` with value = the
 quote net only when an edge cleared `MIN_PROFIT_USD` **and** the gate allowed
 it, otherwise `SKIP` at `$0` (with avoided loss / skipped positive quote totals),
-or `NO DATA` when no real quote existed (`TESTNET`/`OFFLINE`/`ERROR`). After
-each run the page reads the learning snapshot before and after and prints the
-real delta (quotes, clears, gate decisions, quoted net, ledger totals). All
+or `NO DATA` when no real quote existed (`TESTNET`/`OFFLINE`/`ERROR`). All
 values are a projection from live quotes — no fill is simulated, nothing is
-broadcast, and no revenue is recorded; the page states this on every summary.
+broadcast, and no revenue is recorded; the dashboard states this on every
+summary.
 
 ### Unattended
 
@@ -572,7 +588,7 @@ jdl-production-core/
 │       ├── cli.py                  # the `jdl` command
 │       ├── ops.py                  # one-shot `jdl` engine operations (read-only reports + exit codes)
 │       ├── dryrun.py               # `jdl dryrun`: real-data cycles, execution forced off
-│       ├── dryrun_tui.py           # engine [d] / pro [10] dry-run & training page
+│       ├── dryrun_tui.py           # engine [d] / pro [10] dry-run & training dashboard
 │       ├── training_page.py        # `jdl training`: read-only training-data page/JSON
 │       ├── learning_loop.py        # quote/decision/outcome persistence + routing
 │       ├── golive.py               # `jdl golive`: the go-live steps, resumable

@@ -750,6 +750,14 @@ def test_training_and_renderers():
     check("(showing" not in table_all
           and "LOSS" in table_all and "WIN" in table_all,
           "limit<=0 shows every outcome")
+    many_outcomes = [dict(win_outcome, route=f"route-{i:03d}")
+                     for i in range(55)]
+    table_default = tui.render_outcomes_table(many_outcomes)
+    check("(showing" not in table_default
+          and "route-000" in table_default and "route-054" in table_default
+          and table_default.count("WIN") == 55,
+          "default session ledger shows every outcome with no 50-row cutoff",
+          f"{table_default.count('WIN')} WIN rows")
     table_colour = tui.render_outcomes_table([win_outcome], color=True)
     check("\033[" in table_colour, "ledger table honours colour flag")
 
@@ -1700,6 +1708,46 @@ def test_page_failures_and_controls():
           str(fallback_calls))
 
 
+def test_page_ledger_shows_every_automated_result():
+    section("Page ledger: [5] shows every result from automated cycling")
+    total = 55
+    seen: Dict[str, Any] = {}
+    sentinel = object()
+
+    async def many_runner(*, cycles, interval, daemon, on_result):
+        seen.update(cycles=cycles, interval=interval, daemon=daemon)
+        results = []
+        for i in range(1, total + 1):
+            result = _no_edge_result(cycle=i, route=f"auto-{i:03d}")
+            results.append(result)
+            on_result(result, i)
+        return results
+
+    missing = _fresh_db("ledger_auto_all_missing")
+    snap_fn, snap_calls = _snapshot_spy(result={})
+    buf = io.StringIO()
+    rc, _asked = _run_page(
+        ["3", "", "5", "", "0"], out=buf, daemon_factory=lambda: sentinel,
+        runner=many_runner, snapshot_fn=snap_fn, snapshot_db=missing,
+    )
+    text = buf.getvalue()
+    ledger_start = text.rfind("  #   time")
+    ledger = text[ledger_start:] if ledger_start >= 0 else ""
+    ledger_rows = [line for line in ledger.splitlines()
+                   if "12:00:00" in line and "NO_EDGE" in line
+                   and "LOSS" in line and "SKIP" in line]
+    check(rc == 0 and seen == {"cycles": 0, "interval": None,
+                               "daemon": sentinel},
+          "automated loop forwards continuous cycles and daemon cadence", str(seen))
+    check(len(ledger_rows) == total
+          and "auto-001" in ledger and f"auto-{total:03d}" in ledger
+          and "showing the last" not in ledger,
+          "[5] lists all automated cycle results with no row cap",
+          f"{len(ledger_rows)} rows; ledger: {ledger[:180]!r}")
+    check(snap_calls == [] and not missing.exists(),
+          "missing training ledger is neither read nor created", str(snap_calls))
+
+
 def test_snapshot_failure_paths():
     section("Training snapshot failures: locked DB, non-dict, missing DB")
     sentinel = object()
@@ -2117,6 +2165,7 @@ def main():
         test_real_multi_run_session_and_ledger()
         test_real_continuous_interval_interrupt()
         test_page_failures_and_controls()
+        test_page_ledger_shows_every_automated_result()
         test_snapshot_failure_paths()
         test_page_invalid_inputs_and_leave()
         test_page_tty_rendering()

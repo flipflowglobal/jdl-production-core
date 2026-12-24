@@ -44,7 +44,8 @@ Complexity
 ----------
 Per cycle: O(1) local valuation plus the scanner's own RPC/quote work; the page
 keeps one outcome dict per cycle in memory. Rendering a summary is O(n) in the
-session's outcomes; the ledger view shows at most the last ``limit`` rows.
+session's outcomes; the ``[5]`` session ledger renders every outcome in that
+session (an explicit positive ``limit`` may truncate for a custom caller).
 Engine chatter during a run is discarded into an O(1) sink, not buffered.
 """
 from __future__ import annotations
@@ -552,10 +553,13 @@ def render_outcome_row(outcome: Dict[str, Any], index: int, *, color: bool = Fal
 
 
 def render_outcomes_table(outcomes: Sequence[Dict[str, Any]], *,
-                          limit: int = 50, color: bool = False) -> str:
-    """The session ledger: header plus the last ``limit`` outcome rows.
+                          limit: int = 0, color: bool = False) -> str:
+    """The session ledger: header plus every outcome row by default.
 
-    ``limit <= 0`` shows every outcome in the session.
+    ``limit <= 0`` (the default, used by ``[5]``) shows every outcome in the
+    session, so no result from an automated multi-cycle run is hidden. A
+    positive *limit* restricts the table to the last ``limit`` rows and adds
+    a truncation notice.
     """
     items = [o for o in outcomes if isinstance(o, dict)]
     if not items:
@@ -1041,7 +1045,8 @@ async def run_page_async(
             continue
 
         if choice == "5":
-            stream.write("\n" + render_outcomes_table(outcomes, color=use_color) + "\n")
+            stream.write("\n" + render_outcomes_table(
+                outcomes, limit=0, color=use_color) + "\n")
             stream.flush()
             if not await _wait_enter(ask):
                 return 0
