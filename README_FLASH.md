@@ -309,7 +309,7 @@ jdl start flashloan          # interactive dashboard (same as: jdl run, flashloa
 | `[7]` | Configuration — which keys are set |
 | `[8]` | Run the engine test suite |
 | `[9]` | Flash-loan sources on Arbitrum with live liquidity (the receiver uses Aave V3) |
-| `[d]` | **Dry-Run & Training dashboard** — the in-dashboard dry-run scan: stream every cycle result, retain all results in the session ledger, if-filled win/loss value, live floor + EV-gate decision, learning-ledger delta and training snapshot |
+| `[d]` | **Dry-Run Cycle Dashboard & Training** — the in-dashboard dry-run scan: stream every cycle result, retain all results in the session ledger, if-filled win/loss value, live floor + EV-gate decision, learning-ledger delta and training snapshot |
 | `[c]` | Test the on-chain connection |
 | `[x]` | Build the exact `initiateFlashLoan` calldata for the live best route (not sent) |
 | `[q]` `[o]` `[t]` | Real quote scan · optimal loan sizing · triangular 3-hop scan |
@@ -326,9 +326,10 @@ have earned either.
 ### Real-data dry-run cycles (`jdl dryrun`)
 
 The dry-run scan is built into the engine dashboard: press `[d]` from
-`jdl start flashloan` / `jdl run`, or `[10]` in `jdl pro`, to open the
-**Dry-Run & Training** dashboard. `jdl dryrun` below is the headless/scriptable
-entry to the same real-data cycle path.
+`jdl start flashloan` / `jdl run` (menu label **Dry-Run Cycle Dashboard &
+Training**), or `[10]` in `jdl pro`, to open the **Dry-Run Cycle Dashboard**.
+`jdl dryrun` below is the headless/scriptable entry to the same real-data cycle
+path.
 
 To see what the engine actually sees right now without waiting on a daemon — and
 **without ever broadcasting**, even if `LIVE_EXECUTION=1` — run:
@@ -365,18 +366,17 @@ On Arbitrum Sepolia every cycle honestly reports `TESTNET`: the scan routes are
 Arbitrum One pools and do not exist there. No edge is ever invented; use
 `jdl testnet-flash` to rehearse the transaction path on Sepolia with test funds.
 
-### Interactive dry-run & training dashboard (engine `[d]` / `jdl pro` `[10]`)
+### Interactive dry-run cycle dashboard (engine `[d]` / `jdl pro` `[10]`)
 
-For an interactive session, open the shared **Dry-Run & Training** dashboard
-from the engine menu `[d]` or from `jdl pro` menu `[10]`. The dashboard drives
-the same real `dryrun.run_cycles` path with the execution lock forced on for
-every cycle:
+For an interactive session, open the shared **Dry-Run Cycle Dashboard** from the
+engine menu `[d]` or from `jdl pro` menu `[10]`. The dashboard drives the same
+real `dryrun.run_cycles` path with the execution lock forced on for every cycle:
 
 | Key | Action |
 |-----|--------|
-| `[1]` | Run 1 real dry-run scan cycle (records `dry_run=1` quotes/decisions) |
-| `[2]` | Run N cycles (prompts for N >= 1) |
-| `[3]` | Automated continuous cycling loop until Ctrl+C |
+| `[1]` | Run 1 real dry-run cycle (records `dry_run=1` quotes/decisions) |
+| `[2]` | Run N real dry-run cycles (prompts for N >= 1) |
+| `[3]` | Automated dry-run loop until Ctrl+C |
 | `[4]` | Set interval seconds (blank = the daemon's market-aware cadence) |
 | `[5]` | All results for this session — wins & losses ledger (no row cap) |
 | `[6]` | Read-only learning-ledger training snapshot |
@@ -588,7 +588,7 @@ jdl-production-core/
 │       ├── cli.py                  # the `jdl` command
 │       ├── ops.py                  # one-shot `jdl` engine operations (read-only reports + exit codes)
 │       ├── dryrun.py               # `jdl dryrun`: real-data cycles, execution forced off
-│       ├── dryrun_tui.py           # engine [d] / pro [10] dry-run & training dashboard
+│       ├── dryrun_tui.py           # engine [d] / pro [10] Dry-Run Cycle Dashboard
 │       ├── training_page.py        # `jdl training`: read-only training-data page/JSON
 │       ├── learning_loop.py        # quote/decision/outcome persistence + routing
 │       ├── golive.py               # `jdl golive`: the go-live steps, resumable

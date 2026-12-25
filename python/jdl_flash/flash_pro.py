@@ -178,7 +178,7 @@ def menu_main(fp: FlashPro) -> None:
     print("[7] Triangular Scanner 3-hop arbitrage cycle enumeration")
     print("[8] Bot Swarm         Parallel multi-worker bot orchestration")
     print("[9] System Info       Display module versions and status")
-    print("[10] Dry-Run & Training  Real-data dry cycles, win/loss value, EV gate & ledger")
+    print("[10] Dry-Run Cycle Dashboard  Real-data dry cycles, win/loss value, EV gate & ledger")
     print("[0] Exit")
     print()
 
@@ -542,7 +542,7 @@ def menu_swarm(fp: FlashPro) -> None:
 
 
 def menu_dryrun(fp: FlashPro) -> None:
-    """Dry-run automation & training page (shared with the engine TUI).
+    """Dry-run cycle dashboard & training page (shared with the engine TUI).
 
     Runs the real ``dryrun.run_cycles`` path with execution forced off, so
     nothing is broadcast; each cycle's real quote is valued for what it would

@@ -1,5 +1,5 @@
 """
-dryrun_tui.py — terminal page for dry-run automation, win/loss valuation and
+dryrun_tui.py — terminal dashboard for dry-run cycles, win/loss valuation and
 learning-loop training.
 
 Why this exists
@@ -722,7 +722,7 @@ def render_page(*, outcomes: Sequence[Dict[str, Any]],
     chain = _CHAIN_NAMES.get(engine.CHAIN_ID, f"chain {engine.CHAIN_ID}")
     contract = (engine.CONTRACT[:10] + "…" + engine.CONTRACT[-8:]) if engine.CONTRACT else "not set"
     interval_text = "daemon cadence" if interval is None else f"{interval:g}s"
-    title = _color("╭─ DRY-RUN AUTOMATION & TRAINING ─────────────────────────────────────╮",
+    title = _color("╭─ DRY-RUN CYCLE DASHBOARD & TRAINING ────────────────────────────────╮",
                    "cyan", color)
     lines = [
         "",
@@ -770,9 +770,9 @@ def render_page(*, outcomes: Sequence[Dict[str, Any]],
             lines.append(f"  TRAINING (last run): snapshot unavailable — {_clip(last_training.get('error'), 60)}")
     lines += [
         "",
-        "  [1] Run 1 real cycle (dry run; records dry_run=1 quotes/decisions)",
-        "  [2] Run N cycles",
-        "  [3] Automation loop until Ctrl+C (uses the interval above)",
+        "  [1] Run 1 real dry-run cycle (records dry_run=1 quotes/decisions)",
+        "  [2] Run N real dry-run cycles",
+        "  [3] Automated dry-run loop until Ctrl+C (uses the interval above)",
         "  [4] Set interval (blank = daemon cadence)",
         "  [5] Wins & losses ledger (this session)",
         "  [6] Training ledger snapshot (read-only)",

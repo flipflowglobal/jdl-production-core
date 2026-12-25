@@ -1,5 +1,5 @@
 """
-test_dryrun_tui.py — Tests for the dry-run automation & training terminal page.
+test_dryrun_tui.py — Tests for the dry-run cycle dashboard & training terminal page.
 
 Covers:
   - pure per-outcome valuation: real quote net beats the strategy floor and the
@@ -832,7 +832,7 @@ def test_render_page():
                         CONTRACT="0x" + "ab" * 20, GELATO_ENABLED=True,
                         MIN_PROFIT_USD=0.5):
         page = tui.render_page(outcomes=[], interval=None)
-        check("DRY-RUN AUTOMATION & TRAINING" in page
+        check("DRY-RUN CYCLE DASHBOARD & TRAINING" in page
               and "real on-chain data" in page
               and "LIVE_EXECUTION forced OFF" in page
               and "nothing broadcasts" in page,
@@ -853,9 +853,9 @@ def test_render_page():
               in page,
               "empty session is stated honestly")
         menu_items = (
-            "[1] Run 1 real cycle (dry run; records dry_run=1 quotes/decisions)",
-            "[2] Run N cycles",
-            "[3] Automation loop until Ctrl+C (uses the interval above)",
+            "[1] Run 1 real dry-run cycle (records dry_run=1 quotes/decisions)",
+            "[2] Run N real dry-run cycles",
+            "[3] Automated dry-run loop until Ctrl+C (uses the interval above)",
             "[4] Set interval (blank = daemon cadence)",
             "[5] Wins & losses ledger (this session)",
             "[6] Training ledger snapshot (read-only)",
@@ -1018,7 +1018,7 @@ def test_real_no_edge_cycle():
                             "  Select option > "],
                   "page prompts for the option and to return after the run",
                   str(asked))
-            check("DRY-RUN AUTOMATION & TRAINING" in text
+            check("DRY-RUN CYCLE DASHBOARD & TRAINING" in text
                   and "Running 1 cycle(s) — real data, LIVE_EXECUTION forced OFF, "
                       "nothing broadcast…" in text,
                   "page shows the dashboard and announces the real dry run")
@@ -2029,7 +2029,7 @@ def test_page_tty_rendering():
     value = tty.getvalue()
     check(rc == 0 and value.startswith("\033[2J\033[H")
           and value.count("\033[2J\033[H") == 2
-          and "\033[36m╭─ DRY-RUN AUTOMATION & TRAINING" in value
+          and "\033[36m╭─ DRY-RUN CYCLE DASHBOARD & TRAINING" in value
           and "Leaving dry-run page." in value,
           "TTY gets a clear before each page and ANSI colour automatically",
           value[:300])
@@ -2047,7 +2047,7 @@ def test_page_tty_rendering():
     plain_value = plain_tty.getvalue()
     check(rc == 0 and plain_value.startswith("\033[2J\033[H")
           and "\033[36m" not in plain_value
-          and "DRY-RUN AUTOMATION & TRAINING" in plain_value
+          and "DRY-RUN CYCLE DASHBOARD & TRAINING" in plain_value
           and "Leaving dry-run page." in plain_value,
           "explicit colour=False clears the TTY but emits no ANSI colour",
           plain_value[:200])
@@ -2060,7 +2060,7 @@ def test_page_tty_rendering():
     ))
     forced = buf.getvalue()
     check(rc == 0 and "\033[2J\033[H" not in forced
-          and "\033[36m╭─ DRY-RUN AUTOMATION & TRAINING" in forced
+          and "\033[36m╭─ DRY-RUN CYCLE DASHBOARD & TRAINING" in forced
           and "Leaving dry-run page." in forced,
           "explicit colour=True colours a non-TTY without clearing it",
           forced[:200])
@@ -2080,7 +2080,7 @@ def test_entry_points_defaults():
         rc = tui.run_page()
     out = buf.getvalue()
     check(rc == 0 and prompts == ["  Select option > "]
-          and "DRY-RUN AUTOMATION & TRAINING" in out
+          and "DRY-RUN CYCLE DASHBOARD & TRAINING" in out
           and "Leaving dry-run page." in out
           and "\033[" not in out,
           "sync run_page() defaults render the page on stdout and leave on [0]",
@@ -2090,9 +2090,9 @@ def test_entry_points_defaults():
     with contextlib.redirect_stdout(buf):
         engine.print_menu()
     menu = buf.getvalue()
-    check("[d]" in menu and "Dry-Run Automation & Training" in menu
+    check("[d]" in menu and "Dry-Run Cycle Dashboard & Training" in menu
           and "real cycles, win/loss, EV gate" in menu,
-          "engine print_menu exposes [d] Dry-Run Automation & Training", menu)
+          "engine print_menu exposes [d] Dry-Run Cycle Dashboard & Training", menu)
 
     buf = io.StringIO()
     fake_input, prompts = _stdin(["0"])
@@ -2100,7 +2100,7 @@ def test_entry_points_defaults():
         rc_menu = asyncio.run(engine.menu_dryrun_training())
     out = buf.getvalue()
     check(rc_menu is None and prompts == ["  Select option > "]
-          and "DRY-RUN AUTOMATION & TRAINING" in out
+          and "DRY-RUN CYCLE DASHBOARD & TRAINING" in out
           and "Leaving dry-run page." in out
           and "\033[" not in out,
           "engine.menu_dryrun_training awaits the shared page and leaves on [0]",
@@ -2116,8 +2116,8 @@ def test_entry_points_defaults():
         rc_main = asyncio.run(engine.main())
     out = buf.getvalue()
     check(rc_main is None and prompts == ["  Select option > "] * 3
-          and "Dry-Run Automation & Training" in out
-          and "DRY-RUN AUTOMATION & TRAINING" in out
+          and "Dry-Run Cycle Dashboard & Training" in out
+          and "DRY-RUN CYCLE DASHBOARD & TRAINING" in out
           and "Leaving dry-run page." in out
           and "Goodbye." in out and "Invalid option" not in out,
           "engine.main [d] enters the dry-run page and returns to the menu",

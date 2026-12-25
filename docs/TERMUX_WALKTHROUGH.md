@@ -172,7 +172,7 @@ You get the interactive terminal dashboard. Menu options:
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
 | `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
-| `[d]` | **Dry-Run & Training dashboard** — in-dashboard dry-run scan; every cycle result shown and retained, learning from persisted results |
+| `[d]` | **Dry-Run Cycle Dashboard & Training** — in-dashboard dry-run scan; every cycle result shown and retained, learning from persisted results |
 | `[0]` | Exit |
 
 The full menu (`[c]`, `[d]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in

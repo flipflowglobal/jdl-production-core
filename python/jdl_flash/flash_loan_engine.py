@@ -2409,7 +2409,7 @@ def print_menu():
   {C.CYAN}[7]{C.RESET} Configuration
   {C.CYAN}[8]{C.RESET} Run Tests
   {C.CYAN}[9]{C.RESET} Discover Flash Loan Protocols
-  {C.CYAN}[d]{C.RESET} Dry-Run Automation & Training (real cycles, win/loss, EV gate)
+  {C.CYAN}[d]{C.RESET} Dry-Run Cycle Dashboard & Training (real cycles, win/loss, EV gate)
   {C.CYAN}[c]{C.RESET} Test On-Chain Connection
   {C.CYAN}[x]{C.RESET} Build Execution Calldata (dry-run)
   {C.CYAN}[q]{C.RESET} Real Quote Scan (Uniswap V3)
@@ -3212,7 +3212,7 @@ def menu_reconcile():
 
 
 async def menu_dryrun_training():
-    """Dry-run automation & training page (real data, execution forced off).
+    """Dry-run cycle dashboard & training page (real data, execution forced off).
 
     Delegates to ``dryrun_tui.run_page_async`` as a coroutine because the
     engine's ``main()`` already runs inside an event loop. The page keeps the

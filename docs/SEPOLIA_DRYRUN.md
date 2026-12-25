@@ -169,11 +169,11 @@ Run `jdl golive`. Its `mainnet` step sets `CHAIN_ID=42161` and restores your mai
 receiver in `~/jdl/.env`. If you switched by hand, restore your copy:
 `cp ~/jdl/.env.mainnet ~/jdl/.env`.
 
-## 4. Real-data dry-run cycles and the training page
+## 4. Real-data dry-run cycles and the Dry-Run Cycle Dashboard
 
 The dry-run scan is built into the engine dashboard: open the engine menu `[d]`
-(or `jdl pro` `[10]`) for the **Dry-Run & Training** dashboard. `jdl dryrun`
-below runs the same real-data cycle path headlessly/scriptably.
+(or `jdl pro` `[10]`) for the **Dry-Run Cycle Dashboard**. `jdl dryrun` below runs
+the same real-data cycle path headlessly/scriptably.
 
 Once back on Arbitrum One (`CHAIN_ID=42161`) — a funded wallet and deployed receiver
 are **not** required to observe — run one or more real cycles with execution forced
@@ -201,14 +201,13 @@ Aave premium, gas, net, best quote, gate verdicts). It is a **projection**, not 
 simulated fill and not realized revenue: nothing was broadcast. `--train-report`
 then prints the read-only learning snapshot of what the loop learned.
 
-For an interactive session, open the Dry-Run & Training dashboard from the
-engine menu `[d]` or from `jdl pro` menu `[10]`. Options `[1]`/`[2]`/`[3]` run
-one, N, or the automated continuous loop of real dry-run scan cycles (execution
-forced off); `[4]` sets the interval; `[5]` shows **all** results from this
-session (the complete wins/losses ledger, no row cap); `[6]` shows the read-only
-training snapshot. Each cycle result is printed to the dashboard as it
-completes, including every cycle of the automated loop, and the session summary
-aggregates all of them.
+For an interactive session, open the Dry-Run Cycle Dashboard from the engine
+menu `[d]` or from `jdl pro` menu `[10]`. Options `[1]`/`[2]`/`[3]` run one,
+N, or the automated dry-run loop of real cycles (execution forced off); `[4]`
+sets the interval; `[5]` shows **all** results from this session (the complete
+wins/losses ledger, no row cap); `[6]` shows the read-only training snapshot.
+Each cycle result is printed to the dashboard as it completes, including every
+cycle of the automated loop, and the session summary aggregates all of them.
 
 Each outcome row is derived only from the returned real quote: its
 if-filled net is classified `WIN`/`LOSS`/`FLAT`, and the live decision is
