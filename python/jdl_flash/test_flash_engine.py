@@ -1428,7 +1428,7 @@ async def test_live_cycle_records_realized_profit():
     section('Live Cycle Records Realised Profit')
     init_db()
     keys = ('CONTRACT', 'LIVE_EXEC', 'GELATO_ENABLED', 'WEB3_OK', 'PRIV_KEY',
-            '_receipt_status', '_fetch_receipt', 'MAXIMISE_REVENUE')
+            '_receipt_status', '_fetch_receipt', 'MAXIMISE_REVENUE', '_W3_SINGLETON')
     saved = {k: getattr(_engine, k) for k in keys}
     tx = '0x' + 'a1' * 32
     try:
@@ -1443,13 +1443,14 @@ async def test_live_cycle_records_realized_profit():
             'status': 1, 'gasUsed': 400_000, 'effectiveGasPrice': 10_000_000,
             'logs': [_transfer(USDC_NATIVE, _RECEIVER, _owner(), 2_000_000)]}
         d = FlashDaemon()
+        _engine._W3_SINGLETON = None      # FlashDaemon() may have connected
         d.feed = _Feed(); d.risk = _Risk()
         d.rqs = types.SimpleNamespace(ready=lambda: True, scan=lambda loan: _edge(), scan_sized=lambda hi: _edge())
         d.nexus.send = lambda opp: tx
         await d.cycle_run(verbose=False)
         row = db_query('SELECT profit_usd, gas_cost_usd, net_usd, realized, projected_usd '
                        'FROM executions WHERE tx_hash = ?', (tx,))
-        # _Feed has no ETH price, so the realised gas falls back to its estimate.
+        # Neither _Feed nor the node has an ETH price: gas falls back to the estimate.
         check('profit is the $2.00 actually swept, not the $7.25 quoted',
               bool(row) and abs(row[0][0] - 2.0) < 1e-9, str(row))
         check('net = realised profit - gas', bool(row) and abs(row[0][2] - (2.0 - 0.06)) < 1e-9, str(row))

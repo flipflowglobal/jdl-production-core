@@ -256,9 +256,10 @@ results ledger and `[6]` for the read-only learning snapshot.
 - **Simulated paper bankroll and risk decision.** Dry-run trades use a
   persistent simulated paper account on chain 42161, initialized at
   `PAPER_BALANCE_USD` (default 100,000 USD) and stored in the engine SQLite
-  ledger (`paper_accounts` / `paper_trades`). Scan sizing is capped by the
-  balance (`REAL_LOAN_USD` or `MAXIMISE_REVENUE` sizing, and FX loops) and a
-  zero balance skips scanning. Each clearing edge is evaluated by
+  ledger (`paper_accounts` / `paper_trades`). Each cycle looks for the most
+  profitable loan up to the balance and `MAX_LOAN_USD`; live P&L is measured at
+  `REAL_LOAN_USD` when `MAXIMISE_REVENUE=0`. A price gap is booked once until it
+  closes, and a zero balance skips scanning. Each clearing edge is evaluated by
   `paper_decision.py`: EV gate, exact regularized-incomplete-beta posterior
   `P(edge > break-even)`, exponential-utility certainty equivalent, fractional
   Kelly with a Gottlieb ruin bound, empirical historical-simulation CVaR over

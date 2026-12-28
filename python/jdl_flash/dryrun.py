@@ -61,9 +61,13 @@ Dry-run trades are sized against a persistent simulated paper account
 ``PAPER_STARTING_BALANCE_USD`` (env ``PAPER_BALANCE_USD``, default 100,000 USD)
 and stored in the engine's SQLite ledger (``paper_accounts``/``paper_trades``).
 It is paper capital — never a wallet balance, never broadcast, never realized.
-The cycle's scan notional is capped at that balance (``REAL_LOAN_USD`` or
-``MAXIMISE_REVENUE`` sizing, and the FX loop search); a zero balance skips the
-scan with ``NO_EDGE`` and the reason ``simulated paper balance $0.00 — cannot
+Each cycle looks for the most profitable loan up to that balance (and
+``MAX_LOAN_USD``). With ``MAXIMISE_REVENUE=0`` the live engine would borrow
+``REAL_LOAN_USD`` instead, so the same route is also executed at that amount and
+``mainnet_pnl_usd`` is its result (``live_loan_usd`` says so). A price gap is
+booked once (``ALREADY_BOOKED`` afterwards) until a scan finds no edge, and a
+trade whose gas has no live price is not booked (``GAS_UNAVAILABLE``). A zero
+balance skips the scan with ``NO_EDGE`` and the reason ``simulated paper balance $0.00 — cannot
 fund a trade``. Every cycle result carries the current snapshot as
 ``paper_account`` when the account opened.
 

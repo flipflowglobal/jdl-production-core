@@ -367,9 +367,13 @@ Dry-run trades are sized against a persistent **simulated paper account**
 (`paper_account.py`): one simulated USD balance per chain on Arbitrum One
 (42161), initialized at `PAPER_BALANCE_USD` (default **100,000 USD**, stored in
 `paper_accounts` / `paper_trades` in the engine SQLite ledger; `simulated`,
-`paper`, `realized: false`, `broadcast: false`). Scan notional is capped by the
-current balance (`REAL_LOAN_USD` or `MAXIMISE_REVENUE` sizing, and FX loops); a
-zero balance skips the scan with `NO_EDGE` and the reason `simulated paper
+`paper`, `realized: false`, `broadcast: false`). Each cycle looks for the most
+profitable loan up to the current balance and `MAX_LOAN_USD`. With
+`MAXIMISE_REVENUE=0` the live engine borrows `REAL_LOAN_USD`, so the same route is
+also simulated at that amount and `mainnet_pnl_usd` is its result
+(`live_loan_usd`). A price gap is booked once (`ALREADY_BOOKED` afterwards) until
+a scan finds no edge, and a trade whose gas has no live price is not booked
+(`GAS_UNAVAILABLE`). A zero balance skips the scan with `NO_EDGE` and the reason `simulated paper
 balance $0.00 — cannot fund a trade`. Before a base `WOULD_EXECUTE` trade is
 booked, `paper_decision.py` applies risk-adjusted decision mathematics to the
 real quote and EV-gate verdict: the EV gate, exact regularized-incomplete-beta

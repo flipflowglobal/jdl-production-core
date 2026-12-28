@@ -84,7 +84,7 @@ def _http_rpc(endpoint: str, method: str, params: list) -> Any:
     if not isinstance(reply, dict) or reply.get("result") is None:
         error = reply.get("error") if isinstance(reply, dict) else reply
         message = error.get("message") if isinstance(error, dict) else error
-        raise SimulationError(f"{method}: {str(message)[:160]}")
+        raise SimulationError(f"{method}: {_printable(str(message))}")
     return reply["result"]
 
 
@@ -108,6 +108,12 @@ def _selectors() -> Dict[str, str]:
     return {keccak(text=n)[:4].hex(): n.split("(")[0] for n in names}
 
 
+def _printable(text: str) -> str:
+    """One bounded line without control characters. Revert text is chosen by the
+    contract that reverted, and it is shown on the operator's terminal."""
+    return "".join(c if c.isprintable() else " " for c in text[:160]).strip()
+
+
 def decode_revert(call: Dict[str, Any]) -> str:
     """Why a simulated call reverted, in words where the error is known."""
     error = call.get("error") if isinstance(call.get("error"), dict) else {}
@@ -117,14 +123,14 @@ def decode_revert(call: Dict[str, Any]) -> str:
         try:
             body = bytes.fromhex(raw[8:])
             size = int.from_bytes(body[32:64], "big")
-            return body[64:64 + size].decode("utf-8", "replace")
+            return _printable(body[64:64 + size].decode("utf-8", "replace"))
         except ValueError:
             pass
     name = _selectors().get(raw[:8])
     if name in ("SlippageExceeded", "InsufficientProfit") and len(raw) >= 136:
         got, need = int(raw[8:72], 16), int(raw[72:136], 16)
         return f"{name}(got {got}, needed {need})"
-    return name or str(error.get("message") or "execution reverted") + (f" [{raw[:8]}]" if raw else "")
+    return name or _printable(str(error.get("message") or "execution reverted")) + (f" [{raw[:8]}]" if raw else "")
 
 
 def _revert_amounts(call: Dict[str, Any], error_name: str) -> Optional[List[int]]:

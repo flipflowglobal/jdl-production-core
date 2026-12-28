@@ -343,6 +343,39 @@ def test_crash_while_booking():
                               "it is recorded once", str(n))
 
 
+def test_settled_without_a_feed_price():
+    """A late trade is booked at once, its gas priced from its own block."""
+    slot0 = int((3000 / 1e12) ** 0.5 * 2 ** 96).to_bytes(32, "big")
+    def gas_booked():
+        return engine.db_query("SELECT profit_usd, gas_cost_usd, realized FROM executions")
+    for pruned in (False, True):
+        asked = []
+        def price(w3, tx, block="latest"):
+            if tx["data"] != "0x3850c7bd":
+                return b"\x01" * 32
+            asked.append(block)
+            if pruned and block != "latest":
+                raise ValueError("missing trie node")
+            return slot0
+        with _world(_eth_call=price) as chain:
+            risk, chain.mode = _governor(), "vanished"
+            tx = engine.NexusExecutor().send(_opp())
+            chain.mine(tx)
+            chain.receipts[tx]["blockNumber"] = 77
+            engine.settle_sent_trades(risk, [OWNER], 0.0, 0.0)
+            rows = gas_booked()
+            check(len(rows) == 1 and abs(rows[0][1] - 0.024) < 1e-6 and rows[0][2] == 1
+                  and asked == ([77, "latest"] if pruned else [77]),
+                  f"gas is the receipt's, {'at the newest price if the block is pruned' if pruned else 'at its block'}",
+                  f"{rows} {asked}")
+    with _world(_eth_call=lambda w3, tx, block="latest": b"") as chain:
+        risk, chain.mode = _governor(), "vanished"
+        chain.mine(engine.NexusExecutor().send(_opp()))
+        engine.settle_sent_trades(risk, [OWNER], 0.0, 0.0)
+        check(gas_booked() == [(3.0, 0.0, 0)] and _status() == ["mined"],
+              "with no price anywhere it is booked but not called realized", str(gas_booked()))
+
+
 def test_dropped():
     with _world() as chain:
         risk, chain.mode = _governor(), "vanished"

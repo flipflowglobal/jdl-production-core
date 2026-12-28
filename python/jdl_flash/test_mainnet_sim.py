@@ -224,6 +224,60 @@ def _cycle(execution, *, gate=True, edge=True):
     return result
 
 
+def test_revert_text_is_safe_to_print():
+    text = b"SPL\nnext \x1b[2J" + b"x" * 500
+    body = _word(32) + _word(len(text)) + text.hex()
+    got = ms.decode_revert({"error": {"data": "0x08c379a0" + body}})
+    check(got.startswith("SPL next") and got.isprintable() and len(got) <= 160,
+          "a contract's revert text cannot control the terminal", repr(got))
+    got = ms.decode_revert({"error": {"message": "bad\x1b]0;t\x07"}})
+    check(got.isprintable(), "nor can the node's error message", repr(got))
+
+
+def test_live_loan_size():
+    loop = engine.Opportunity(
+        type="FX_CYCLE", asset=engine.USDC_NATIVE, token_inter=engine.WETH_ARB_T, loan_usd=20_000.0,
+        profit_usd=9.0, buy_fee=500, sell_fee=500, dex_type=0, source="FX_QUOTER", route="loop",
+        path=(engine.USDC_NATIVE, engine.WETH_ARB_T, engine.USDC_NATIVE), fees=(500, 500),
+        amount_base=20_000_000_000, premium_base=10_000_000)
+    sized = engine.FlashDaemon._live_sized
+    with _engine(REAL_LOAN_USD=10_000.0, MAXIMISE_REVENUE=False):
+        check(sized(_opp()).loan_usd == 10_000.0 and sized(_opp(10_000.0)) is None,
+              "live borrows REAL_LOAN_USD whatever size the paper trade found")
+        cut = sized(loop)
+        check((cut.loan_usd, cut.amount_base, cut.premium_base) == (10_000.0, 10_000_000_000, 5_000_000),
+              "a currency loop is cut to REAL_LOAN_USD", str(cut))
+        loop.amount_base, loop.loan_usd = 4_000_000_000, 4_000.0
+        check(sized(loop) is None, "and not raised to it")
+    with _engine(REAL_LOAN_USD=10_000.0, MAXIMISE_REVENUE=True):
+        check(sized(_opp()) is None, "with MAXIMISE_REVENUE live searches for the size too")
+
+    paper = _run(_Rpc(_settled(4_000_000), _settled(4_000_000)))
+    live = dict(_run(_Rpc(_settled(1_000_000), _settled(1_000_000))), loan_usd=10_000.0)
+    def pnl(execution, p_fill=0.5):
+        result = _cycle(paper)
+        result["gate"]["p_fill"], result["live_execution"] = p_fill, execution
+        result["paper_trade"] = engine._paper_trade_result(result)
+        return result
+    got = pnl(live)
+    check(got["paper_trade"]["net_usd"] == paper["net_usd"]
+          and got["paper_trade"]["mainnet_pnl_usd"] == live["net_usd"]
+          and got["paper_trade"]["live_loan_usd"] == 10_000.0
+          and "at the live loan of $10,000.00" in engine._paper_trade_line(got["paper_trade"])
+          and dryrun_tui.outcome_from_result(got)["live_value_usd"] == live["net_usd"],
+          "live P&L is the result at the live amount, beside the paper net", str(got["paper_trade"]))
+    with _engine(MAX_LOAN_USD=5_000.0):
+        check(pnl(live)["paper_trade"]["mainnet_pnl_usd"] == 0.0,
+              "a live loan above MAX_LOAN_USD earns nothing: the risk gate blocks it")
+    check(pnl(dict(live, live_tx_succeeds=False))["paper_trade"]["mainnet_pnl_usd"] == 0.0
+          and pnl(live, p_fill=0.001)["paper_trade"]["mainnet_pnl_usd"] == 0.0,
+          "and $0 where live would not have sent it")
+    check(pnl(dict(ms.unavailable("down"), loan_usd=10_000.0))["paper_trade"]["mainnet_pnl_usd"] is None,
+          "and unknown if that amount could not be executed")
+    detail = dryrun_tui.render_outcome_detail(dryrun_tui.outcome_from_result(got))
+    check("gas_price_gwei=0.02" in detail, "the detail line shows the gas price", detail)
+
+
 def test_paper_trade_values():
     settled = _run(_Rpc(_settled(4_000_000), _settled(4_000_000)))
     lost = _run(_Rpc(_revert("SlippageExceeded(uint256,uint256)", 999_000_000, 1_001_000_000),

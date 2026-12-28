@@ -251,9 +251,10 @@ Dry-run trades are sized against a **persistent simulated paper account**
 Arbitrum One (42161), initialized at `PAPER_BALANCE_USD` (default **100,000 USD**;
 `PAPER_STARTING_BALANCE_USD` is accepted as an alias) and stored in the engine
 SQLite ledger (`paper_accounts` / `paper_trades`). It is paper capital — never a
-wallet balance, never broadcast, never realized revenue. The cycle's scan
-notional is capped at the current balance (`REAL_LOAN_USD` or `MAXIMISE_REVENUE`
-sizing, and the FX loop search); a zero balance skips scanning with `NO_EDGE` and
+wallet balance, never broadcast, never realized revenue. Each cycle looks
+for the most profitable loan up to the current balance and `MAX_LOAN_USD`; with
+`MAXIMISE_REVENUE=0`, `mainnet_pnl_usd` is the same route simulated at the
+`REAL_LOAN_USD` the live engine would borrow. A zero balance skips scanning with `NO_EDGE` and
 the reason `simulated paper balance $0.00 — cannot fund a trade`.
 
 Before a base `WOULD_EXECUTE` paper trade is booked, `paper_decision.py` applies
@@ -279,7 +280,9 @@ in each cycle's `paper_account` snapshot. A denied trade becomes `RISK_DENIED`,
 reason (`INVALID_INPUT`, `INSUFFICIENT_BALANCE`, `NEGATIVE_NET`,
 `GATE_DENIED`, `GATE_UNAVAILABLE`, `LOW_EDGE_CONFIDENCE`,
 `NEGATIVE_EXPECTED_VALUE`, `NEGATIVE_CERTAINTY_EQUIVALENT`, `KELLY_ZERO`,
-`RISK_BUDGET_EXCEEDED`, `RUIN_LIMIT`, `NEGATIVE_GROWTH`, `TAIL_RISK`, or
+`RISK_BUDGET_EXCEEDED`, `RUIN_LIMIT`, `NEGATIVE_GROWTH`, `TAIL_RISK`,
+`GAS_UNAVAILABLE` if the gas has no live price, `ALREADY_BOOKED` until a price
+gap already traded has closed, or
 `ACCOUNT_ERROR` if the SQLite booking failed and rolled back).
 
 For an interactive session, open the Dry-Run Cycle Dashboard from the engine

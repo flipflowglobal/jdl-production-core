@@ -339,10 +339,16 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
     elif has_edge and gate_allowed is True:
         live_action = EXECUTE
         live_value = net
+        live_loan = _finite_opt(paper.get("live_loan_usd")) if paper is not None else None
         if p_fill is not None:
             live_note = f"EV gate allowed (p_fill >= {p_fill:.4g})"
         else:
             live_note = "EV gate allowed"
+        if live_loan is not None:       # live would borrow another amount than the paper trade
+            measured = _finite_opt(paper.get("mainnet_pnl_usd"))
+            live_value = measured if measured is not None else 0.0
+            live_note = (f"live loan ${live_loan:,.0f}"
+                         f"{'' if measured is not None else ' not measured'} · {live_note}")
     elif has_edge:
         live_action = SKIP
         live_value = 0.0
@@ -746,9 +752,13 @@ def render_outcome_detail(outcome: Dict[str, Any]) -> str:
     ex = outcome.get("execution") if isinstance(outcome.get("execution"), dict) else None
     if ex:
         bits = []
-        for k in ("status","block","gas_used","gas_price_gwei","reason","shortfall_usd"):
-            if ex.get(k) is not None:
-                bits.append(f"{k}={ex.get(k)}")
+        gas_price_wei = _finite_opt(ex.get("gas_price_wei"))
+        for k in ("status", "block", "gas_used", "gas_price_gwei", "reason", "shortfall_usd"):
+            value = ex.get(k)
+            if k == "gas_price_gwei" and gas_price_wei is not None:
+                value = f"{gas_price_wei / 1e9:g}"
+            if value is not None and value != "":
+                bits.append(f"{k}={value}")
         if bits:
             parts.append("sim=" + ",".join(bits))
     if outcome.get("tx_hash"):
