@@ -126,17 +126,21 @@ def send_and_wait(w3, account, tx: dict, timeout: int = 300, say: Callable[[str]
     may still be pending — never resend before checking the hash), or a revert."""
     from jdl_flash import flash_loan_engine as e
 
+    from jdl_flash import sent_trades
+
     signed = account.sign_transaction(tx)
-    try:
-        sent = e._send_raw(w3, e._raw_tx(signed))
-    except Exception as ex:
-        raise BroadcastError(f"the node rejected the transaction: {ex}") from ex
-    tx_hash = sent.hex() if hasattr(sent, "hex") else str(sent)
-    if not tx_hash.startswith("0x"):
-        tx_hash = "0x" + tx_hash
+    tx_hash, state, error = sent_trades.broadcast(w3, e._raw_tx(signed), e._send_raw)
+    if state == sent_trades.REFUSED:
+        raise BroadcastError(f"the node rejected the transaction: {error}") from error
+    if state == sent_trades.DOUBTFUL:
+        raise BroadcastError(
+            f"the node refused the transaction ({error}), possibly because it already has it — "
+            f"check {tx_link(tx['chainId'], tx_hash)} before re-running.", tx_hash, pending=True) from error
     say(f"    tx {tx_link(tx['chainId'], tx_hash)}")
+    if state == sent_trades.UNKNOWN:
+        say(f"    no clear answer from the node ({error}) — it may have been sent, waiting for it")
     try:
-        receipt = e._wait_receipt(w3, sent, timeout=timeout)
+        receipt = e._wait_receipt(w3, tx_hash, timeout=timeout)
     except Exception as ex:
         raise BroadcastError(
             f"not confirmed within {timeout}s ({type(ex).__name__}). It may still be pending — "

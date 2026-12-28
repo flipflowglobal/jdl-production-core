@@ -178,7 +178,7 @@ def menu_main(fp: FlashPro) -> None:
     print("[7] Triangular Scanner 3-hop arbitrage cycle enumeration")
     print("[8] Bot Swarm         Parallel multi-worker bot orchestration")
     print("[9] System Info       Display module versions and status")
-    print("[10] Dry-Run Cycle Dashboard  Real-data dry cycles, win/loss value, EV gate & ledger")
+    print("[10] Dry-Run Cycle Dashboard  Live Arbitrum One mainnet paper trades, simulated outcome, EV gate & ledger")
     print("[0] Exit")
     print()
 
@@ -544,9 +544,11 @@ def menu_swarm(fp: FlashPro) -> None:
 def menu_dryrun(fp: FlashPro) -> None:
     """Dry-run cycle dashboard & training page (shared with the engine TUI).
 
-    Runs the real ``dryrun.run_cycles`` path with execution forced off, so
-    nothing is broadcast; each cycle's real quote is valued for what it would
-    have been worth if filled and what the live floor + EV gate would do with
+    Runs the real ``dryrun.run_cycles`` path with execution forced off and a
+    contract-free Arbitrum One mainnet paper market, so nothing is broadcast
+    and no deployed contract/receiver is needed; each cycle's real quote is
+    valued for what the trade would have returned if executed on mainnet
+    (after Aave premium + live gas) and what the floor + EV gate would do with
     it, and the learning-ledger delta is shown. The page owns its prompts and
     waits; it returns here when the operator presses [0].
     """

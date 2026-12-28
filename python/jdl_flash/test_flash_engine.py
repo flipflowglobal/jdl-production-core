@@ -250,6 +250,74 @@ def _edge():
         dex_type=0, source='UNI_V3_QUOTER')
 
 
+class _PaperFeed(_Feed):
+    """Offline feed for dry-run paper cycles with a fixed $0.03 gas estimate."""
+    chain_id = 42161
+
+    def __init__(self) -> None:
+        self.eth_calls = 0
+
+    def eth_price(self) -> float:
+        self.eth_calls += 1
+        return 2400.0
+
+    def gas_gwei(self) -> float:
+        return 0.05
+
+    def gas_usd(self, gas_units=500_000) -> float:
+        return 0.03
+
+
+def _paper_edge(route: str = 'uniswap-500 -> uniswap-3000'):
+    """Clearing cross-pool edge with real-shaped quote values ($4.50 profit)."""
+    return _engine.Opportunity(
+        type='CROSS_POOL_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
+        loan_usd=1000.0, profit_usd=4.5, buy_fee=0, sell_fee=0, dex_type=3,
+        source='POOL_QUOTERS', buy_pool='0x' + '11' * 20,
+        sell_pool='0x' + '22' * 20, route=route)
+
+
+def _paper_trade_dict(*, status: str = 'WOULD_EXECUTE',
+                      route: str = 'uniswap-500 -> uniswap-3000',
+                      loan: float = 1000.0, profit: float = 4.5,
+                      gas: float = 0.03, net: float = 4.47):
+    return {
+        'status': status, 'would_execute': status == 'WOULD_EXECUTE',
+        'route': route, 'loan_usd': loan, 'profit_usd': profit,
+        'gas_usd': gas, 'net_usd': net, 'value_basis': 'QUOTE_ESTIMATE',
+        'mainnet_pnl_usd': None if status == 'WOULD_EXECUTE' else 0.0,
+        'simulated': True, 'paper': True, 'broadcast': False, 'realized': False,
+    }
+
+
+def _paper_db(name: str) -> Path:
+    path = _SUITE_DB.root / name
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        stale = Path(str(path) + suffix)
+        if stale.exists():
+            stale.unlink()
+    return path
+
+
+def _sqlite_rows(path: Path, sql: str, params: tuple = ()) -> list:
+    import sqlite3
+    con = sqlite3.connect(str(path))
+    try:
+        return con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+
+
+def _sqlite_tables(path: Path) -> set:
+    import sqlite3
+    con = sqlite3.connect(str(path))
+    try:
+        return {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        con.close()
+
+
 async def test_live_cycle_records_real_route():
     """A confirmed trade is ledgered with the route it was actually sent by.
 
@@ -520,6 +588,665 @@ async def test_sepolia_scanning_is_explicit():
         check('and no connection makes it not ready', not mainnet.ready())
     finally:
         _engine.CHAIN_ID = saved_chain
+
+
+def test_paper_market_scanner():
+    """Mainnet paper market: chain pinning, Aave premium and USDC-out valuation."""
+    section('Mainnet Paper Market Scanner')
+    from jdl_flash import venues
+    saved = {k: getattr(_engine, k) for k in
+             ('CHAIN_ID', 'LIVE_EXEC', 'MIN_PROFIT_USD', 'get_w3')}
+    try:
+        init_db()
+        _engine.CHAIN_ID = 42161
+        _engine.LIVE_EXEC = False
+        _engine.MIN_PROFIT_USD = 0.5
+
+        def forbid_w3(*args, **kwargs):
+            raise AssertionError('PriceFeed(w3=None) must not call get_w3()')
+
+        _engine.get_w3 = forbid_w3
+        feed = _engine.PriceFeed(w3=None, chain_id=42161)
+        check('PriceFeed(w3=None) is an offline 42161 feed without get_w3()',
+              feed._w3 is None and feed.chain_id == 42161 and feed.online is False
+              and feed.eth_price() == 0.0 and feed.gas_gwei() == 0.0
+              and feed.gas_usd() == 0.0)
+
+        by_name = {v.name: v for v in venues.VENUES}
+        pools = [venues.Pool(by_name['uniswap'], 500, '0x' + 'a1' * 20),
+                 venues.Pool(by_name['uniswap'], 3000, '0x' + 'b2' * 20)]
+        rqs = _engine.RealQuoteScanner(feed, pools=pools, contract='')
+        rqs.quoter = types.SimpleNamespace(ready=lambda: True, _w3=None)
+        check('scanner pins chain 42161 from the feed, contract-free and ready',
+              rqs.chain_id == 42161 and rqs._contract == '' and rqs.ready())
+        check('paper_market_ready accepts the contract-free mainnet scanner',
+              _engine.paper_market_ready(rqs) is True)
+
+        sep_feed = _engine.PriceFeed(w3=None, chain_id=SEPOLIA_CHAIN_ID)
+        sep = _engine.RealQuoteScanner(sep_feed, pools=pools, contract='')
+        sep.quoter = types.SimpleNamespace(ready=lambda: True, _w3=None)
+        check('scanner ready() and paper_market_ready reject Sepolia',
+              sep.chain_id == SEPOLIA_CHAIN_ID and not sep.ready()
+              and _engine.paper_market_ready(sep) is False)
+        bound = _engine.RealQuoteScanner(feed, pools=pools, contract='0x' + 'c3' * 20)
+        bound.quoter = types.SimpleNamespace(ready=lambda: True, _w3=None)
+        check('paper_market_ready rejects a scanner bound to a receiver contract',
+              _engine.paper_market_ready(bound) is False
+              and bound._contract == '0x' + 'c3' * 20)
+
+        # USDC -> WETH at 1:1000 then WETH -> USDC at 1000.0025: $1000 loan
+        # returns 1002.5 USDC, pays the 0.05% Aave premium ($0.50) and nets $2.
+        def flat_market(pool, token_in, token_out, amount_in):
+            if token_in == USDC_NATIVE:
+                return max(1, int(amount_in // 1000))
+            return int(amount_in * 1000 + 2_500_000)
+
+        rqs.quote_pool = flat_market
+        opp = rqs.scan(1000.0)
+        q = rqs.last_quote
+        check('scan returns the clearing Opportunity with both pool labels',
+              isinstance(opp, _engine.Opportunity)
+              and opp.route_label == 'uniswap-3000 -> uniswap-500'
+              and abs(opp.profit_usd - 2.0) < 1e-12, str(opp))
+        check('last_quote carries the Aave premium, USDC out and paper flags',
+              isinstance(q, dict)
+              and abs(q['aave_premium_usd'] - 0.5) < 1e-12
+              and abs(q['usdc_out_usd'] - 1002.5) < 1e-12
+              and abs(q['profit_usd'] - 2.0) < 1e-12
+              and q['gas_usd'] == 0.0 and abs(q['net_usd'] - 2.0) < 1e-12
+              and q['chain_id'] == 42161 and q['clears_min_profit'] is True
+              and q['dry_run'] is True and q['live_exec'] is False, str(q))
+
+        _engine.MIN_PROFIT_USD = 5.0
+        below = rqs.scan(1000.0)
+        q2 = rqs.last_quote
+        check('sub-floor quote returns no Opportunity but records the paper quote',
+              below is None and isinstance(q2, dict)
+              and q2['clears_min_profit'] is False
+              and abs(q2['profit_usd'] - 2.0) < 1e-12
+              and abs(q2['aave_premium_usd'] - 0.5) < 1e-12
+              and abs(q2['usdc_out_usd'] - 1002.5) < 1e-12, str(q2))
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+
+
+async def test_paper_engine_cycle_books_decision_and_account():
+    """Dry-run engine cycle: opens the simulated account, runs the risk
+    decision on a real clearing edge, books the approved trade, and persists
+    the balance across daemons/runs with dry-run guarantees intact."""
+    import json
+    from jdl_flash.quant_decision import conservative_p_fill
+    section('Dry-Run Engine Cycle: paper account, risk decision and booking')
+    db = _paper_db('paper_engine_cycle.db')
+    saved = {k: getattr(_engine, k) for k in (
+        'DB_PATH', 'LIVE_EXEC', 'WEB3_OK', 'CONTRACT', 'GELATO_ENABLED',
+        'MAXIMISE_REVENUE', 'MIN_PROFIT_USD', 'REAL_LOAN_USD',
+        'MAX_LOAN_USD', 'PAPER_STARTING_BALANCE_USD')}
+    try:
+        _engine.DB_PATH = db
+        _engine.LIVE_EXEC = True
+        _engine.WEB3_OK = False
+        _engine.CONTRACT = ''
+        _engine.GELATO_ENABLED = False
+        _engine.MAXIMISE_REVENUE = False
+        _engine.MIN_PROFIT_USD = 0.5
+        _engine.REAL_LOAN_USD = 1000.0
+        _engine.MAX_LOAN_USD = 500000.0
+        _engine.PAPER_STARTING_BALANCE_USD = 100000.0
+
+        scans = []
+        edge = _paper_edge()
+        rqs = types.SimpleNamespace(
+            chain_id=42161, ready=lambda: True,
+            scan=lambda loan: scans.append(('scan', loan)) or edge,
+            scan_sized=lambda hi: scans.append(('scan_sized', hi)) or edge,
+            last_quote=None, force_dry_run=False)
+        d = FlashDaemon()
+        d.feed = _PaperFeed()
+        d.risk = _Risk()
+        d.fx = None
+        d.cadence = None
+        d.rqs = rqs
+        result = await d.cycle_run(verbose=False, dry_run=True)
+        check('dry-run cycle finds the edge and reports DRY',
+              result['mode'] == 'DRY' and isinstance(result['edge'], dict)
+              and result['tx_hash'] is None, str(result)[:300])
+        check('scan notional uses REAL_LOAN_USD within the paper balance',
+              scans == [('scan', 1000.0)], str(scans))
+        check('LIVE_EXEC and scanner force_dry_run are restored',
+              _engine.LIVE_EXEC is True and rqs.force_dry_run is False
+              and d.risk.events == [] and result['execution'] is None,
+              f'live={_engine.LIVE_EXEC} force={rqs.force_dry_run} '
+              f'risk={d.risk.events}')
+
+        pt = result['paper_trade']
+        check('paper trade stays simulated WOULD_EXECUTE from the quote',
+              isinstance(pt, dict) and pt['status'] == 'WOULD_EXECUTE'
+              and pt['would_execute'] is True and pt['exact'] is False
+              and pt['value_basis'] == 'QUOTE_ESTIMATE'
+              and pt['mainnet_pnl_usd'] is None
+              and abs(pt['net_usd'] - 4.47) < 1e-12
+              and pt['simulated'] is True and pt['paper'] is True
+              and pt['broadcast'] is False and pt['realized'] is False
+              and pt['requires_contract'] is False, str(pt)[:300])
+
+        dec = result['decision']
+        p = conservative_p_fill(0, 0)
+        ev = p * 4.47 - (1.0 - p) * 0.03
+        check('risk decision approves the edge with exact posterior/EV math',
+              isinstance(dec, dict) and dec['approved'] is True
+              and dec['code'] == 'APPROVED'
+              and dec['route'] == 'uniswap-500 -> uniswap-3000'
+              and abs(dec['p_fill_lower'] - p) < 1e-12
+              and abs(dec['expected_value_usd'] - ev) < 1e-12
+              and dec['tail_basis'] == 'worst_case_gas'
+              and dec['simulated'] is True and dec['realized'] is False
+              and dec['broadcast'] is False,
+              str(dec)[:300] if isinstance(dec, dict) else str(dec))
+
+        acct = result['paper_account']
+        check('approved trade books +4.47 onto the 100,000 paper account',
+              isinstance(acct, dict) and acct['chain_id'] == 42161
+              and abs(acct['starting_balance_usd'] - 100000.0) < 1e-9
+              and abs(acct['balance_usd'] - 100004.47) < 1e-9
+              and abs(acct['simulated_pnl_usd'] - 4.47) < 1e-9
+              and acct['trades'] == 1 and acct['wins'] == 1
+              and acct['losses'] == 0 and acct['simulated'] is True
+              and acct['paper'] is True and acct['realized'] is False
+              and acct['broadcast'] is False,
+              str(acct)[:300] if isinstance(acct, dict) else str(acct))
+
+        tables = _sqlite_tables(db)
+        acct_rows = _sqlite_rows(
+            db, 'SELECT chain_id, starting_balance_usd, balance_usd, trades, '
+                'wins, losses FROM paper_accounts')
+        trade_rows = _sqlite_rows(
+            db, 'SELECT route, loan_usd, profit_usd, gas_usd, net_usd, basis, '
+                'decision_code, balance_before_usd, balance_after_usd, '
+                'simulated, realized, broadcast FROM paper_trades')
+        check('paper_accounts row persists the booked balance',
+              len(acct_rows) == 1 and acct_rows[0][0] == 42161
+              and abs(acct_rows[0][1] - 100000.0) < 1e-9
+              and abs(acct_rows[0][2] - 100004.47) < 1e-9
+              and acct_rows[0][3:] == (1, 1, 0), str(acct_rows))
+        check('paper_trades row records the trade, balances and flags',
+              len(trade_rows) == 1
+              and trade_rows[0][0] == 'uniswap-500 -> uniswap-3000'
+              and abs(trade_rows[0][1] - 1000.0) < 1e-9
+              and abs(trade_rows[0][2] - 4.5) < 1e-9
+              and abs(trade_rows[0][3] - 0.03) < 1e-12
+              and abs(trade_rows[0][4] - 4.47) < 1e-9
+              and trade_rows[0][5] == 'QUOTE_ESTIMATE'
+              and trade_rows[0][6] == 'APPROVED'
+              and abs(trade_rows[0][7] - 100000.0) < 1e-9
+              and abs(trade_rows[0][8] - 100004.47) < 1e-9
+              and trade_rows[0][9:] == (1, 0, 0), str(trade_rows))
+        payload_raw = _sqlite_rows(db, 'SELECT decision_json FROM paper_trades')
+        payload = json.loads(payload_raw[0][0]) if payload_raw else {}
+        json.dumps(payload, allow_nan=False)
+        check('stored decision payload is strict JSON with the approved verdict',
+              payload.get('approved') is True and payload.get('code') == 'APPROVED'
+              and payload.get('route') == 'uniswap-500 -> uniswap-3000'
+              and payload.get('simulated') is True
+              and payload.get('broadcast') is False, str(payload)[:200])
+        check('no execution or risk outcome row was written',
+              ('executions' not in tables
+               or _sqlite_rows(db, 'SELECT COUNT(*) FROM executions')[0][0] == 0)
+              and ('risk_events' not in tables
+                   or _sqlite_rows(db, 'SELECT COUNT(*) FROM risk_events')[0][0] == 0),
+              str(tables))
+
+        # Second run: a new daemon against the same ledger continues the balance.
+        d2 = FlashDaemon()
+        d2.feed = _PaperFeed()
+        d2.risk = _Risk()
+        d2.fx = None
+        d2.cadence = None
+        d2.rqs = types.SimpleNamespace(
+            chain_id=42161, ready=lambda: True, scan=lambda loan: edge,
+            scan_sized=lambda hi: edge, last_quote=None, force_dry_run=False)
+        result2 = await d2.cycle_run(verbose=False, dry_run=True)
+        acct2 = result2['paper_account']
+        check('second daemon books onto the persisted 100,008.94 balance',
+              isinstance(acct2, dict)
+              and abs(acct2['balance_usd'] - 100008.94) < 1e-9
+              and acct2['trades'] == 2 and acct2['wins'] == 2
+              and abs(acct2['simulated_pnl_usd'] - 8.94) < 1e-9
+              and result2['decision']['code'] == 'APPROVED',
+              str(acct2)[:300] if isinstance(acct2, dict) else str(acct2))
+        ledger = _sqlite_rows(
+            db, 'SELECT balance_before_usd, balance_after_usd '
+                'FROM paper_trades ORDER BY id')
+        check('trade ledger chains balance before/after across daemons',
+              len(ledger) == 2
+              and abs(ledger[0][0] - 100000.0) < 1e-9
+              and abs(ledger[1][0] - 100004.47) < 1e-9
+              and abs(ledger[1][1] - 100008.94) < 1e-9, str(ledger))
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+
+
+async def test_paper_engine_account_failures_and_caps():
+    """Account-open failure, zero balance, and balance-capped scanning in the
+    real dry-run cycle path."""
+    import sqlite3
+    from jdl_flash import paper_account as _pa
+    section('Dry-Run Engine: account failure, zero balance and notional caps')
+    db_err = _paper_db('paper_engine_account_error.db')
+    db_zero = _paper_db('paper_engine_zero_balance.db')
+    db_cap = _paper_db('paper_engine_balance_cap.db')
+    db_cap_max = _paper_db('paper_engine_balance_cap_max.db')
+    saved = {k: getattr(_engine, k) for k in (
+        'DB_PATH', 'LIVE_EXEC', 'WEB3_OK', 'CONTRACT', 'GELATO_ENABLED',
+        'MAXIMISE_REVENUE', 'MIN_PROFIT_USD', 'REAL_LOAN_USD',
+        'MAX_LOAN_USD', 'PAPER_STARTING_BALANCE_USD')}
+    try:
+        _engine.LIVE_EXEC = True
+        _engine.WEB3_OK = False
+        _engine.CONTRACT = ''
+        _engine.GELATO_ENABLED = False
+        _engine.MIN_PROFIT_USD = 0.5
+        _engine.REAL_LOAN_USD = 1000.0
+        _engine.MAX_LOAN_USD = 500000.0
+
+        # 1. Account-open failure returns ERROR and never touches the market.
+        _engine.DB_PATH = db_err
+        _engine.PAPER_STARTING_BALANCE_USD = 100000.0
+        calls = []
+        feed = _PaperFeed()
+        rqs = types.SimpleNamespace(
+            chain_id=42161, ready=lambda: True,
+            scan=lambda loan: calls.append(('scan', loan)),
+            scan_sized=lambda hi: calls.append(('scan_sized', hi)),
+            last_quote=None, force_dry_run=False)
+        d = FlashDaemon()
+        d.feed = feed
+        d.risk = _Risk()
+        d.fx = None
+        d.cadence = None
+        d.rqs = rqs
+        original_get = _pa.get_account
+
+        def broken_get_account(*args, **kwargs):
+            raise sqlite3.OperationalError('disk I/O error')
+
+        _pa.get_account = broken_get_account
+        try:
+            err = await d.cycle_run(verbose=False, dry_run=True)
+        finally:
+            _pa.get_account = original_get
+        check('account-open failure returns ERROR with its reason',
+              err['mode'] == 'ERROR'
+              and 'paper account unavailable: OperationalError: disk I/O error'
+                  in err['reason'] and d.errors == 1,
+              f"{err['mode']} {err['reason']!r} errors={d.errors}")
+        check('account failure stops before any market read or scan',
+              calls == [] and feed.eth_calls == 0
+              and err['paper_trade'] is None and err['decision'] is None
+              and err['paper_account'] is None,
+              f'calls={calls} eth_calls={feed.eth_calls}')
+        check('flags restored after account failure',
+              _engine.LIVE_EXEC is True and rqs.force_dry_run is False)
+
+        # 2. Zero balance skips scanning and reports why.
+        _engine.DB_PATH = db_zero
+        _engine.PAPER_STARTING_BALANCE_USD = 0.0
+        calls_zero = []
+        rqs_zero = types.SimpleNamespace(
+            chain_id=42161, ready=lambda: True,
+            scan=lambda loan: calls_zero.append(('scan', loan)),
+            scan_sized=lambda hi: calls_zero.append(('scan_sized', hi)),
+            last_quote=None, force_dry_run=False)
+        d0 = FlashDaemon()
+        d0.feed = _PaperFeed()
+        d0.risk = _Risk()
+        d0.fx = None
+        d0.cadence = None
+        d0.rqs = rqs_zero
+        zero = await d0.cycle_run(verbose=False, dry_run=True)
+        check('zero balance skips scanning with the exact reason',
+              zero['mode'] == 'NO_EDGE'
+              and zero['reason'] == 'simulated paper balance $0.00 — cannot fund a trade'
+              and calls_zero == [] and zero['paper_trade'] is None
+              and zero['decision'] is None and d0.errors == 0,
+              f"{zero['mode']} {zero['reason']!r} calls={calls_zero}")
+        acct0 = zero['paper_account']
+        check('zero-balance account snapshot stays at zero',
+              isinstance(acct0, dict) and acct0['balance_usd'] == 0.0
+              and acct0['starting_balance_usd'] == 0.0
+              and acct0['trades'] == 0 and acct0['wins'] == 0
+              and acct0['losses'] == 0,
+              str(acct0)[:200] if isinstance(acct0, dict) else str(acct0))
+        check('zero-balance cycle persists the account and books no trade',
+              _sqlite_rows(db_zero, 'SELECT COUNT(*) FROM paper_accounts')[0][0] == 1
+              and _sqlite_rows(db_zero, 'SELECT COUNT(*) FROM paper_trades')[0][0] == 0
+              and _engine.LIVE_EXEC is True and rqs_zero.force_dry_run is False)
+
+        # 3. Fixed-size scan notional is capped by the paper balance.
+        _engine.DB_PATH = db_cap
+        _engine.PAPER_STARTING_BALANCE_USD = 500.0
+        _engine.MAXIMISE_REVENUE = False
+        calls_cap = []
+        rqs_cap = types.SimpleNamespace(
+            chain_id=42161, ready=lambda: True,
+            scan=lambda loan: calls_cap.append(('scan', loan)),
+            scan_sized=lambda hi: calls_cap.append(('scan_sized', hi)),
+            last_quote=None, force_dry_run=False)
+        dc = FlashDaemon()
+        dc.feed = _PaperFeed()
+        dc.risk = _Risk()
+        dc.fx = None
+        dc.cadence = None
+        dc.rqs = rqs_cap
+        cap_res = await dc.cycle_run(verbose=False, dry_run=True)
+        check('REAL_LOAN_USD scan is capped at the $500 paper balance',
+              cap_res['mode'] == 'NO_EDGE'
+              and calls_cap == [('scan', 500.0)]
+              and abs(cap_res['paper_account']['balance_usd'] - 500.0) < 1e-9
+              and cap_res['paper_account']['trades'] == 0,
+              f"calls={calls_cap} acct={cap_res['paper_account']}")
+
+        # 4. MAXIMISE_REVENUE sizing is also capped by the paper balance.
+        _engine.DB_PATH = db_cap_max
+        _engine.PAPER_STARTING_BALANCE_USD = 700.0
+        _engine.MAXIMISE_REVENUE = True
+        calls_max = []
+        rqs_max = types.SimpleNamespace(
+            chain_id=42161, ready=lambda: True,
+            scan=lambda loan: calls_max.append(('scan', loan)),
+            scan_sized=lambda hi: calls_max.append(('scan_sized', hi)),
+            last_quote=None, force_dry_run=False)
+        dm = FlashDaemon()
+        dm.feed = _PaperFeed()
+        dm.risk = _Risk()
+        dm.fx = None
+        dm.cadence = None
+        dm.rqs = rqs_max
+        max_res = await dm.cycle_run(verbose=False, dry_run=True)
+        check('MAXIMISE_REVENUE scan_sized is capped at the $700 paper balance',
+              max_res['mode'] == 'NO_EDGE'
+              and calls_max == [('scan_sized', 700.0)]
+              and abs(max_res['paper_account']['balance_usd'] - 700.0) < 1e-9,
+              f"calls={calls_max} acct={max_res['paper_account']}")
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+
+
+def test_fx_paper_notional_cap():
+    """Dry-run passes the simulated paper balance to cap currency-loop sizing."""
+    section('FX Paper Notional Cap (simulated balance sizing)')
+    saved = {k: getattr(_engine, k) for k in (
+        'REAL_LOAN_USD', 'MAX_LOAN_USD', 'MAXIMISE_REVENUE', 'MIN_PROFIT_USD',
+        'CONTRACT', 'LIVE_EXEC')}
+    try:
+        _engine.REAL_LOAN_USD = 1000.0
+        _engine.MAX_LOAN_USD = 500000.0
+        _engine.MAXIMISE_REVENUE = False
+        _engine.MIN_PROFIT_USD = 0.5
+        _engine.CONTRACT = ''
+        _engine.LIVE_EXEC = False
+        calls = []
+
+        class _Fx:
+            report = None
+
+            def scan(self, **kwargs):
+                calls.append(kwargs)
+                return types.SimpleNamespace(edge=None)
+
+        d = FlashDaemon.__new__(FlashDaemon)
+        d.feed = _PaperFeed()
+        d.rqs = types.SimpleNamespace(chain_id=42161, force_dry_run=True)
+        d.fx = _Fx()
+        check('paper balance $500 caps the FX scan max_loan at $500',
+              d._fx_opportunity(max_notional_usd=500.0) is None
+              and len(calls) == 1
+              and calls[0]['max_loan'] == 500_000_000
+              and calls[0]['min_loan'] == int(
+                  min(_engine.FX_MIN_LOAN_USD, 500.0) * 1e6)
+              and calls[0]['min_profit_usd'] == 0.5, str(calls))
+        calls.clear()
+        check('without a paper cap the FX scan uses REAL_LOAN_USD',
+              d._fx_opportunity(max_notional_usd=None) is None
+              and len(calls) == 1
+              and calls[0]['max_loan'] == 1_000_000_000, str(calls))
+        calls.clear()
+        _engine.MAXIMISE_REVENUE = True
+        check('MAXIMISE_REVENUE still caps the FX scan at the paper balance',
+              d._fx_opportunity(max_notional_usd=700.0) is None
+              and len(calls) == 1
+              and calls[0]['max_loan'] == 700_000_000, str(calls))
+        calls.clear()
+        check('MAXIMISE_REVENUE without a paper cap uses MAX_LOAN_USD',
+              d._fx_opportunity(max_notional_usd=None) is None
+              and len(calls) == 1
+              and calls[0]['max_loan'] == 500_000_000_000, str(calls))
+        calls.clear()
+        check('sub-micro-dollar or invalid caps skip the FX scan entirely',
+              d._fx_opportunity(max_notional_usd=1e-9) is None
+              and d._fx_opportunity(max_notional_usd=0.0) is None
+              and d._fx_opportunity(max_notional_usd=float('nan')) is None
+              and calls == [], str(calls))
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
+
+
+def test_paper_decision_helper_statuses_and_rollback():
+    """_apply_paper_decision: denial status mapping, account rollback, and
+    resilience to decision/history faults."""
+    import sqlite3
+    from jdl_flash import learning_loop as _ll
+    from jdl_flash import paper_account as _pa
+    from jdl_flash import paper_decision as _pd
+    section('Paper Decision Helper: denials, booking and account rollback')
+    saved = {k: getattr(_engine, k) for k in (
+        'DB_PATH', 'PAPER_STARTING_BALANCE_USD')}
+    try:
+        _engine.PAPER_STARTING_BALANCE_USD = 100000.0
+        db = _paper_db('paper_engine_decisions.db')
+        _engine.DB_PATH = db
+        _pa.get_account(db_path=db, chain_id=42161, starting_balance_usd=100000.0)
+        base_account = _pa.read_account(db_path=db).as_dict()
+
+        check('malformed or ERROR inputs produce no decision',
+              _engine._apply_paper_decision(None, {}) is None
+              and _engine._apply_paper_decision({}, None) is None
+              and _engine._apply_paper_decision(
+                  {'mode': 'ERROR'}, _paper_trade_dict()) is None)
+
+        quiet = _paper_trade_dict(status='BELOW_FLOOR')
+        qres = {'mode': 'NO_EDGE', 'paper_account': dict(base_account)}
+        check('non-WOULD_EXECUTE paper without an edge is left untouched',
+              _engine._apply_paper_decision(qres, quiet) is None
+              and 'decision' not in qres and quiet['status'] == 'BELOW_FLOOR')
+
+        missing = _paper_trade_dict()
+        mres = {'mode': 'DRY', 'paper_account': {'balance_usd': 'bad'}}
+        mdec = _engine._apply_paper_decision(mres, missing)
+        check('WOULD_EXECUTE without a finite balance is denied safely',
+              mdec is None and missing['status'] == 'RISK_DENIED'
+              and missing['would_execute'] is False
+              and missing['mainnet_pnl_usd'] == 0.0
+              and 'decision' not in mres, str(missing))
+
+        gate_denied = _paper_trade_dict()
+        gres = {'mode': 'DRY', 'paper_account': dict(base_account),
+                'edge': {'route': 'uniswap-500 -> uniswap-3000'},
+                'gate': {'allowed': False,
+                         'reason': 'expected value <= 0 [scope=prior]',
+                         'scope': 'prior'}}
+        gdec = _engine._apply_paper_decision(gres, gate_denied)
+        check('gate-denied edge maps WOULD_EXECUTE to GATE_DENIED without booking',
+              isinstance(gdec, dict) and gdec['approved'] is False
+              and gdec['code'] == 'GATE_DENIED'
+              and gate_denied['status'] == 'GATE_DENIED'
+              and gate_denied['would_execute'] is False
+              and gate_denied['mainnet_pnl_usd'] == 0.0
+              and gres['paper_account'] == base_account,
+              str(gdec)[:200] if isinstance(gdec, dict) else str(gdec))
+
+        base_gate_denied = _paper_trade_dict(status='GATE_DENIED')
+        bres = {'mode': 'DRY', 'paper_account': dict(base_account),
+                'edge': {'route': 'uniswap-500 -> uniswap-3000'},
+                'gate': {'allowed': False, 'reason': 'x', 'scope': 'prior'}}
+        bdec = _engine._apply_paper_decision(bres, base_gate_denied)
+        check('non-WOULD_EXECUTE paper with an edge records the decision only',
+              isinstance(bdec, dict) and bdec['code'] == 'GATE_DENIED'
+              and base_gate_denied['status'] == 'GATE_DENIED'
+              and bres['paper_account'] == base_account,
+              str(bdec)[:200] if isinstance(bdec, dict) else str(bdec))
+
+        poor = _paper_trade_dict()
+        pres = {'mode': 'DRY', 'paper_account': {
+                    'balance_usd': 500.0, 'starting_balance_usd': 500.0,
+                    'simulated_pnl_usd': 0.0, 'return_pct': 0.0,
+                    'trades': 0, 'wins': 0, 'losses': 0},
+                'edge': {'route': 'uniswap-500 -> uniswap-3000'},
+                'gate': {'allowed': True, 'scope': 'prior'}}
+        pdec = _engine._apply_paper_decision(pres, poor)
+        check('loan above the paper balance denies INSUFFICIENT_BALANCE',
+              isinstance(pdec, dict) and pdec['code'] == 'INSUFFICIENT_BALANCE'
+              and poor['status'] == 'INSUFFICIENT_BALANCE'
+              and poor['would_execute'] is False
+              and poor['mainnet_pnl_usd'] == 0.0
+              and pres['paper_account']['balance_usd'] == 500.0
+              and _pa.read_account(db_path=db).balance_usd == 100000.0,
+              str(pdec)[:200] if isinstance(pdec, dict) else str(pdec))
+
+        for i in range(8):
+            _ll.record_quote_observation(
+                route='tail-route', loan_usd=1000.0, profit_usd=-5000.0,
+                gas_usd=0.0, clears_min_profit=False, dry_run=True,
+                live_exec=False, chain_id=42161, ts=1000.0 + i,
+                retention_days=None, db_path=db)
+        tail_paper = _paper_trade_dict(route='tail-route')
+        tres = {'mode': 'DRY', 'paper_account': dict(base_account),
+                'edge': {'route': 'tail-route'},
+                'gate': {'allowed': True, 'scope': 'prior'}}
+        tdec = _engine._apply_paper_decision(tres, tail_paper)
+        check('historical-simulation tail veto denies without booking',
+              isinstance(tdec, dict) and tdec['code'] == 'TAIL_RISK'
+              and tdec['tail_basis'] == 'historical_net_quotes'
+              and abs(tdec['tail_cvar_usd'] - 5000.0) < 1e-9
+              and tail_paper['status'] == 'RISK_DENIED'
+              and tail_paper['would_execute'] is False
+              and tail_paper['mainnet_pnl_usd'] == 0.0
+              and tres['paper_account'] == base_account,
+              str(tdec)[:200] if isinstance(tdec, dict) else str(tdec))
+
+        booked = _paper_trade_dict(route='book-route')
+        bkres = {'mode': 'DRY', 'paper_account': dict(base_account),
+                 'edge': {'route': 'book-route'},
+                 'gate': {'allowed': True, 'scope': 'prior'}}
+        bkdec = _engine._apply_paper_decision(bkres, booked)
+        check('approved WOULD_EXECUTE trade books +4.47 onto the paper account',
+              isinstance(bkdec, dict) and bkdec['approved'] is True
+              and bkdec['code'] == 'APPROVED'
+              and booked['status'] == 'WOULD_EXECUTE'
+              and booked['would_execute'] is True
+              and abs(bkres['paper_account']['balance_usd'] - 100004.47) < 1e-9
+              and bkres['paper_account']['trades'] == 1
+              and bkres['paper_account']['wins'] == 1
+              and abs(_pa.read_account(db_path=db).balance_usd - 100004.47) < 1e-9,
+              str(bkdec)[:200] if isinstance(bkdec, dict) else str(bkdec))
+        rows = _sqlite_rows(
+            db, 'SELECT route, net_usd, decision_code, balance_before_usd, '
+                'balance_after_usd FROM paper_trades')
+        check('paper_trades ledger records the approved booking',
+              len(rows) == 1 and rows[0][0] == 'book-route'
+              and abs(rows[0][1] - 4.47) < 1e-9
+              and rows[0][2] == 'APPROVED'
+              and abs(rows[0][3] - 100000.0) < 1e-9
+              and abs(rows[0][4] - 100004.47) < 1e-9, str(rows))
+
+        # A failing trade insert rolls back and is reported as ACCOUNT_ERROR.
+        db_rb = _paper_db('paper_engine_rollback.db')
+        _engine.DB_PATH = db_rb
+        _pa.get_account(db_path=db_rb, chain_id=42161, starting_balance_usd=100000.0)
+        rb_account = _pa.read_account(db_path=db_rb).as_dict()
+        con = sqlite3.connect(str(db_rb))
+        con.execute(
+            "CREATE TRIGGER fail_paper_trade BEFORE INSERT ON paper_trades "
+            "BEGIN SELECT RAISE(ABORT, 'forced paper trade failure'); END")
+        con.commit()
+        con.close()
+        rb_paper = _paper_trade_dict(route='rollback-route')
+        rbres = {'mode': 'DRY', 'paper_account': dict(rb_account),
+                 'edge': {'route': 'rollback-route'},
+                 'gate': {'allowed': True, 'scope': 'prior'}}
+        rbdec = _engine._apply_paper_decision(rbres, rb_paper)
+        check('failed paper-account update rolls back and denies ACCOUNT_ERROR',
+              isinstance(rbdec, dict) and rbdec['approved'] is False
+              and rbdec['code'] == 'ACCOUNT_ERROR'
+              and 'paper account update failed' in rbdec['reason']
+              and 'forced paper trade failure' in rbdec['reason']
+              and rb_paper['status'] == 'RISK_DENIED'
+              and rb_paper['would_execute'] is False
+              and rb_paper['mainnet_pnl_usd'] == 0.0
+              and rbres['paper_account'] == rb_account
+              and _pa.read_account(db_path=db_rb).as_dict() == rb_account
+              and _pa.recent_trades(db_path=db_rb) == [],
+              str(rbdec)[:220] if isinstance(rbdec, dict) else str(rbdec))
+
+        # A decision-layer exception denies without booking.
+        db_ex = _paper_db('paper_engine_decision_error.db')
+        _engine.DB_PATH = db_ex
+        _pa.get_account(db_path=db_ex, chain_id=42161, starting_balance_usd=100000.0)
+        ex_account = _pa.read_account(db_path=db_ex).as_dict()
+        original_decide = _pd.decide_paper_trade
+
+        def broken_decide(*args, **kwargs):
+            raise RuntimeError('decision engine exploded')
+
+        _pd.decide_paper_trade = broken_decide
+        try:
+            ex_paper = _paper_trade_dict(route='decision-error-route')
+            exres = {'mode': 'DRY', 'paper_account': dict(ex_account),
+                     'edge': {'route': 'decision-error-route'},
+                     'gate': {'allowed': True, 'scope': 'prior'}}
+            exdec = _engine._apply_paper_decision(exres, ex_paper)
+        finally:
+            _pd.decide_paper_trade = original_decide
+        check('a decision-layer exception denies without booking',
+              exdec is None and ex_paper['status'] == 'RISK_DENIED'
+              and ex_paper['would_execute'] is False
+              and ex_paper['mainnet_pnl_usd'] == 0.0
+              and exres['decision'] is None
+              and _pa.read_account(db_path=db_ex).as_dict() == ex_account
+              and _pa.recent_trades(db_path=db_ex) == [])
+
+        # A history-read fault falls back to worst-case gas and still books.
+        db_hist = _paper_db('paper_engine_history_error.db')
+        _engine.DB_PATH = db_hist
+        _pa.get_account(db_path=db_hist, chain_id=42161, starting_balance_usd=100000.0)
+        hist_account = _pa.read_account(db_path=db_hist).as_dict()
+        original_nets = _ll.recent_quote_nets
+
+        def broken_nets(*args, **kwargs):
+            raise RuntimeError('history read failed')
+
+        _ll.recent_quote_nets = broken_nets
+        try:
+            hist_paper = _paper_trade_dict(route='history-error-route')
+            histres = {'mode': 'DRY', 'paper_account': dict(hist_account),
+                       'edge': {'route': 'history-error-route'},
+                       'gate': {'allowed': True, 'scope': 'prior'}}
+            histdec = _engine._apply_paper_decision(histres, hist_paper)
+        finally:
+            _ll.recent_quote_nets = original_nets
+        check('history-read failure falls back to worst-case gas and still books',
+              isinstance(histdec, dict) and histdec['approved'] is True
+              and histdec['tail_basis'] == 'worst_case_gas'
+              and abs(histres['paper_account']['balance_usd'] - 100004.47) < 1e-9
+              and hist_paper['status'] == 'WOULD_EXECUTE',
+              str(histdec)[:200] if isinstance(histdec, dict) else str(histdec))
+    finally:
+        for k, v in saved.items():
+            setattr(_engine, k, v)
 
 
 def test_execution_route():
@@ -864,6 +1591,11 @@ async def run_all_tests(verbose: bool = True):
     await test_live_cycle_records_realized_profit()
     await test_currency_loops_in_cycle()
     await test_sepolia_scanning_is_explicit()
+    test_paper_market_scanner()
+    await test_paper_engine_cycle_books_decision_and_account()
+    await test_paper_engine_account_failures_and_caps()
+    test_fx_paper_notional_cap()
+    test_paper_decision_helper_statuses_and_rollback()
 
     # Post-run guarantee: the engine was still isolated when the last test
     # finished, and no fixture row outlived the suite. Checked before teardown

@@ -122,18 +122,30 @@ bash scripts/security-audit.sh
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
 | `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
-| `[d]` | **Dry-Run Cycle Dashboard & Training** — in-dashboard dry-run scan; every cycle result shown and retained, learning from persisted results |
+| `[d]` | **Dry-Run Cycle Dashboard & Training** — in-dashboard mainnet paper trades from live Arbitrum One quotes; every cycle result shown and retained, learning from persisted results |
 | `[0]` | Exit |
 
 The full menu (`[c]`, `[d]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
 [`README_FLASH.md`](README_FLASH.md#run).
 
-Dry-run scans live in the dashboard. Press **`[d]`** to run real cycles with
-execution forced off; `[1]`/`[2]`/`[3]` run one, N, or automated continuous
-cycles, every result is streamed to the dashboard as it completes, and `[5]`
-shows all results from the session (no row cap). Each quote and gate decision is
-persisted with `dry_run=1` / `live_exec=0` so the system learns from the results;
-`[6]` shows the read-only training snapshot. Nothing is broadcast.
+Dry-run scans live in the dashboard. Press **`[d]`** to run mainnet paper-trade
+cycles with execution forced off: each cycle prices live Arbitrum One mainnet
+values through a contract-free scanner (no deployed contract or receiver address
+needed) and shows the simulated outcome the trade would have had if executed on
+mainnet (after the Aave premium and live gas) — `[1]`/`[2]`/`[3]` run one, N, or
+automated continuous cycles, every result is streamed to the dashboard as it
+completes, and `[5]` shows all results from the session (no row cap). Trades are
+sized against a persistent simulated paper account starting at 100,000 USD
+(`PAPER_BALANCE_USD`) and judged with risk-adjusted decision math (exact Beta
+posterior edge confidence, exponential-utility certainty equivalent, fractional
+Kelly with ruin cap, historical-simulation CVaR, balance notional cap); approved
+trades book their simulated net P&L to that account, which persists across
+cycles and runs, while denied trades show `SKIP` with the decision code. Each
+quote and gate decision is persisted with `dry_run=1` / `live_exec=0` so the
+system learns from the results; `[6]` shows the read-only training snapshot.
+Nothing is broadcast and the simulated result is never realized revenue (the
+paper balance is not a wallet balance); `OFFLINE` means no live Arbitrum One
+mainnet RPC answered (never `TESTNET`, no fabricated data).
 
 ## What you need to trade
 

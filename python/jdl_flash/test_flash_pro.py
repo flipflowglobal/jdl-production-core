@@ -170,7 +170,7 @@ def main() -> int:
     # ── dry-run cycle dashboard [10] (shared page module) ──
     result, out = _run_with_input([], fp.menu_main, pro)
     check(result is None and "[10] Dry-Run Cycle Dashboard" in out
-          and "Real-data dry cycles" in out,
+          and "Live Arbitrum One mainnet paper trades" in out,
           "menu_main: advertises [10] Dry-Run Cycle Dashboard")
     rc, out = _run_with_input(["10", "0", "0"], fp.main)
     check(rc == 0 and "DRY-RUN CYCLE DASHBOARD & TRAINING" in out

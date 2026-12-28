@@ -75,7 +75,7 @@ def main():
 
         # ── check_rpc_endpoints: counts every real RPC source for failover ──
         ok, detail = ig.check_rpc_endpoints(env_neither)
-        check(ok is True and "5 public endpoints" in detail,
+        check(ok is True and "4 public endpoints" in detail,
               "check_rpc_endpoints: no real sources -> built-in public pool, still ok (never fails)")
         env_multi = tmp / "multi.env"
         env_multi.write_text(
@@ -88,8 +88,8 @@ def main():
         )
         ok, detail = ig.check_rpc_endpoints(env_multi)
         # 2 alchemy + 2 rpc urls + 2 fallbacks = 6 of yours, + 5 public = 11
-        check(ok is True and "11 endpoints" in detail and "6 of yours" in detail
-              and "5 public" in detail,
+        check(ok is True and "10 endpoints" in detail and "6 of yours" in detail
+              and "4 public" in detail,
               "check_rpc_endpoints: counts multiple Alchemy keys + RPC URLs + fallbacks")
 
         # ── matches the ENGINE exactly (shared build_rpc_endpoints), incl. its
@@ -103,7 +103,7 @@ def main():
             "ARB_RPC_URL=https://real.rpc/x\n"                                       # ignored: RPC_URL won the group
         )
         ok, detail = ig.check_rpc_endpoints(env_shadow)
-        check(ok is True and "5 public endpoints" in detail,
+        check(ok is True and "4 public endpoints" in detail,
               "check_rpc_endpoints: placeholder RPC_URL shadows real ARB_RPC_URL (matches engine _env)")
         # (b) a placeholder ALCHEMY_KEY_* (YOUR_ALCHEMY_KEY_HERE) can only 401, so
         #     it is validity-filtered like an explicit URL and does NOT count as a
@@ -114,7 +114,7 @@ def main():
             "ALCHEMY_KEY_2=YOUR_ALCHEMY_KEY_HERE\n"   # placeholder -> filtered
         )
         ok, detail = ig.check_rpc_endpoints(env_alch_ph)
-        check(ok is True and "5 public endpoints" in detail,
+        check(ok is True and "4 public endpoints" in detail,
               "check_rpc_endpoints: placeholder ALCHEMY_KEY_* is filtered (not counted)")
 
         # (c) placeholder detection is case-INSENSITIVE (like is_placeholder), so a
@@ -125,7 +125,7 @@ def main():
             "RPC_URL=https://arb-mainnet.g.alchemy.com/v2/your_alchemy_key_here\n"  # lower-case placeholder
         )
         ok, detail = ig.check_rpc_endpoints(env_lower)
-        check(ok is True and "5 public endpoints" in detail,
+        check(ok is True and "4 public endpoints" in detail,
               "check_rpc_endpoints: lower-case placeholder is filtered (case-insensitive)")
         ok, _ = ig.check_required_keys(env_lower)
         check(ok is False, "check_required_keys: lower-case placeholder RPC_URL is not a real source")
@@ -140,8 +140,8 @@ def main():
             "RPC_URL3=https://arb1.arbitrum.io/rpc\n"      # equals a built-in public endpoint
         )
         ok, detail = ig.check_rpc_endpoints(env_dup)
-        check(ok is True and "6 endpoints" in detail and "1 of yours" in detail
-              and "5 public" in detail,
+        check(ok is True and "5 endpoints" in detail and "1 of yours" in detail
+              and "4 public" in detail,
               "check_rpc_endpoints: de-dupes duplicate URLs and the public pool (no overstated redundancy)")
 
         # ── the public pool is always LAST, even if a user configures a public
@@ -164,8 +164,8 @@ def main():
             "ARB_RPC_URL=https://ignored-alias.rpc/b\n"
         )
         ok, detail = ig.check_rpc_endpoints(env_alias)
-        check(ok is True and "6 endpoints" in detail and "1 of yours" in detail
-              and "5 public" in detail,
+        check(ok is True and "5 endpoints" in detail and "1 of yours" in detail
+              and "4 public" in detail,
               "check_rpc_endpoints: alias group counts once (ARB_RPC_URL not double-counted)")
 
         # ── check_required_keys: a SECONDARY-only source satisfies the RPC

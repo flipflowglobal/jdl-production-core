@@ -219,6 +219,7 @@ seen anywhere else is compromised: create a new one and move the funds.
 | `LIVE_EXECUTION` | `0` | `0` dry run (real quotes and calldata, nothing sent) · `1` broadcast |
 | `MIN_PROFIT_USD` | `0.50` | Minimum projected profit after the Aave premium |
 | `REAL_LOAN_USD` | `10000` | Loan size per trade |
+| `PAPER_BALANCE_USD` | `100000` | Starting simulated USD balance of the persistent dry-run paper account on chain 42161 (paper capital only — never a wallet balance, never realized; `PAPER_STARTING_BALANCE_USD` accepted as alias). Dry-run scan notional is capped by this balance and approved paper trades book simulated net P&L to it |
 | `MAXIMISE_REVENUE` | `0` | `1` = size each loan to its most profitable amount, $100 up to `MAX_LOAN_USD` |
 | `MAX_LOAN_USD` | `500000` | Hard per-loan ceiling (also enforced by the risk gate) |
 | `MIN_GAS_ETH` | `0.05` | DIRECT route: wallet ETH floor checked before signing |
@@ -309,7 +310,7 @@ jdl start flashloan          # interactive dashboard (same as: jdl run, flashloa
 | `[7]` | Configuration — which keys are set |
 | `[8]` | Run the engine test suite |
 | `[9]` | Flash-loan sources on Arbitrum with live liquidity (the receiver uses Aave V3) |
-| `[d]` | **Dry-Run Cycle Dashboard & Training** — the in-dashboard dry-run scan: stream every cycle result, retain all results in the session ledger, if-filled win/loss value, live floor + EV-gate decision, learning-ledger delta and training snapshot |
+| `[d]` | **Dry-Run Cycle Dashboard & Training** — the in-dashboard mainnet paper trade: stream every cycle result, retain all results in the session ledger, simulated mainnet paper win/loss value, live floor + EV-gate decision, learning-ledger delta and training snapshot |
 | `[c]` | Test the on-chain connection |
 | `[x]` | Build the exact `initiateFlashLoan` calldata for the live best route (not sent) |
 | `[q]` `[o]` `[t]` | Real quote scan · optimal loan sizing · triangular 3-hop scan |
@@ -323,60 +324,99 @@ and reports `DRY-RUN` instead of sending. Leave it for a few days and read `[5]`
 and the log: if the edges you see would not have covered gas, live mode would not
 have earned either.
 
-### Real-data dry-run cycles (`jdl dryrun`)
+### Mainnet paper-trade dry-run cycles (`jdl dryrun`)
 
 The dry-run scan is built into the engine dashboard: press `[d]` from
 `jdl start flashloan` / `jdl run` (menu label **Dry-Run Cycle Dashboard &
 Training**), or `[10]` in `jdl pro`, to open the **Dry-Run Cycle Dashboard**.
-`jdl dryrun` below is the headless/scriptable entry to the same real-data cycle
-path.
+`jdl dryrun` below is the headless/scriptable entry to the same cycle path.
 
 To see what the engine actually sees right now without waiting on a daemon — and
 **without ever broadcasting**, even if `LIVE_EXECUTION=1` — run:
 
 ```bash
-jdl dryrun                        # one real cycle; flags restored afterwards
+jdl dryrun                        # one mainnet paper-trade cycle; flags restored afterwards
 jdl dryrun --cycles 0             # continuous until Ctrl+C, daemon cadence
 jdl dryrun --cycles 0 --interval 5 --json   # NDJSON: one JSON object per cycle
 jdl dryrun --cycles 0 --train-report        # continuous + the learning snapshot at the end
 ```
 
-Every cycle uses the same real path as the engine (RPC failover, QuoterV2 quotes,
-FX loop search, EV/learning gate, ABI calldata when web3 is available) and prints
-its honest outcome: `TESTNET` (chain doesn't hold the mainnet pools), `OFFLINE`
-(no RPC — no fabricated data), `NO_EDGE` (real best quote shown even below
-`MIN_PROFIT_USD`), `DRY` (edge cleared the floor: gate verdict and calldata
-status, nothing sent) or `ERROR`. Execution is forced off for the whole run and
-both engine and scanner flags are restored in `finally`. Each real quote and gate
-decision is persisted with `dry_run=1` / `live_exec=0`, feeding the learning loop
-without being counted as live revenue. Exit codes: `0` done or interrupted,
-`2` invalid arguments.
+Every cycle paper-trades **live Arbitrum One mainnet** values: the run swaps in
+a contract-free mainnet scanner (`prepare_paper_market`, no deployed contract or
+receiver address required — observed pools only) and executes the real path (RPC
+failover, QuoterV2 quotes, FX loop search, EV/learning gate, ABI calldata when
+web3 is available). The simulated outcome the trade **would have had if executed
+on mainnet** is priced from those live quotes after the Aave 0.05% premium and
+live gas — it is clearly labelled simulated/paper and is never broadcast and
+never realized revenue. Each cycle prints its result: `OFFLINE` (no live
+Arbitrum One mainnet RPC answered — no fabricated data), `NO_EDGE` (real best
+quote shown even below `MIN_PROFIT_USD`), `DRY` (edge cleared the floor: gate
+verdict and calldata status, nothing sent) or `ERROR`. In `--json` each cycle
+also carries an explicit `paper_trade` object (`status`: `WOULD_EXECUTE`,
+`WOULD_REVERT`, `GATE_DENIED`, `GATE_UNAVAILABLE`, `BELOW_FLOOR`,
+`NO_OPPORTUNITY`, `RISK_DENIED`, `INSUFFICIENT_BALANCE`; plus
+`chain_id: 42161`, `aave_premium_usd`, `usdc_out_usd`, `net_usd`, and
+`simulated`/`paper`/`broadcast: false`/`realized: false`/`requires_contract:
+false`), or `null` when no live quote was produced. Execution is forced off for
+the whole run and the engine/scanner flags (and the original feed/scanner) are
+restored in `finally`. Each real quote and gate decision is persisted with
+`dry_run=1` / `live_exec=0`, feeding the learning loop without being counted as
+live revenue. Exit codes: `0` done or interrupted, `2` invalid arguments.
 
-At the end, the footer aggregates the real per-cycle values into a **projected**
-P&L (sum profit after the Aave premium, sum gas, sum net, best quote, gate
-allow/deny and EV). It is a projection from live quotes, never a simulated fill
-or realized revenue — nothing was broadcast. `--train-report` then prints the
-read-only learning snapshot, so you can see what the loop learned from the run:
+Dry-run trades are sized against a persistent **simulated paper account**
+(`paper_account.py`): one simulated USD balance per chain on Arbitrum One
+(42161), initialized at `PAPER_BALANCE_USD` (default **100,000 USD**, stored in
+`paper_accounts` / `paper_trades` in the engine SQLite ledger; `simulated`,
+`paper`, `realized: false`, `broadcast: false`). Scan notional is capped by the
+current balance (`REAL_LOAN_USD` or `MAXIMISE_REVENUE` sizing, and FX loops); a
+zero balance skips the scan with `NO_EDGE` and the reason `simulated paper
+balance $0.00 — cannot fund a trade`. Before a base `WOULD_EXECUTE` trade is
+booked, `paper_decision.py` applies risk-adjusted decision mathematics to the
+real quote and EV-gate verdict: the EV gate, exact regularized-incomplete-beta
+posterior `P(edge > break-even fill probability)`, exponential-utility certainty
+equivalent, fractional Kelly with a Gottlieb ruin bound, empirical
+historical-simulation CVaR over observed route quote nets (fallback: worst-case
+gas loss) and the balance notional cap. The verdict appears as `decision`
+(`approved`, `code`, `reason`, `p_fill_lower`, `p_edge_positive`,
+`expected_value_usd`, `certainty_equivalent_usd`, `kelly_fraction`,
+`recommended_risk_usd`, `tail_cvar_usd`, `tail_basis`) and the account snapshot
+as `paper_account`. Approved trades keep `WOULD_EXECUTE` and book their
+simulated net (`profit - gas`, or the settled mainnet-simulation net when exact)
+so the balance persists across cycles and runs; denied trades become
+`RISK_DENIED`, `GATE_DENIED` or `INSUFFICIENT_BALANCE` with
+`would_execute: false`, `mainnet_pnl_usd: 0` and no booking. The simulated
+balance is paper capital, never a wallet balance and never realized revenue.
+
+At the end, the footer aggregates the per-cycle paper values into a **simulated
+projection** (sum profit after the Aave premium, sum gas, sum net, best quote,
+gate allow/deny, EV and paper-trade counts/statuses). It is a simulated result
+from live Arbitrum One mainnet quotes, never a broadcast and never realized
+revenue. `--train-report` then prints the read-only learning snapshot, so you
+can see what the loop learned from the run:
 
 ```bash
 jdl dryrun --cycles 0 --train-report
 ```
 
-On Arbitrum Sepolia every cycle honestly reports `TESTNET`: the scan routes are
-Arbitrum One pools and do not exist there. No edge is ever invented; use
-`jdl testnet-flash` to rehearse the transaction path on Sepolia with test funds.
+A Sepolia-configured install (`CHAIN_ID=421614`) still paper-trades live
+Arbitrum One mainnet values — the dry-run market is independent of the
+configured chain, and `OFFLINE` (not `TESTNET`) is reported when no mainnet RPC
+answers. Use `jdl testnet-flash` to rehearse the transaction path on Sepolia with
+test funds. Non-dry engine runs on Sepolia still report `TESTNET` and scan
+nothing.
 
 ### Interactive dry-run cycle dashboard (engine `[d]` / `jdl pro` `[10]`)
 
 For an interactive session, open the shared **Dry-Run Cycle Dashboard** from the
 engine menu `[d]` or from `jdl pro` menu `[10]`. The dashboard drives the same
-real `dryrun.run_cycles` path with the execution lock forced on for every cycle:
+mainnet paper-trade `dryrun.run_cycles` path with the execution lock forced on
+for every cycle:
 
 | Key | Action |
 |-----|--------|
-| `[1]` | Run 1 real dry-run cycle (records `dry_run=1` quotes/decisions) |
-| `[2]` | Run N real dry-run cycles (prompts for N >= 1) |
-| `[3]` | Automated dry-run loop until Ctrl+C |
+| `[1]` | Run 1 mainnet paper-trade cycle (records `dry_run=1` quotes/decisions) |
+| `[2]` | Run N mainnet paper-trade cycles (prompts for N >= 1) |
+| `[3]` | Automated mainnet paper-trade loop until Ctrl+C |
 | `[4]` | Set interval seconds (blank = the daemon's market-aware cadence) |
 | `[5]` | All results for this session — wins & losses ledger (no row cap) |
 | `[6]` | Read-only learning-ledger training snapshot |
@@ -393,16 +433,27 @@ real `dryrun.run_cycles` path with the execution lock forced on for every cycle:
   delta (quotes, clears, gate decisions, quoted net, ledger totals); `[6]` and
   `jdl training` expose the accumulated training data read-only.
 
-Each outcome row shows what the real quote would have been worth **if filled**
-(`net = QuoterV2 round-trip − Aave premium − live gas estimate`; `WIN` if
-positive, `LOSS` if negative, `FLAT` at zero), the EV-gate verdict and
-`expected_value_usd`, and the live engine decision: `EXECUTE` with value = the
-quote net only when an edge cleared `MIN_PROFIT_USD` **and** the gate allowed
-it, otherwise `SKIP` at `$0` (with avoided loss / skipped positive quote totals),
-or `NO DATA` when no real quote existed (`TESTNET`/`OFFLINE`/`ERROR`). All
-values are a projection from live quotes — no fill is simulated, nothing is
-broadcast, and no revenue is recorded; the dashboard states this on every
-summary.
+Each outcome row shows the simulated paper value the trade would have had **if
+executed on mainnet** (`net = QuoterV2 round-trip on Arbitrum One mainnet − Aave
+premium − live gas estimate`; `WIN` if positive, `LOSS` if negative, `FLAT` at
+zero), its explicit `PAPER` status (`WOULD_EXECUTE`, `GATE_DENIED`,
+`GATE_UNAVAILABLE`, `BELOW_FLOOR`, `NO_OPPORTUNITY`, `RISK_DENIED`,
+`INSUFFICIENT_BALANCE`), the EV-gate verdict and `expected_value_usd`, the
+risk-adjusted paper decision code, and the live engine decision: `EXECUTE` with
+value = the quote net only when an edge cleared `MIN_PROFIT_USD`, the gate
+allowed it and the paper risk decision approved it; otherwise `SKIP` at `$0`
+(with avoided loss / skipped positive quote totals; a paper risk denial shows
+`paper decision denied: CODE`), or `NO DATA` when no live mainnet quote existed
+(`OFFLINE`/`ERROR`). Every cycle is sized against and, when approved, booked to
+the persistent simulated paper account (starts at `PAPER_BALANCE_USD`, 100,000
+USD default on chain 42161) with exact Beta posterior edge confidence,
+exponential-utility certainty equivalent, fractional Kelly + ruin cap and
+historical-simulation CVaR; the dashboard shows the simulated balance, trades,
+wins/losses and P&L (`PAPER ACCOUNT` line, never a wallet balance). The
+dashboard separates `PAPER IF EXECUTED ON MAINNET`, `PAPER TRADE (simulated,
+Arbitrum One mainnet)` and `PAPER DECISION (floor + EV gate)` and states on every
+summary that the values are a simulated paper projection, never broadcast and
+never realized revenue (no contract required).
 
 ### Unattended
 
@@ -551,7 +602,7 @@ A ledger that can't be read shows as `unavailable (reason)` — never as $0.00.
 |---------|---------------|
 | `jdl: command not found` | Run `./start.sh` (or `pip install -e python/` in the venv), then open a new shell |
 | `● OFFLINE` / "no live RPC" | Set `RPC_URL` or `ALCHEMY_ARB_KEY`; test with `[c]` or `jdl connectivity` |
-| "Arbitrum Sepolia: the scan routes are Arbitrum One pools…" | Expected with `CHAIN_ID=421614` — use `jdl testnet-flash` there |
+| "Arbitrum Sepolia: the scan routes are Arbitrum One pools…" | Expected for a non-dry engine run with `CHAIN_ID=421614` — use `jdl testnet-flash` there. `jdl dryrun` / the `[d]` dashboard paper-trade live Arbitrum One mainnet instead (and report `OFFLINE`, never `TESTNET`, if no mainnet RPC answers) |
 | Every cycle "no edge detected" | Normal in an efficient market; `[5]` shows how far each pair is from profitable |
 | `DRY-RUN` and nothing sent | `LIVE_EXECUTION=0`, or a config problem disabled it — `jdl status` lists why |
 | `RISK BLOCK` | The reason is printed; `jdl status` shows the breaker, the daily P&L and the kill switch |
@@ -587,7 +638,7 @@ jdl-production-core/
 │       ├── flash_loan_engine.py    # engine, dashboard, executors
 │       ├── cli.py                  # the `jdl` command
 │       ├── ops.py                  # one-shot `jdl` engine operations (read-only reports + exit codes)
-│       ├── dryrun.py               # `jdl dryrun`: real-data cycles, execution forced off
+│       ├── dryrun.py               # `jdl dryrun`: mainnet paper trades, execution forced off
 │       ├── dryrun_tui.py           # engine [d] / pro [10] Dry-Run Cycle Dashboard
 │       ├── training_page.py        # `jdl training`: read-only training-data page/JSON
 │       ├── learning_loop.py        # quote/decision/outcome persistence + routing

@@ -49,6 +49,8 @@ _PACKAGED_TESTS = [
     # The canonical RPC endpoint builder: multi-public failover pool, chain-aware
     # Sepolia list, priority ordering, placeholder filtering and dedup.
     "test_rpc_endpoints.py",
+    "test_rpc_pool.py",
+    "test_sent_trades.py",
     # The .env wiring contract: a real child interpreter proves the engine reads
     # ~/jdl/.env, sentinels reach every knob, a bad key closes the live gate.
     "test_env_wiring.py",
@@ -87,6 +89,14 @@ _PACKAGED_TESTS = [
     # execution EV / conservative Beta lower-credible-bound gate, Kelly sizing,
     # Thompson allocation with evidence replay, and Cornish-Fisher VaR/CVaR.
     "test_quant_decision.py",
+    # Risk-adjusted decision mathematics for dry-run paper trades: exact
+    # regularized incomplete beta, posterior edge confidence, exponential
+    # utility certainty equivalent, empirical CVaR and the composite decision.
+    "test_paper_decision.py",
+    # Persistent simulated paper-trading account and ledger for dry-run cycles:
+    # starting 100,000 USD balance, approved-trade booking, atomic writes and
+    # strict validation of every booked field and decision payload.
+    "test_paper_account.py",
     # The persisted learning loop: quote observations -> route/global fill
     # posteriors -> EV gate decisions -> risk_events outcome attribution, and
     # the engine wiring of each write into the scanner, cycle and swarm paths.
@@ -94,11 +104,15 @@ _PACKAGED_TESTS = [
     # The read-only edge-reality analyzer that measures whether any real fill
     # has ever landed before trusting the decision gate's assumptions.
     "test_edge_reality.py",
-    # The real-data dry-run cycle runner (`jdl dryrun`): execution forced off
-    # for the whole run with flags restored, per-cycle true results
-    # (TESTNET/OFFLINE/NO_EDGE/DRY), NDJSON output, cadence loop and flag
-    # restoration on every exit path.
+    # The live-mainnet dry-run paper-trade runner (`jdl dryrun`): execution
+    # forced off for the whole run with flags/feed restored, per-cycle true
+    # results (OFFLINE/NO_EDGE/DRY) plus explicit simulated paper_trade
+    # outcomes, NDJSON output, cadence loop and restoration on every exit path.
     "test_dryrun.py",
+    # Dry-run trades executed on live mainnet state through eth_simulateV1:
+    # request shape, settled/reverted accounting, endpoint failover and the
+    # paper_trade values derived from it. Offline: the RPC is injected.
+    "test_mainnet_sim.py",
     # The read-only learning-loop training-data page (`jdl training`):
     # read-only SQLite access (never creates files/tables), honest missing/
     # empty/corrupt states, HTML escaping + CSP/no-JS meta refresh, HTML/JSON
@@ -160,7 +174,7 @@ def cmd_swarm(_args: argparse.Namespace) -> int:
 
 
 def cmd_dryrun(args: argparse.Namespace) -> int:
-    """`jdl dryrun` — real-data cycles with execution forced off; never broadcasts."""
+    """`jdl dryrun` — mainnet paper-trade cycles with execution forced off; never broadcasts."""
     from jdl_flash import dryrun
 
     return dryrun.run_cli(args.cycles, args.interval, args.json_mode, args.train_report)
@@ -731,8 +745,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dryrun = sub.add_parser(
         "dryrun",
-        help="run real-data cycles with execution forced off — true quotes, never "
-             "broadcast (`jdl dryrun --help`)",
+        help="paper-trade live Arbitrum One mainnet values with execution forced off — "
+             "simulated outcome, no contract/receiver required, never broadcast "
+             "(`jdl dryrun --help`)",
     )
     _dryrun.add_arguments(p_dryrun)
     p_dryrun.set_defaults(func=cmd_dryrun)

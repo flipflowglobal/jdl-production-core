@@ -24,7 +24,15 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from jdl_flash.test_db_guard import IsolatedDatabase
+
+_SUITE_DB = IsolatedDatabase(prefix="jdl_executor_funding_test_")
+
 from jdl_flash import flash_loan_engine as E
+from jdl_flash import sent_trades
+
+_SUITE_DB.apply_to(E)
+E.init_db()
 
 KEY = "0x" + "11" * 32
 # EIP-55 checksummed: eth_account's signer validates the `to` field, so a
@@ -69,6 +77,10 @@ def make_opp():
 def install_stubs(balance_wei, *, est_gas=1_200_000, simulate_ok=True):
     """Point the engine at fakes. Returns the counters that record what happened."""
     state = {"sent": 0, "signed": 0, "sim_calls": 0, "est_gas_calls": 0}
+    # Nobody settles this suite's trades, and an open one would hold the wallet.
+    waiting = sent_trades.open_trade(E.DB_PATH, E.CHAIN_ID, E._wallet_of(KEY))
+    if waiting:
+        sent_trades.forget(E.DB_PATH, waiting)
 
     w3 = FakeW3(balance_wei)
     E.PRIV_KEY = KEY
@@ -102,6 +114,7 @@ def install_stubs(balance_wei, *, est_gas=1_200_000, simulate_ok=True):
     # by send()'s own `except Exception` and look like a plain None return.
     def fake_send_raw(w, raw):
         state["sent"] += 1
+        state["hash"] = sent_trades.tx_hash_of(raw)
         return types.SimpleNamespace(hex=lambda: "0x" + "ab" * 32)
 
     E._send_raw = fake_send_raw
@@ -144,10 +157,9 @@ def main() -> int:
         check(res is not None and isinstance(res, str),
               "the caller receives a transaction hash", repr(res))
         # The signature itself is real: eth_account did the EIP-1559/155 RLP
-        # encoding, so a broken tx field would have thrown above. The hash
-        # returned above is the stub's, but reaching it at all proves the
-        # transaction passed the real signer's validation.
-        check(res == "0x" + "ab" * 32,
+        # encoding, so a broken tx field would have thrown above. The hash is
+        # computed from the signed bytes, not taken from the node's answer.
+        check(res == state["hash"],
               "the broadcast was reached, so the real signer accepted the tx",
               repr(res))
 
@@ -326,8 +338,9 @@ def main() -> int:
             check(E.NexusExecutor().send(make_opp()) is None, "the trade is refused")
         finally:
             sqlite3.connect = real_connect
-        check(not opened,
-              "a refused trade opens no database at all", str(opened))
+        # send() may look up whether the wallet has a trade open, nothing more.
+        check(sent_trades.open_trade(E.DB_PATH, E.CHAIN_ID, E._wallet_of(KEY)) is None,
+              "a refused trade is not stored as a sent one")
         check(not any(paths.is_live_db(p) for p in opened),
               "and specifically never the live revenue database")
 
