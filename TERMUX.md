@@ -104,7 +104,8 @@ jdl show flashloans               # watch live activity from a 2nd shell
 ## Pull updates
 ```bash
 cd ~/projects/jdl-production-core
-jdl update                        # git pull + reinstall, one command
+jdl update                        # pull + reinstall + re-wire .env + refresh the learning/risk schema
+# or, from the repo: bash setup.sh update
 # Run security audit after update
 bash scripts/security-audit.sh
 ```
@@ -121,10 +122,30 @@ bash scripts/security-audit.sh
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
 | `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
+| `[d]` | **Dry-Run Cycle Dashboard & Training** — in-dashboard mainnet paper trades from live Arbitrum One quotes; every cycle result shown and retained, learning from persisted results |
 | `[0]` | Exit |
 
-The full menu (`[c]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
+The full menu (`[c]`, `[d]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
 [`README_FLASH.md`](README_FLASH.md#run).
+
+Dry-run scans live in the dashboard. Press **`[d]`** to run mainnet paper-trade
+cycles with execution forced off: each cycle prices live Arbitrum One mainnet
+values through a contract-free scanner (no deployed contract or receiver address
+needed) and shows the simulated outcome the trade would have had if executed on
+mainnet (after the Aave premium and live gas) — `[1]`/`[2]`/`[3]` run one, N, or
+automated continuous cycles, every result is streamed to the dashboard as it
+completes, and `[5]` shows all results from the session (no row cap). Trades are
+sized against a persistent simulated paper account starting at 100,000 USD
+(`PAPER_BALANCE_USD`) and judged with risk-adjusted decision math (exact Beta
+posterior edge confidence, exponential-utility certainty equivalent, fractional
+Kelly with ruin cap, historical-simulation CVaR, balance notional cap); approved
+trades book their simulated net P&L to that account, which persists across
+cycles and runs, while denied trades show `SKIP` with the decision code. Each
+quote and gate decision is persisted with `dry_run=1` / `live_exec=0` so the
+system learns from the results; `[6]` shows the read-only training snapshot.
+Nothing is broadcast and the simulated result is never realized revenue (the
+paper balance is not a wallet balance); `OFFLINE` means no live Arbitrum One
+mainnet RPC answered (never `TESTNET`, no fabricated data).
 
 ## What you need to trade
 
@@ -164,4 +185,15 @@ Every command above is a `jdl` subcommand (`jdl --help` lists them all):
 | `jdl supervisor` | Auto-restart supervisor with live status (run from a 2nd shell) |
 | `jdl show flashloans` | Stream live activity/logs |
 | `jdl integrate` | Check every connection (`.env`, RPC, contract, daemon) is wired |
-| `jdl update` | `git pull` + reinstall in one command |
+| `jdl update` | Pull + reinstall + re-wire `.env` + refresh the learning/risk schema in one command |
+| `jdl config` | The effective configuration, every secret redacted |
+| `jdl env status` / `jdl env wire` | Which `.env` keys are set/placeholder/missing (never values) / fill them from other `.env` files |
+| `jdl scan`, `quote`, `edges`, `size` | One-shot live quotes: best round trip, per-pool both-way quotes, all pairs ranked, best loan size |
+| `jdl triangular`, `fx`, `analytics`, `calldata` | 3-hop routes, currency loops, pattern/Hurst/regime analytics, receiver calldata |
+| `jdl protocols`, `revenue` | Ranked lending sources with live liquidity; confirmed revenue + rows |
+| `jdl risk` / `jdl risk reset` | Risk gate status / clear the breaker (not the halt file or daily ledger) |
+| `jdl lanes [--verify]` | Execution lanes and on-chain contract ownership — never prints a key |
+| `jdl reconcile` | Check the receiver for stuck funds |
+| `jdl daemon` | Run the engine loop headless (no menu) |
+| `jdl edge-reality` | Read-only edge-reality report from daemon logs + ledger |
+| `jdl pro` | Advanced 8-module integrator (same as `flashpro`) |

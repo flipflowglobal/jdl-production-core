@@ -1,270 +1,346 @@
-# Arbitrum Sepolia dry-run — validating the Gelato gasless path
+# Arbitrum Sepolia rehearsal — fund the wallet, run a real flash loan
 
-**Goal:** prove the *new, untested* code — the Gelato Relay (ERC-2771) integration — works
-end to end, **before** you ever enable `GELATO_ENABLED=1` on Arbitrum One with real funds.
+**Goal:** before anything touches real money, broadcast **real** Arbitrum Sepolia
+transactions from your own wallet, on your own phone, through the same code paths
+mainnet uses:
 
-> **Want a real, *successful* flash loan on Sepolia instead?** That is a separate, direct
-> (non-Gelato) flow — see [Live flash-loan test (direct path)](#live-flash-loan-test-direct-path)
-> at the end of this doc. It borrows from Aave's real Sepolia Pool and completes a profitable
-> round trip through a swap venue you deploy yourself.
+- your key, signing on this device;
+- your `NexusFlashReceiver`, deployed by you;
+- a flash loan from **Aave's real Sepolia Pool**, repaid with its premium, the
+  profit swept to your wallet and verified on-chain.
 
-## Read this first — what Sepolia can and cannot validate
+What it does *not* prove is real-market profitability: Sepolia has no liquid
+markets, so the swap venue is a `MockV3Router` you deploy and seed yourself. The
+mainnet-fork suites cover the market side.
 
-The arbitrage swap logic is already proven on an Arbitrum **One** mainnet fork (7 example
-tests + fuzz + stateful invariants). The only unproven part is the **Gelato relay layer**:
-EIP-712 request signing, Gelato accepting and forwarding the request, the contract's
-`onlyGelatoRelayERC2771` + owner gating, and the capped fee payment.
+Two commands do everything:
 
-Two hard facts mean **a profitable arbitrage cannot execute against Sepolia's real DEX
-contracts**, so "ExecSuccess on a real trade" is *not* the goal of this Gelato dry-run:
+```bash
+jdl collect sepolia --test        # fund the wallet, then run the system test
+```
 
-1. **Router ABI mismatch.** Arbitrum Sepolia only has Uniswap **SwapRouter02**
-   (`0x101F443B4d1b059569D643917553c771E1b9663E`), whose `exactInputSingle` has **no
-   `deadline` field**. `NexusFlashReceiver` targets the original **SwapRouter** ABI (with
-   `deadline`), which exists on Arbitrum One (`0xE592…`) but not on Sepolia. The swap leg
-   will revert on testnet regardless of your code.
-2. **No liquidity.** Testnet pools have little/no depth, so a round-trip can't clear a
-   profit — and the contract *requires* profit (`InsufficientProfit`).
+or, as part of the full go-live runbook, `jdl golive` (its `sepolia` step runs the same
+thing).
 
-(The [direct path](#live-flash-loan-test-direct-path) sidesteps both by deploying your own
-`MockV3Router`, which implements the exact ABI the receiver calls. This Gelato dry-run
-deliberately keeps the real routers, because it is testing the relay layer, not the trade.)
+---
 
-So we validate the relay layer by **reading the Gelato task's revert reason**, not by
-getting a green trade. The logic:
+## Where your settings live
 
-| Gelato task ends with revert reason… | Meaning |
+| Path | What | Touched by |
+|---|---|---|
+| `~/jdl-production-core/` | The code (a git clone) | `git pull`, `jdl update` |
+| `~/jdl/.env` | **All** settings and your private key (mode 0600) | you, `jdl wallet`, `jdl golive`, the deploy scripts |
+| `~/jdl/golive.json` | Receiver address per chain, dry-run clock — never a key | `jdl golive` |
+
+There is **no `.env` in the repo folder**, and there should never be one: the key file
+lives outside the code so an update can't overwrite it and git can't commit it.
+
+`jdl golive` switches `~/jdl/.env` between networks itself: it sets `CHAIN_ID` and that
+chain's own receiver at each step. If you switch by hand, keep the copy inside `~/jdl/`:
+
+```bash
+cp ~/jdl/.env ~/jdl/.env.mainnet      # before switching to Sepolia
+nano ~/jdl/.env                       # CHAIN_ID=421614, remove FLASH_CONTRACT_ADDRESS
+cp ~/jdl/.env.mainnet ~/jdl/.env      # to switch back
+```
+
+## 0. A wallet of your own
+
+```bash
+jdl wallet new          # generates the key ON this device; prints only the address
+```
+
+If it says a key already exists, see which address it controls with
+`jdl wallet address`. If that is `0x750d…C618` or `0x49Bd…E8aE`, the key was exposed
+— anyone who saw it can take what it holds — so replace it:
+`jdl wallet new --replace` backs up the old file to `~/jdl/.env.bak-<time>` first.
+
+## 1. Collect test funds — `jdl collect sepolia`
+
+The rehearsal needs, on Arbitrum Sepolia:
+
+| | How much | Where it comes from |
+|---|---|---|
+| **ETH** (gas) | `COLLECT_GAS_ETH`, default 0.002 — about ten transactions, with a wide margin at today's ~0.02 gwei | A faucet. Arbitrum Sepolia ETH can be sent straight to the wallet; **Ethereum Sepolia ETH is bridged for you** |
+| **WETH** | Matched to the USDC at Aave's oracle price | **Wrapped from your ETH** — the test WETH is a WETH9 |
+| **USDC** | `COLLECT_USDC`, default 10 | **Circle's faucet** (this test USDC is Circle's own), **or borrowed** from Aave's Sepolia market |
+
+`jdl collect sepolia` reads the balances on chain and does what it can:
+
+1. **ETH short, Ethereum Sepolia funded** → deposits it into Arbitrum's Inbox
+   (`depositEth`, `0xaAe2…ae21`). The same address is credited on Arbitrum Sepolia
+   about 10–15 minutes later; the command waits for it.
+2. **ETH short, nothing to bridge** → lists the faucets, copies your address to the
+   clipboard (with Termux:API) and waits for the ETH to arrive:
+   - Arbitrum Sepolia: [Alchemy](https://www.alchemy.com/faucets/arbitrum-sepolia),
+     [QuickNode](https://faucet.quicknode.com/arbitrum/sepolia),
+     [Chainlink](https://faucets.chain.link/arbitrum-sepolia)
+   - Ethereum Sepolia (then bridged): [Google Cloud](https://cloud.google.com/application/web3/faucet/ethereum/sepolia),
+     [PoW faucet](https://sepolia-faucet.pk910.de)
+
+   Some faucets ask you to sign in, or for a small mainnet balance on the address.
+3. **WETH short** → wraps that much of your ETH.
+4. **USDC short** → asks which way:
+   - press Enter for [Circle's faucet](https://faucet.circle.com) (choose Arbitrum
+     Sepolia, paste the address) and the command waits; or
+   - type `borrow` to borrow it from Aave's Sepolia market against test WETH
+     supplied as collateral worth **twice** the loan (health factor ≈ 1.5). It is a
+     testnet debt with nothing of value behind it. This route needs more ETH, for the
+     collateral.
+
+Every transaction is listed first and only sent after you type the network's name
+(`arbitrum-sepolia`, or `ethereum-sepolia` for the bridge deposit). Re-running is
+always safe: every decision is made from the balances on chain, so nothing that already
+happened is repeated.
+
+| Option | Effect |
 |---|---|
-| `onlyGelatoRelayERC2771` | ❌ BUG — forwarder address wrong, or Gelato didn't call the contract |
-| `relay: not owner` | ❌ BUG — EIP-712 signing / `_getMsgSender()` wrong |
-| `relay: fee token != asset` | ⚠️ config — fee token ≠ loan asset (fix `GELATO_FEE_TOKEN`) |
-| an **Aave / swap / `InsufficientProfit`** revert (deeper) | ✅ **relay layer fully works** — it passed every relay gate and only failed on the (expected) testnet swap/profit |
-| `ExecSuccess` | ✅ everything, including a profitable route (only reachable with the optional smoke-test below) |
+| `--borrow` | Borrow missing USDC without asking |
+| `--wait MINUTES` | How long to wait for faucet or bridge funds (default 30) |
+| `--no-bridge` | Don't look at Ethereum Sepolia |
+| `--test` | Once funded, run the system test (step 2) without asking |
 
-Reaching a **deep** revert (Aave/swap/profit) is the success signal: it proves the
-signature, Gelato acceptance, forwarder address, owner gating, and fee-token check all
-passed. A clean `ExecSuccess` additionally needs a profitable route, which on testnet is
-only realistic via the optional smoke-test in the last section.
+Exit codes: `0` funded · `1` failed or declined · `3` still waiting for funds (re-run
+once they arrive).
 
----
-
-## 0. One-time setup
-
-- **Gelato account:** create one at [app.gelato.network](https://app.gelato.network).
-  - Get a **sponsor API key** (for the gasless deploy). On testnets Gelato sponsorship is
-    free — you do **not** need to fund 1Balance for Sepolia.
-- **A throwaway owner wallet** (can be zero-ETH — the whole point). You already have
-  `0x750d4cb51aa2f0642bca974f6ac05f551b5bc618`; use its private key, or generate a fresh
-  test key. Never reuse the burned key.
-- **An Arbitrum Sepolia RPC.** Free from Alchemy/Infura, or public
-  `https://sepolia-rollup.arbitrum.io/rpc`.
-
-## 1. Point the engine at Arbitrum Sepolia
-
-Make a **separate** env file so you never mix testnet and mainnet config:
+## 2. Run the system test
 
 ```bash
-cp ~/jdl-production-core/.env  ~/jdl/.env.sepolia   # start from your real one, then edit
-nano ~/jdl/.env.sepolia
+jdl golive --from sepolia --stop-after sepolia     # what `jdl collect sepolia --test` runs
 ```
 
-> **Replace `FLASH_CONTRACT_ADDRESS` in the copy.** It still holds your *mainnet* receiver,
-> which has no code on Sepolia. (`test_testnet_flashloan.py` refuses to run against it, but
-> other tools would happily target the wrong address.)
+1. Deploys and seeds the test router (`jdl deploy mock-router`).
+2. Deploys your receiver, wired to Aave's Sepolia Pool and that router
+   (`jdl deploy receiver`).
+3. Broadcasts one real flash loan (`jdl testnet-flash`).
+4. Returns the seeded tokens to your wallet (`jdl deploy mock-router --withdraw`).
 
-Set exactly these (leave your real secrets, change the rest):
+It passes only when the receiver emitted `ArbitrageExecuted` **and** your wallet's USDC
+rose by at least the reported profit.
 
-```ini
-CHAIN_ID=421614
-RPC_URL1=https://sepolia-rollup.arbitrum.io/rpc      # or your Alchemy Sepolia URL
-PRIVATE_KEY=<test wallet private key>
-WALLET_ADDRESS=0x750d4cb51aa2f0642bca974f6ac05f551b5bc618
-
-# Sepolia constructor addresses (env-overrides read by deploy_gelato.py)
-RECEIVER_AAVE_POOL=<Arbitrum Sepolia Aave V3 Pool>   # see step 2
-RECEIVER_UNI_ROUTER=0x101F443B4d1b059569D643917553c771E1b9663E   # SwapRouter02 (Sepolia)
-RECEIVER_BALANCER_VAULT=0xBA12222222228d8Ba445958a75a0704d566BF2C8  # unused on this path; any non-zero addr
-
-# Gelato
-GELATO_ENABLED=1
-GELATO_SPONSOR_API_KEY=<your sponsor key>
-GELATO_FEE_TOKEN=<Sepolia test USDC>                 # see step 2; must equal the loan asset
-```
-
-Point the loader at this file for the session:
-
-```bash
-ln -sf ~/jdl/.env.sepolia ~/jdl/.env       # engine always loads ~/jdl/.env
-```
-
-> Remember to `ln -sf ~/jdl-production-core/.env ~/jdl/.env` to switch back to mainnet later.
-
-## 2. Fill in the Sepolia addresses you must verify yourself
-
-These change over time, so confirm them from the source rather than trusting any list:
-
-- **Aave V3 Pool (Arbitrum Sepolia):** from Aave's address book —
-  <https://aave.com/docs/resources/addresses> (filter chain = Arbitrum Sepolia, contract =
-  Pool). Put it in `RECEIVER_AAVE_POOL`.
-- **Test USDC / a flash-loanable test asset on Aave Sepolia:** use the reserve Aave lists
-  on that market. Put it in `GELATO_FEE_TOKEN` and use it as the loan asset in step 4.
-- Uniswap Sepolia addresses (already filled above) are from Uniswap's official deployments:
-  <https://developers.uniswap.org/contracts/v3/reference/deployments/arbitrum-deployments>.
-
-Confirm the engine picked everything up:
-
-```bash
-cd ~/jdl-production-core/python
-python3 -c "from jdl_flash import flash_loan_engine as e; \
-print('chain', e.CHAIN_ID, '| gasless', e.GELATO_ENABLED, '| owner', e.WALLET, '| RPCs', len(e.RPC_ENDPOINTS))"
-```
-Expect `chain 421614 | gasless True`.
-
-## 3. Gasless deploy to Sepolia (validates deploy-side Gelato + CREATE2)
-
-```bash
-cd ~/jdl-production-core/python
-python3 -m jdl_flash.deploy_gelato
-```
-
-- It prints the **predicted CREATE2 address** and submits a Gelato **sponsored-call**.
-- ✅ Success looks like: `✓ DEPLOYED (gaslessly) — tx 0x…` and `NexusFlashReceiver at: 0x…`.
-- Verify on-chain that the owner is your wallet and the relay function exists:
-
-```bash
-python3 - <<'PY'
-from jdl_flash import flash_loan_engine as e
-addr = input("deployed address: ").strip()
-code = e.get_w3().eth.get_code(e._w3_cs(addr)).hex().lower()
-print("has initiateFlashLoanRelay:", "d55c394c" in code)
-print("has initiateFlashLoan     :", "e95437aa" in code)
-PY
-```
-
-Put the deployed address in `~/jdl/.env.sepolia` as `FLASH_CONTRACT_ADDRESS=…`.
-
-> If the deploy task itself reverts or Gelato rejects it, that's a real signal — check the
-> task at `https://api.gelato.digital/tasks/status/<taskId>` and fix before continuing.
-
-## 4. Submit one relayed call and read the revert reason (validates the relay layer)
-
-Submit one relayed call straight through the engine's own `GelatoExecutor` — the code
-path the daemon uses with `GELATO_ENABLED=1`. The engine's daemon does not scan on
-Sepolia (its routes are Arbitrum One pools), so this call is made deliberately: a $10
-USDC→WETH→USDC route that is **expected to revert**, because the revert reason Gelato
-records is what proves the relay layer works. It builds `initiateFlashLoanRelay`
-calldata, signs the EIP-712 request with your key and submits it:
-
-```bash
-cd ~/jdl-production-core/python
-python3 -c "
-import logging; logging.basicConfig(level=logging.INFO, format='%(message)s')
-from jdl_flash import flash_loan_engine as e, sepolia
-opp = e.Opportunity(type='RELAY_SMOKE_TEST', asset=sepolia.USDC, token_inter=sepolia.WETH,
-                    loan_usd=10.0, profit_usd=0.0, buy_fee=500, sell_fee=3000,
-                    dex_type=0, source='manual relay smoke test')
-print('tx:', e.GelatoExecutor().send(opp))
-"
-```
-
-It prints `Gelato: submitted relay task <id>` and then waits for a terminal state (`tx:
-None` is the expected result for a reverted task).
-
-Inspect the task with its `<id>`:
-
-```bash
-curl -s https://api.gelato.digital/tasks/status/<taskId> | python3 -m json.tool
-```
-
-Read `task.taskState` and `task.lastCheckMessage` against the table at the top:
-
-- **`lastCheckMessage` mentions Aave / a swap error / `InsufficientProfit`** → ✅ the relay
-  layer is fully validated. You're clear to use it on mainnet (where the swap + liquidity
-  are real and the pre-submit simulation only lets profitable trades broadcast).
-- **`onlyGelatoRelayERC2771` or `relay: not owner`** → ❌ stop; that's a real bug in the
-  relay integration. Capture the message and I'll fix it.
-
-## 5. Switch back to mainnet when done
-
-```bash
-ln -sf ~/jdl-production-core/.env ~/jdl/.env      # restore Arbitrum One config
-```
-
-On mainnet, keep `GELATO_ENABLED=1`, set `CHAIN_ID=42161`, redeploy with
-`python3 -m jdl_flash.deploy_gelato` (fund Gelato 1Balance with ~$1 USDC — mainnet
-sponsorship isn't free), set the new `FLASH_CONTRACT_ADDRESS`, and start `flashloan`.
-
----
-
-## Optional: a clean `ExecSuccess` on Sepolia (relay smoke-test)
-
-If you want a green `ExecSuccess` end-to-end on testnet — not just a deep revert — the swap
-dependency has to be removed, because Sepolia can't run a profitable arb. That needs a tiny
-diagnostic function on the contract (`relayPing`) that exercises the exact relay path
-(`onlyGelatoRelayERC2771` → owner check → `_transferRelayFeeCapped`) and pays a bounded fee
-from a pre-seeded test-token balance, with no Aave/Uniswap call. Say the word and I'll add
-it behind a PR; then step 4 becomes a clean `ExecSuccess` instead of a revert-reason read.
-
----
-
-## Live flash-loan test (direct path)
-
-Broadcasts **real** Arbitrum Sepolia transactions with free testnet funds: a
-`NexusFlashReceiver` borrows USDC from **Aave's real Sepolia Pool**, buys WETH on one pool,
-sells it on a richer one, repays Aave plus its premium, and sweeps the profit to your wallet.
-
-The swap venue is `MockV3Router` (`contracts/contracts/testnet/`), which you deploy and seed
-yourself: Sepolia's SwapRouter02 has a different `exactInputSingle` ABI and there is no
-Balancer V2 Vault there. Your pools are priced from **Aave's own on-chain oracle**, with the
-sell pool `MOCK_SPREAD_BPS` (default 10%) richer — so this proves the contract mechanics
-on-chain, not real-market profitability (the mainnet-fork suite covers that).
-
-### Prerequisites
-
-- `~/jdl/.env` with `CHAIN_ID=421614`, an Arbitrum Sepolia `RPC_URL`, and a **test wallet's**
-  `PRIVATE_KEY` holding a little Arbitrum Sepolia ETH for gas.
-- Test USDC **and** WETH in that wallet from the Aave faucet:
-  <https://bridge-testnet.aave.com/faucet/?marketName=proto_arbitrum_sepolia_v3>
-- `jdl integrate` clean — every script below **refuses to sign** while any `.env` value
-  fails to parse (a malformed `CHAIN_ID` would otherwise fall back to mainnet).
-
-### Run it
+The same steps by hand:
 
 ```bash
 jdl deploy mock-router                       # deploy + seed; writes TESTNET_MOCK_ROUTER to ~/jdl/.env
 jdl deploy receiver                          # receiver wired to Aave's Sepolia Pool + your router
 #   → put the printed FLASH_CONTRACT_ADDRESS in ~/jdl/.env
 jdl testnet-flash                            # one real flash loan, verified on-chain
+jdl deploy mock-router --withdraw            # return the seeded test tokens
 ```
-
-Each script prints every transaction it is about to send and only broadcasts after you
-type the network name, `arbitrum-sepolia`.
 
 ### What gets checked before anything is signed
 
 | Script | Verifies on-chain first |
 |---|---|
+| `collect sepolia` | the key in `~/jdl/.env` is not an exposed one, and no different key is exported in the shell; every step's gas estimate (a step that would revert is never sent) |
 | `deploy mock-router` | wallet balances; Aave oracle price; that the planned pools leave a profitable loan after both pool fees and Aave's **live** premium; an existing `TESTNET_MOCK_ROUTER` is a MockV3Router you own |
 | `deploy receiver` | `TESTNET_MOCK_ROUTER` is a valid address with code and both pools seeded; every constructor address has code; reads the deployed immutables back afterwards |
-| `test_testnet_flashloan` | receiver has code, is yours, borrows from Aave's Sepolia Pool, swaps through `TESTNET_MOCK_ROUTER`; Aave liquidity; the loan size against the router's own on-chain quote; sets a `minAmountOut` floor on both legs |
+| `testnet-flash` | receiver has code, is yours, borrows from Aave's Sepolia Pool, swaps through `TESTNET_MOCK_ROUTER`; Aave liquidity; the loan size against the router's own on-chain quote; sets a `minAmountOut` floor on both legs |
 
-`test_testnet_flashloan` reports success only when the receiver emitted `ArbitrageExecuted`
-**and** your wallet's USDC rose by at least the reported profit. Exit codes: `0` verified,
-`1` refused/failed/reverted, `2` sent but not confirmed in time (check the printed hash before
-re-running).
+Every script refuses to sign while any `~/jdl/.env` value fails to parse. A malformed
+`CHAIN_ID` would otherwise fall back to mainnet; `jdl integrate` shows what to fix.
+
+`testnet-flash` exit codes: `0` verified, `1` refused/failed/reverted, `2` sent but not
+confirmed in time (check the printed hash before re-running).
 
 ### Resuming and recovering funds
 
-- If seeding stops part-way (a revert, a slow RPC), just re-run `jdl deploy mock-router`: the
-  router address is already saved, existing allowances and seeded pools are skipped, and a
-  missing pool is priced off the one that exists.
-- `jdl deploy mock-router --withdraw` returns every seeded pool's USDC and WETH to your wallet.
+- If seeding stops part-way (a revert, a slow RPC), just re-run: the router address is
+  already saved, existing allowances and seeded pools are skipped, and a missing pool is
+  priced off the one that exists.
+- `jdl deploy mock-router --withdraw` returns every seeded pool's USDC and WETH to your
+  wallet.
 
 ### Optional overrides (`~/jdl/.env`)
 
 | Variable | Default | Effect |
 |---|---|---|
+| `COLLECT_GAS_ETH` | `0.002` | ETH `jdl collect sepolia` keeps for gas |
+| `COLLECT_USDC` | `10` | Test USDC it collects for the pools |
+| `ETH_SEPOLIA_RPC_URL` | public nodes | Your own Ethereum Sepolia endpoint, for the bridge |
 | `MOCK_SPREAD_BPS` | `1000` (10%) | How much richer the sell pool is than the oracle-priced buy pool (100–5000) |
 | `MOCK_SEED_USDC_500`, `MOCK_SEED_WETH_500`, `MOCK_SEED_WETH_3000`, `MOCK_SEED_USDC_3000` | unset | Seed exact base-unit amounts instead of planning from your balances — set all four or none |
 | `TESTNET_LOAN_USDC` | unset | Fixed loan in USDC base units; unset = the profit-optimal size for the live reserves |
 | `TESTNET_SLIPPAGE_BPS` | `50` | `minAmountOut` tolerance below each leg's quote |
+
+## 3. Back to Arbitrum One
+
+Run `jdl golive`. Its `mainnet` step sets `CHAIN_ID=42161` and restores your mainnet
+receiver in `~/jdl/.env`. If you switched by hand, restore your copy:
+`cp ~/jdl/.env.mainnet ~/jdl/.env`.
+
+## 4. Mainnet paper-trade cycles and the Dry-Run Cycle Dashboard
+
+The dry-run scan is built into the engine dashboard: open the engine menu `[d]`
+(or `jdl pro` `[10]`) for the **Dry-Run Cycle Dashboard**. `jdl dryrun` below runs
+the same mainnet paper-trade cycle path headlessly/scriptably.
+
+Dry-run cycles paper-trade **live Arbitrum One mainnet** values regardless of
+`CHAIN_ID`: the run swaps in a contract-free mainnet scanner (`prepare_paper_market`,
+observing every pool with `contract=""`), so a funded wallet, deployed receiver and
+receiver address are **not** required to see what the trade would have returned on
+mainnet. That simulated paper result — computed from live QuoterV2 quotes after the
+Aave 0.05% premium and live gas — is the one explicitly labelled exception: it is
+the actual value the action would have had if executed on mainnet, never broadcast
+and never realized revenue.
+
+```bash
+jdl dryrun                         # one mainnet paper-trade cycle, nothing broadcast
+jdl dryrun --cycles 0              # continuous until Ctrl+C (daemon cadence)
+jdl dryrun --cycles 0 --interval 5 --json   # NDJSON, one object per cycle
+jdl dryrun --cycles 0 --train-report        # continuous + learning snapshot at the end
+```
+
+Each cycle uses the real RPC pool (resolved for Arbitrum One mainnet), QuoterV2
+quotes, FX loop search, EV gate and ABI calldata path. `LIVE_EXECUTION` is forced
+off for the whole run (and restored afterwards along with the original
+feed/scanner), so even `LIVE_EXECUTION=1` cannot broadcast during a dry run.
+Reported modes are honest: `OFFLINE` (no live Arbitrum One mainnet RPC answered —
+no fabricated data; even on a Sepolia-configured install this is `OFFLINE`, never
+`TESTNET`), `NO_EDGE` (the real best quote is still shown even below
+`MIN_PROFIT_USD`), `DRY` (edge cleared the floor; gate verdict and calldata status
+shown, nothing sent) or `ERROR`. Each real quote and gate decision is recorded in
+the learning ledger with `dry_run=1` / `live_exec=0`. In `--json`, every quote/edge
+cycle carries an explicit `paper_trade` object (`status`: `WOULD_EXECUTE`,
+`WOULD_REVERT`, `GATE_DENIED`, `GATE_UNAVAILABLE`, `BELOW_FLOOR`,
+`NO_OPPORTUNITY`, `RISK_DENIED` or `INSUFFICIENT_BALANCE`; plus `chain_id: 42161`,
+`aave_premium_usd`, `usdc_out_usd`, `net_usd`, `simulated: true`, `paper: true`,
+`broadcast: false`, `realized: false`, `requires_contract: false`), or `null` when
+no live quote was produced. Cycles also carry the risk verdict `decision`
+(`approved`, `code`, `reason`, `p_fill_lower`, `p_edge_positive`,
+`expected_value_usd`, `certainty_equivalent_usd`, `kelly_fraction`,
+`recommended_risk_usd`, `tail_cvar_usd`, `tail_basis`, with `simulated: true`,
+`realized: false`, `broadcast: false`) and the persistent account snapshot
+`paper_account`.
+
+### How a dry-run trade is valued
+
+Each priced trade is executed on live mainnet state without being sent
+(`python/jdl_flash/mainnet_sim.py`, `eth_simulateV1`): the real receiver bytecode borrows from
+the real Aave pool and swaps on the real pools, on top of the newest block. Profit
+and gas are read from the result by the function that books live trades.
+
+| `paper_trade` field | Meaning |
+|---|---|
+| `exact` / `value_basis` | `true` / `MAINNET_EXECUTION` when the trade was executed; `false` / `QUOTE_ESTIMATE` when no endpoint could run it |
+| `profit_usd`, `gas_usd`, `net_usd` | Settled values (the quote's are kept as `quote_*_usd`) |
+| `mainnet_pnl_usd` | What the live engine would have booked: the net of a trade it would send, `0` for one it would not, `null` if not measured |
+| `execution` | Block, gas used, gas price, ETH price, revert reason and, for a loss, `shortfall_usd` |
+
+- **A losing flash loan does not lose its shortfall.** The loan cannot be repaid, so
+  the transaction reverts and only gas is spent; the live pre-flight check would not
+  send it at all. Its `net_usd` is that gas, and its `mainnet_pnl_usd` is `0`.
+- `WOULD_REVERT` means the edge was quoted but had gone by the time it executed.
+- **Limit:** values are those of the trade landing directly on `execution.block`. A
+  real transaction lands a moment later, and other traders can move the pools first.
+- Trades are valued as DIRECT sends (the wallet pays gas), also with `GELATO_ENABLED=1`.
+
+The footer aggregates the per-cycle paper values (sum profit after the Aave
+premium, gas, net, best quote, gate verdicts, paper-trade counts/statuses) as an
+explicitly **simulated paper projection**: what the trades would have returned if
+executed on mainnet — never broadcast and never realized revenue.
+`--train-report` then prints the read-only learning snapshot of what the loop
+learned. Non-dry engine runs on `CHAIN_ID=421614` still report `TESTNET` (the
+mainnet scan pools have no code on Sepolia); use `jdl testnet-flash` for the Sepolia
+rehearsal.
+
+### Simulated paper account and risk decision
+
+Dry-run trades are sized against a **persistent simulated paper account**
+(`python/jdl_flash/paper_account.py`): one simulated USD balance per chain on
+Arbitrum One (42161), initialized at `PAPER_BALANCE_USD` (default **100,000 USD**;
+`PAPER_STARTING_BALANCE_USD` is accepted as an alias) and stored in the engine
+SQLite ledger (`paper_accounts` / `paper_trades`). It is paper capital — never a
+wallet balance, never broadcast, never realized revenue. The cycle's scan
+notional is capped at the current balance (`REAL_LOAN_USD` or `MAXIMISE_REVENUE`
+sizing, and the FX loop search); a zero balance skips scanning with `NO_EDGE` and
+the reason `simulated paper balance $0.00 — cannot fund a trade`.
+
+Before a base `WOULD_EXECUTE` paper trade is booked, `paper_decision.py` applies
+risk-adjusted decision mathematics to the real quote and EV-gate verdict:
+
+- the EV gate (`learning_loop.evaluate_trade` conservative fill probability),
+- exact Beta posterior probability that the edge beats its break-even fill
+  probability (regularized incomplete beta, no Monte Carlo approximation),
+- exponential-utility certainty equivalent (risk aversion scaled to the
+  simulated bankroll),
+- fractional Kelly sizing with the Gottlieb exponential-martingale ruin bound,
+- empirical historical-simulation CVaR over observed real route quote nets
+  (`learning_loop.recent_quote_nets`), falling back to the worst-case
+  single-attempt gas loss when fewer than the minimum observations exist,
+- the balance notional cap.
+
+An approved trade keeps `WOULD_EXECUTE` and books its simulated net
+(`profit - gas`, or the settled mainnet-simulation net when `exact`) to the
+persistent account, so the balance carries across cycles and runs and is shown
+in each cycle's `paper_account` snapshot. A denied trade becomes `RISK_DENIED`,
+`GATE_DENIED` or `INSUFFICIENT_BALANCE` with `would_execute: false`,
+`mainnet_pnl_usd: 0` and no booking; the decision's `code` gives the binding
+reason (`INVALID_INPUT`, `INSUFFICIENT_BALANCE`, `NEGATIVE_NET`,
+`GATE_DENIED`, `GATE_UNAVAILABLE`, `LOW_EDGE_CONFIDENCE`,
+`NEGATIVE_EXPECTED_VALUE`, `NEGATIVE_CERTAINTY_EQUIVALENT`, `KELLY_ZERO`,
+`RISK_BUDGET_EXCEEDED`, `RUIN_LIMIT`, `NEGATIVE_GROWTH`, `TAIL_RISK`, or
+`ACCOUNT_ERROR` if the SQLite booking failed and rolled back).
+
+For an interactive session, open the Dry-Run Cycle Dashboard from the engine
+menu `[d]` or from `jdl pro` menu `[10]`. Options `[1]`/`[2]`/`[3]` run one,
+N, or the automated mainnet paper-trade loop (execution forced off); `[4]`
+sets the interval; `[5]` shows **all** results from this session (the complete
+wins/losses ledger, no row cap); `[6]` shows the read-only training snapshot.
+Each cycle result is printed to the dashboard as it completes, including every
+cycle of the automated loop, and the session summary aggregates all of them. The
+page shows the configured chain and the separate `paper market: Arbitrum One
+(42161)`; when no receiver is configured it states `contract: not required for
+paper trade`.
+
+Each outcome row is derived only from the returned live mainnet quote: its
+simulated if-executed-on-mainnet net is classified `WIN`/`LOSS`/`FLAT`, its
+`PAPER` status is shown (`WOULD_EXECUTE`, `GATE_DENIED`, `GATE_UNAVAILABLE`,
+`BELOW_FLOOR`, `NO_OPPORTUNITY`, `RISK_DENIED`, `INSUFFICIENT_BALANCE`), the
+risk-adjusted decision code is shown, and the live decision is `EXECUTE` (value
+= quote net) only when an edge cleared the floor, the EV gate allowed it and the
+paper risk decision approved it; otherwise `SKIP` at `$0` (tracking avoided
+losses and skipped positive quotes; a paper risk denial shows `paper decision
+denied: CODE`); `NO DATA` when no live mainnet quote existed (`OFFLINE`/`ERROR`).
+The summary separates `PAPER IF EXECUTED ON MAINNET`, `PAPER TRADE (simulated,
+Arbitrum One mainnet)`, `PAPER DECISION (floor + EV gate)` and the `PAPER
+ACCOUNT` (simulated balance starting at 100,000 USD on chain 42161, booked
+trades, wins/losses and simulated P&L — never a wallet balance). Every real
+quote and gate decision is persisted to the learning ledger with `dry_run=1` /
+`live_exec=0`, so the system learns from the results; after each run the
+dashboard shows the learning-ledger delta (quotes, clears, gate decisions,
+quoted net, ledger totals). The dashboard never broadcasts and records no
+revenue — all values are a simulated paper projection from live mainnet quotes,
+never realized fills.
+
+The learning loop's data is visible read-only at any time:
+
+```bash
+jdl training                       # http://127.0.0.1:8788/ and /data.json
+jdl training --out training.html   # render one page atomically and exit
+jdl training --json                # print the JSON model and exit
+```
+
+The same read-only rule covers the inspection one-shots: `jdl scan`, `quote`,
+`edges`, `size`, `triangular`, `fx`, `analytics`, `calldata`, `protocols`,
+`revenue`, `config`, `lanes`, `risk`, `env status`, `reconcile` and
+`edge-reality` never write the learning, opportunity or risk ledger. They print
+what the live system returned and exit non-zero only when there is nothing real
+to report (`NOT_READY`, `NO_QUOTE`, `NO_EDGE`, a mismatch, …). `jdl env wire`
+is the one that writes — and it writes only `~/jdl/.env`, never prints a value.
+
+The server opens SQLite `mode=ro` with `PRAGMA query_only=ON`, never creates a
+missing database file or tables, and reports `ok` / `empty` / `missing` / `corrupt` /
+`unreadable` honestly. The HTML page needs no JavaScript, auto-refreshes every 5 s
+by meta tag (`--refresh 0` disables) and is escaped; the default bind is loopback
+(`127.0.0.1`) because there is no authentication.
+
+---
+
+## The Gelato relay dry-run — retired
+
+This guide used to walk through a Sepolia dry-run of the gasless Gelato route: a
+`jdl deploy gelato` deploy, then one relayed call whose revert reason was read back.
+Gelato has since retired the legacy relay API that route calls, so that dry-run can no
+longer be performed. See [the Gelato note in README_FLASH.md](../README_FLASH.md#gelato-status).
+Use the DIRECT route; `jdl ready` blocks `GELATO_ENABLED=1` and says why.

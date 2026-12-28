@@ -13,8 +13,9 @@ Steps
   selftest  `jdl test` passes on this device (cached per code commit)
   wallet    a usable key that is not one of the exposed ones (`jdl wallet new`)
   rpc       no exposed RPC key in use; both Arbitrum One and Arbitrum Sepolia reachable
-  sepolia   a real flash loan on Arbitrum Sepolia: test router, receiver,
-            `jdl testnet-flash`, then the test tokens are returned
+  sepolia   a real flash loan on Arbitrum Sepolia: test funds (`jdl collect
+            sepolia`), test router, receiver, `jdl testnet-flash`, then the
+            test tokens are returned
   mainnet   your receiver on Arbitrum One; `jdl ready` passes apart from
             LIVE_EXECUTION
   dryrun    the supervised engine runs with LIVE_EXECUTION=0 for at least
@@ -52,8 +53,6 @@ EXIT_DONE, EXIT_FAILED, EXIT_WAITING = 0, 1, 3
 
 ARBITRUM_ONE, ARBITRUM_SEPOLIA = 42161, 421614
 SEPOLIA_PUBLIC_RPC = "https://sepolia-rollup.arbitrum.io/rpc"
-SEPOLIA_ETH_FAUCETS = ("https://www.alchemy.com/faucets/arbitrum-sepolia",
-                       "https://faucet.quicknode.com/arbitrum/sepolia")
 
 # Arbitrum One constructor wiring the mainnet receiver must have (deploy_receiver.py).
 MAINNET_AAVE_POOL = "0x794a61358D6845594F94dc1DB02A252b5b4814aD"
@@ -308,7 +307,7 @@ def step_rpc(state: dict, opts) -> None:
         say(f"⚠ {', '.join(burned)} contain an RPC key that was exposed — it must be rotated.")
         say("  Create a new key at your provider (alchemy.com → Apps), then paste it here.")
         say("  It is read without echo and written only to ~/jdl/.env. Leave it empty to drop")
-        say("  the old key and use the other endpoints (the public node is always the fallback).")
+        say("  the old key and use the other endpoints (the public failover pool is always the fallback).")
         new_key = opts.secret("  New Alchemy key: ").strip()
         env_autowire.remove_keys(burned, target=env_path())
         if new_key:
@@ -363,24 +362,16 @@ def step_sepolia(state: dict, opts) -> None:
         return
 
     _switch_network(ARBITRUM_SEPOLIA, state)
+    # Gas, plus test USDC and WETH unless the test router is already seeded:
+    # `jdl collect sepolia` wraps, borrows or bridges what it can, points at the
+    # faucets for the rest and waits for them.
+    rc = run_jdl("collect", "sepolia").returncode
+    if rc == EXIT_WAITING:
+        raise StepWaiting("waiting for Arbitrum Sepolia test funds — re-run `jdl golive` once they arrive")
+    if rc != 0:
+        raise StepFailed("`jdl collect sepolia` did not fund the wallet (see above)")
     router = read_env().get("TESTNET_MOCK_ROUTER")
     seeded = _router_seeded(w3, router)
-
-    eth = w3.eth.get_balance(owner)
-    usdc = sepolia.erc20_balance(w3, sepolia.USDC, owner)
-    weth = sepolia.erc20_balance(w3, sepolia.WETH, owner)
-    say(f"wallet {owner}: {eth / 1e18:.6f} ETH · {sepolia.fmt_amount(sepolia.USDC, usdc)} · "
-        f"{sepolia.fmt_amount(sepolia.WETH, weth)} (Arbitrum Sepolia)")
-    missing = []
-    if eth == 0:
-        missing.append("Sepolia ETH for gas — " + " or ".join(SEPOLIA_ETH_FAUCETS))
-    if not seeded and (usdc == 0 or weth == 0):
-        missing.append(f"Aave test USDC and WETH — {sepolia.FAUCET_URL}")
-    if missing:
-        say(f"Fund {owner} on Arbitrum Sepolia with:")
-        for item in missing:
-            say(f"  • {item}")
-        raise StepWaiting("waiting for Arbitrum Sepolia test funds — re-run `jdl golive` once they arrive")
 
     if seeded:
         say(f"✓ test router {router} is seeded")
@@ -435,7 +426,8 @@ def step_mainnet(state: dict, opts) -> None:
         eth = w3.eth.get_balance(owner)
         if eth == 0:
             say(f"Fund {owner} with ETH on Arbitrum One: the deploy costs well under 0.001 ETH,")
-            say("and the DIRECT route needs MIN_GAS_ETH (default 0.05) to trade — or set GELATO_ENABLED=1.")
+            say("and the DIRECT route needs MIN_GAS_ETH (default 0.05) to trade. (The gasless")
+            say("GELATO route is unavailable: Gelato retired its legacy relay — see README_FLASH.md.)")
             raise StepWaiting("waiting for ETH on Arbitrum One — re-run `jdl golive` once it arrives")
         say("deploying your receiver on Arbitrum One (`jdl deploy receiver`) …")
         receiver = deploy_receiver(ARBITRUM_ONE)

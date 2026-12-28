@@ -146,9 +146,15 @@ Same as everywhere once the suite is green:
 
 ```bash
 jdl integrate            # verify .env / RPC / contract / daemon wiring
+jdl config               # effective configuration, every secret redacted
 jdl start flashloan      # launch the interactive engine
 nohup jdl supervisor &   # auto-restarting daemon; watch with: jdl show flashloans
 ```
+
+For a read-only look at what the engine sees without opening a menu:
+`jdl scan`, `jdl edges`, `jdl size`, `jdl fx`, `jdl analytics`,
+`jdl protocols`, `jdl revenue`, `jdl lanes --verify`, `jdl risk`,
+`jdl edge-reality` (`jdl --help` lists them all).
 
 UserLAnd has no Termux:Boot, so for an always-on scanner across reboots use UserLAnd's own
 autostart, a systemd user service (if your session has systemd), or `nohup` — see

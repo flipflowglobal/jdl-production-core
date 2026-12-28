@@ -24,11 +24,16 @@ Honest limits (see resolve_workers / docs)
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from jdl_flash.bot_swarm import BotSwarm
+
+
+# execute_fn returns this when the wallet still has a trade in flight.
+BUSY = object()
 
 
 # ── config ───────────────────────────────────────────────────────────────────
@@ -88,7 +93,10 @@ class SwarmCoordinator:
     Dependency-injected so it unit-tests without a live chain:
       quote_edges_fn(route)  -> list[edge dict] | None   (real quotes → hot-path edges)
       best_cycle_fn(request) -> ScanResult dict          (Rust hot-path; default jdl_native)
-      execute_fn(opp, nonce, lane) -> tx hash | None     (broadcast; None = no-op/dry)
+      execute_fn(opp, nonce, lane) -> tx hash | None     (broadcast; None = no-op/dry;
+                                BUSY = not tried, the edge may be offered again)
+      settle_fn()            -> books earlier trades; run once per scan round, so
+                                they are booked even when no new edge turns up
     """
 
     def __init__(
@@ -102,9 +110,11 @@ class SwarmCoordinator:
         gas_usd: float = 0.5,
         min_profit_usd: float = 0.0,
         n_wallets: int = 1,
+        settle_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         self.quote_edges_fn = quote_edges_fn
         self.execute_fn = execute_fn
+        self.settle_fn = settle_fn
         self.base = base
         self.loan_usd = loan_usd
         self.gas_usd = gas_usd
@@ -164,6 +174,11 @@ class SwarmCoordinator:
         return fees
 
     def scan_fn(self, worker_id: int, n_workers: int) -> List[dict]:
+        if worker_id == 0 and self.settle_fn is not None:
+            try:
+                self.settle_fn()
+            except Exception as ex:
+                logging.warning(f"swarm: earlier trades could not be settled, will retry: {ex}")
         my_routes = partition(self.routes, worker_id, n_workers)
         edges: List[dict] = []
         for route in my_routes:
@@ -201,7 +216,12 @@ class SwarmCoordinator:
             return None
         # Route the lane to a wallet when multiple are configured.
         lane = opportunity.get("_worker", 0) % self.n_wallets
-        return self.execute_fn(opportunity, nonce, lane)
+        result = self.execute_fn(opportunity, nonce, lane)
+        if result is BUSY:
+            with self._seen_lock:
+                self._seen.discard(">".join(opportunity.get("path", [])))
+            return None
+        return result
 
     def make_swarm(self, n_workers: int, nonce_base: int = 0) -> BotSwarm:
         return BotSwarm(

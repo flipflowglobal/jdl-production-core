@@ -18,7 +18,7 @@ that loop, so they apply the same rules here:
    public Arbitrum One node. Typing "arbitrum-one" is a deliberate act a
    reflexive "y" is not.
 """
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
 from jdl_flash import config
 
@@ -56,14 +56,21 @@ def require_clean_config(say: Callable[[str], None] = print) -> bool:
     return False
 
 
-def describe_rpc(active_rpc: str, endpoints: Sequence[str], public_rpc: str, mask: Callable[[str], str]) -> str:
+def describe_rpc(
+    active_rpc: str,
+    endpoints: Sequence[str],
+    public_rpc: Union[str, Sequence[str]],
+    mask: Callable[[str], str],
+) -> str:
     """One line naming the RPC the script is about to broadcast through, with
     the API key masked. Calls out the case where every configured endpoint was
-    skipped (wrong chain or unreachable) and the public fallback node answered
-    instead — the signature of a CHAIN_ID that doesn't match RPC_URL."""
+    skipped (wrong chain or unreachable) and a built-in public endpoint answered
+    instead — the signature of a CHAIN_ID that doesn't match RPC_URL. Accepts a
+    single public URL or the full built-in public pool."""
     line = f"RPC        : {mask(active_rpc)}"
-    configured = [u for u in endpoints if u != public_rpc]
-    if active_rpc == public_rpc and configured:
+    public = {public_rpc} if isinstance(public_rpc, str) else set(public_rpc)
+    configured = [u for u in endpoints if u not in public]
+    if active_rpc in public and configured:
         line += ("  ⚠ public fallback node — none of your configured RPC endpoints "
                  "answered for this chain. Check that CHAIN_ID matches RPC_URL.")
     return line
@@ -72,6 +79,7 @@ def describe_rpc(active_rpc: str, endpoints: Sequence[str], public_rpc: str, mas
 EXPLORERS = {
     ARBITRUM_ONE: "https://arbiscan.io",
     ARBITRUM_SEPOLIA: "https://sepolia.arbiscan.io",
+    11155111: "https://sepolia.etherscan.io",  # Ethereum Sepolia: `jdl collect sepolia` bridges from it
 }
 
 
@@ -118,17 +126,21 @@ def send_and_wait(w3, account, tx: dict, timeout: int = 300, say: Callable[[str]
     may still be pending — never resend before checking the hash), or a revert."""
     from jdl_flash import flash_loan_engine as e
 
+    from jdl_flash import sent_trades
+
     signed = account.sign_transaction(tx)
-    try:
-        sent = e._send_raw(w3, e._raw_tx(signed))
-    except Exception as ex:
-        raise BroadcastError(f"the node rejected the transaction: {ex}") from ex
-    tx_hash = sent.hex() if hasattr(sent, "hex") else str(sent)
-    if not tx_hash.startswith("0x"):
-        tx_hash = "0x" + tx_hash
+    tx_hash, state, error = sent_trades.broadcast(w3, e._raw_tx(signed), e._send_raw)
+    if state == sent_trades.REFUSED:
+        raise BroadcastError(f"the node rejected the transaction: {error}") from error
+    if state == sent_trades.DOUBTFUL:
+        raise BroadcastError(
+            f"the node refused the transaction ({error}), possibly because it already has it — "
+            f"check {tx_link(tx['chainId'], tx_hash)} before re-running.", tx_hash, pending=True) from error
     say(f"    tx {tx_link(tx['chainId'], tx_hash)}")
+    if state == sent_trades.UNKNOWN:
+        say(f"    no clear answer from the node ({error}) — it may have been sent, waiting for it")
     try:
-        receipt = e._wait_receipt(w3, sent, timeout=timeout)
+        receipt = e._wait_receipt(w3, tx_hash, timeout=timeout)
     except Exception as ex:
         raise BroadcastError(
             f"not confirmed within {timeout}s ({type(ex).__name__}). It may still be pending — "
@@ -146,11 +158,15 @@ def confirm(
     plan: Sequence[str],
     ask: Callable[[str], str] = input,
     say: Callable[[str], None] = print,
+    networks: Optional[Dict[int, str]] = None,
 ) -> bool:
     """Show exactly what is about to be broadcast and require the network name
     typed back verbatim. Returns True only on an exact match; any other input,
-    an unsupported chain, or a closed stdin aborts."""
-    slug = network_slug(chain_id)
+    an unsupported chain, or a closed stdin aborts.
+
+    `networks` names chains outside NETWORKS for one caller only — the bridge
+    deposit on Ethereum Sepolia — so a deploy script still refuses that chain."""
+    slug = (networks or {}).get(chain_id) or network_slug(chain_id)
     if slug is None:
         say(f"✗ Refusing to broadcast: chain {chain_id} is not a network this system supports.")
         return False

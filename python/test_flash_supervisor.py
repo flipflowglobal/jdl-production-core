@@ -465,7 +465,6 @@ def test_production_import_does_not_arm_tripwire(check):
     """
     import tempfile
 
-    python_dir = os.path.dirname(os.path.abspath(__file__))
     seeds = (("0xseed_a", 11.25, 1), ("0xseed_b", 30.5, 1), ("0xignored", 999.0, 0))
     expected_profit = 41.75   # success=1 rows only; the success=0 row must not count
     expected_count = 2

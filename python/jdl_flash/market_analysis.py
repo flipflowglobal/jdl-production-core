@@ -161,7 +161,6 @@ class MarketAnalysis:
     ) -> Dict[str, Any]:
         """Combine all available signals. All inputs optional; missing -> None."""
         out: Dict[str, Any] = {}
-        _safe = lambda f, *a, **k: _call(f, *a, **k)
 
         def _call(fn, *a, **k):
             try:

@@ -23,9 +23,12 @@ import json
 from typing import Optional, Tuple
 
 AAVE_V3_POOL = "0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff"
-USDC = "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"         # Aave test USDC, 6 decimals
+# The market's USDC is Circle's testnet FiatToken (only Circle's minters can
+# mint it) and its WETH is a WETH9 (deposit() wraps ETH 1:1) — which is why
+# `jdl collect sepolia` wraps WETH itself and sends you to Circle for USDC.
+USDC = "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"         # test USDC, 6 decimals
 USDC_ATOKEN = "0x460b97BD498E1157530AEb3086301d5225b91216"  # holds the Pool's USDC liquidity
-WETH = "0x1dF462e2712496373A347f8ad10802a5E95f053D"         # Aave test WETH, 18 decimals
+WETH = "0x1dF462e2712496373A347f8ad10802a5E95f053D"         # test WETH, 18 decimals
 USDC_DECIMALS = 6
 WETH_DECIMALS = 18
 
@@ -33,7 +36,12 @@ WETH_DECIMALS = 18
 BUY_FEE = 500
 SELL_FEE = 3000
 
-FAUCET_URL = "https://bridge-testnet.aave.com/faucet/?marketName=proto_arbitrum_sepolia_v3"
+USDC_FAUCET = "https://faucet.circle.com"
+ARB_SEPOLIA_ETH_FAUCETS = ("https://www.alchemy.com/faucets/arbitrum-sepolia",
+                           "https://faucet.quicknode.com/arbitrum/sepolia",
+                           "https://faucets.chain.link/arbitrum-sepolia")
+ETH_SEPOLIA_FAUCETS = ("https://cloud.google.com/application/web3/faucet/ethereum/sepolia",
+                       "https://sepolia-faucet.pk910.de")
 EXPLORER = "https://sepolia.arbiscan.io"
 
 FEE_DENOMINATOR = 1_000_000

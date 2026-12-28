@@ -914,7 +914,7 @@ def _check_read_only(check: Callable[..., None], conn: Any = connectivity) -> No
 
     try:
         source = _REQUIRED_METHOD_SOURCE.read_text(encoding="utf-8")
-    except OSError as exc:  # pragma: no cover - only on a non-checkout install
+    except OSError:  # pragma: no cover - only on a non-checkout install
         check(True, "source scan skipped (connectivity.py not readable)")
         return
     check("private_key" not in source.lower(),

@@ -101,6 +101,30 @@ def main():
     check(wl.verify_lane_ownership(eth_call_fails, lane) is None,
           "verify_lane_ownership: None (not a hard error) when RPC read fails")
 
+    # ── check_lane_ownership: the same read, with the three outcomes separated ──
+    check(wl.check_lane_ownership(eth_call_matches, lane).status == wl.OWNERSHIP_MATCH,
+          "check_lane_ownership: match when owner() is the lane wallet")
+    mismatch = wl.check_lane_ownership(eth_call_mismatch, lane)
+    check(mismatch.status == wl.OWNERSHIP_MISMATCH
+          and mismatch.owner.lower() == "0x" + "11" * 20,
+          "check_lane_ownership: mismatch carries the actual owner")
+    check("OwnableUnauthorizedAccount" in mismatch.detail,
+          "check_lane_ownership: mismatch detail says what will happen")
+    unverified = wl.check_lane_ownership(eth_call_fails, lane)
+    check(unverified.status == wl.OWNERSHIP_UNVERIFIED,
+          "check_lane_ownership: an RPC failure is unverified, not a mismatch")
+    check("ConnectionError" in unverified.detail and "rpc down" not in unverified.detail,
+          "check_lane_ownership: unverified detail names the exception type only (no URL-bearing message)")
+    short = wl.check_lane_ownership(lambda tx: b"\x00" * 8, lane)
+    check(short.status == wl.OWNERSHIP_UNVERIFIED and "not an address" in short.detail,
+          "check_lane_ownership: a short owner() return is unverified")
+    dumped = mismatch.to_dict()
+    check(KEY_0 not in str(dumped) and "priv_key" not in dumped,
+          "LaneOwnership.to_dict never contains key material")
+    check(wl.verify_lane_ownership(eth_call_matches, lane) is None
+          and wl.verify_lane_ownership(eth_call_fails, lane) is None,
+          "verify_lane_ownership behaviour is unchanged (delegates to the new check)")
+
     # ── the fallback lane enforces the same empty-contract rule as the loop ──
     # PRIVATE_KEY with no FLASH_CONTRACT_ADDRESS used to yield Lane(contract=""),
     # which every executor silently returned None for — indistinguishable from an

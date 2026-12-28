@@ -11,9 +11,11 @@
 #     CI) + mainnet-fork tests (advisory: they fork from an RPC that can rate-limit)
 #
 # Ideal on UserLAnd / Ubuntu / WSL / macOS (glibc), where the whole polyglot
-# stack runs. On Termux (Bionic libc) only the Python suite applies — Rust/Node/
-# Foundry are skipped by design (see POLYGLOT.md), so there this reports the
-# others as SKIP.
+# stack runs. On Termux/Android (Bionic libc) the Python engine is the supported
+# path: Hardhat's EDR + solidity-analyzer native addons have no android-arm64
+# build, so the Solidity suite is reported as SKIP (CI still gates it on
+# ubuntu-latest). Rust and Node still run when their toolchains are installed
+# (see POLYGLOT.md).
 #
 # Usage:
 #   bash scripts/run-all-tests.sh            # run everything, print a summary
@@ -58,6 +60,15 @@ record() { # name  status  blocking(1/0)
     R_NAME+=("$1"); R_STATUS+=("$2"); R_BLOCKING+=("$3")
     if [ "$2" = "FAIL" ] && [ "$3" = "1" ]; then FAILED=$((FAILED+1)); fi
     if [ "$2" = "SKIP" ] && [ "$3" = "1" ] && [ "$STRICT" = "1" ]; then FAILED=$((FAILED+1)); fi
+}
+
+# Termux is detected by its RUNTIME env, not by the /data/data/com.termux path
+# (a co-installed UserLAnd can see that host dir but is a glibc userspace).
+is_termux() {
+    [ -n "${TERMUX_VERSION:-}" ] && return 0
+    case "${PREFIX:-}" in *com.termux*) return 0 ;; esac
+    case "$(command -v pkg 2>/dev/null)" in */com.termux/*) return 0 ;; esac
+    return 1
 }
 
 echo -e "${CYAN}${BOLD}"
@@ -131,6 +142,13 @@ fi
 if [ "$QUICK" = "1" ]; then
     hdr "solidity — SKIPPED (--quick)"
     record "solidity (compile)" SKIP 0
+elif is_termux; then
+    hdr "solidity — SKIPPED on Termux/Android (no Hardhat native EDR/solidity-analyzer build)"
+    echo -e "  ${YELLOW}Hardhat 2.x's EDR + solidity-analyzer addons ship no android-arm64 binary,${RESET}"
+    echo -e "  ${YELLOW}so compile/test cannot run on Bionic libc. CI gates both on ubuntu-latest${RESET}"
+    echo -e "  ${YELLOW}(.github/workflows/ci.yml); use --strict to make this SKIP fail locally.${RESET}"
+    record "solidity (compile)" SKIP 1
+    record "solidity (unit)" SKIP 1
 elif command -v npm >/dev/null 2>&1 && [ -f "$REPO_DIR/contracts/package.json" ]; then
     hdr "solidity — Hardhat compile"
     if ( cd "$REPO_DIR/contracts" && { npm ci || npm install; } && npm run compile ); then

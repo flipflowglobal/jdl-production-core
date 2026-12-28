@@ -40,7 +40,19 @@ any other tooling is installed directly via pip/cargo/npm/curl.
 ┌──────────────────────────────────────────────────┐
 │   python/jdl_flash/  —  Termux engine (package)    │
 │   flash_loan_engine.py  · terminal UI, scan/exec   │
+│   dryrun.py      · `jdl dryrun`: mainnet paper     │
+│                    trades, execution forced off    │
+│   dryrun_tui.py  · Dry-Run Cycle dashboard ([d]):  │
+│                    paper trades, win/loss, training│
+│   training_page.py · `jdl training`: read-only     │
+│                    view of the training ledger     │
+│   ops.py         · one-shot `jdl` engine ops:      │
+│                    scan/quote/size/fx/lanes/risk…  │
+│   learning_loop.py · quote/gate/outcome ledger     │
 │   config.py      · typed, validating env readers   │
+│   venues.py      · USDC/WETH pools on 4 exchanges  │
+│   fx_engine.py   · currency loops USDC→…→USDC      │
+│   fx_patterns.py · basis/peg/half-life, cadence    │
 │   risk_limits.py · pre-trade risk governor         │
 │   + advanced toolkit (real quotes only):           │
 │     advanced_math · pattern_recognition            │
@@ -108,7 +120,13 @@ with no duplicated logic. Other verbs:
 | `./start.sh test` | Run the test suite (full suite on glibc; Python-only on Termux) |
 | `./start.sh verify` | Prove the install can actually execute |
 | `./start.sh status` | Daemon liveness, executions, revenue |
-| `./start.sh update` | `git pull` + reinstall |
+| `./start.sh dryrun` | Mainnet paper-trade cycles (`jdl dryrun`): live Arbitrum One quotes, execution forced off, nothing broadcast, no receiver needed |
+| `./start.sh training` | Read-only training-data page (`jdl training`) |
+| `./start.sh update` | `git pull` + reinstall + re-wire `.env` + refresh the learning/risk schema |
+| `./start.sh pro` | Advanced 8-module integrator |
+| `./start.sh daemon` | Headless engine loop (no menu) |
+| `./start.sh scan\|quote\|edges\|size\|triangular\|fx\|analytics\|calldata\|protocols\|revenue` | One-shot read-only engine operations (`jdl --help`) |
+| `./start.sh reconcile\|lanes\|risk\|env\|config\|edge-reality` | Inspection: stuck funds, lanes, risk gate, `.env` states, effective config, edge-reality report |
 
 Extra args pass through: `./start.sh setup --no-start`, `./start.sh test --quick`.
 
@@ -150,25 +168,110 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 |---------|--------------|
 | `jdl run` | Launch the interactive engine (same as `flashloan`) |
 | `jdl start flashloan` | Plain-English alias for `jdl run` |
-| `jdl pro` | Launch the advanced 8-module integrator (same as `flashpro`) |
+| `jdl pro` | Launch the advanced 8-module integrator (same as `flashpro`; menu `[10]` opens the Dry-Run Cycle Dashboard) |
 | `jdl swarm` | Run the always-on parallel scanner in the foreground (unattended, no menu) |
 | `jdl supervisor [engine\|swarm]` | Run a target under the auto-restart supervisor (default: engine) |
 | `jdl wallet new` | Create the owner key on this device; prints only the address (`--replace` backs up first) |
 | `jdl wallet address` | Show the address of the key in `~/jdl/.env` |
 | `jdl deploy receiver` | Deploy `NexusFlashReceiver.sol` (wallet pays gas) |
-| `jdl deploy gelato` | Deploy it gaslessly via Gelato 1Balance |
+| `jdl deploy gelato` | Deploy it gaslessly via Gelato 1Balance — currently unavailable: Gelato retired the relay it uses ([note](README_FLASH.md#gelato-status)) |
 | `jdl deploy mock-router [--withdraw]` | Arbitrum Sepolia: deploy/seed (or drain) the test swap router |
+| `jdl collect sepolia [--borrow] [--test]` | Put test ETH, USDC and WETH in your wallet (wraps, bridges from Ethereum Sepolia, borrows, or points at faucets and waits); `--test` then runs the Sepolia system test |
 | `jdl testnet-flash` | Arbitrum Sepolia: one real flash loan through your receiver, verified on-chain |
 | `jdl ready` | Go-live checklist — every precondition for live trading, with what's missing |
 | `jdl golive [status\|stop] [--from STEP] [--dry-run-hours H]` | Every go-live step in order, check → fix → re-check, resumable (`scripts/golive.sh` = `jdl update` + this) |
 | `jdl connectivity` | Prove each runtime reaches the chain and is on the right chain id |
 | `jdl status` | One-shot snapshot: daemon liveness, execution count, revenue |
+| `jdl dryrun [--cycles N] [--interval SEC] [--json] [--train-report]` | Run mainnet paper-trade cycles with execution forced off for the whole run: prices live Arbitrum One mainnet values through a contract-free scanner (no deployed contract or receiver address required) and reports the simulated outcome the trade would have had if executed on mainnet — live QuoterV2 quotes, Aave 0.05% premium and live gas — never broadcast and never realized revenue. Trades are sized against a persistent simulated paper account (100,000 USD default starting balance, `PAPER_BALANCE_USD`), checked with risk-adjusted decision math (exact Beta posterior edge confidence, exponential-utility certainty equivalent, fractional Kelly with ruin cap, historical-simulation CVaR, balance notional cap) and approved trades book their simulated net P&L to that account. Prints each cycle's result (`OFFLINE` / `NO_EDGE` / `DRY` / `ERROR`) and explicit `paper_trade`, `decision` and `paper_account` objects in `--json`; `OFFLINE` means no live Arbitrum One mainnet RPC answered (never `TESTNET`, data is never fabricated). Persists quotes/decisions as `dry_run=1` / `live_exec=0`. `--train-report` then prints the read-only learning snapshot. `--cycles 0` runs until Ctrl+C, `--interval` overrides the daemon cadence, `--json` emits NDJSON. The dashboard version is the engine menu `[d]` (`Dry-Run Cycle Dashboard & Training`) or `jdl pro` menu `[10]` (`Dry-Run Cycle Dashboard`), which shows every cycle result and keeps all session results for review |
+| `jdl training [--host H] [--port P] [--refresh SEC] [--limit N] [--db PATH] [--out FILE] [--json]` | Read-only page (`/`) + `/data.json` over the learning loop's training data (quotes, gate decisions, risk outcomes, route allocation); never creates or migrates the database. `--out` writes one HTML page and exits, `--json` prints the model and exits |
+| `jdl scan [--loan USD] [--json]` | One live best round trip at a loan size; read-only (no ledger writes) |
+| `jdl quote [--loan USD] [--json]` | Both directions of every scanned pool |
+| `jdl edges [--loan USD] [--json]` | Every pool pair's round-trip profit, ranked (losses included) |
+| `jdl size [--lo USD] [--hi USD] [--json]` | Most profitable loan size in a range |
+| `jdl triangular [--start SYM] [--amount USD] [--json]` | 3-hop A→B→C→A route enumeration |
+| `jdl fx [--json]` | Currency-loop graph, closest loops, pair basis/peg signals |
+| `jdl analytics [--samples N] [--json]` | Pattern score, Hurst and volatility regime on a live WETH/USDC series |
+| `jdl calldata [--loan USD] [--json]` | Encode the best route into `initiateFlashLoan` calldata |
+| `jdl protocols [--json]` | Ranked lending sources with live liquidity |
+| `jdl revenue [--limit N] [--json]` | Confirmed revenue and recent ledger rows |
+| `jdl config [--json]` | Effective configuration with every secret redacted |
+| `jdl risk [status\|reset] [--json]` | Risk gate status, or reset the breaker (never the halt file or the daily ledger) |
+| `jdl lanes [--verify] [--json]` | Execution lanes and contract ownership; never prints a key. Exit 0 = configured/verified, 1 = error/mismatch, 2 = unverified |
+| `jdl reconcile [--contract ADDR] [--warn-usd N] [--json]` | Check the receiver for stuck funds |
+| `jdl env [status\|wire]` | `.env` key states (never values), or fill them from other `.env` files on this machine |
+| `jdl daemon` | Run the engine loop headless (no menu; what the supervisor runs) |
+| `jdl edge-reality [--json] [--db PATH] [--log PATH] [--env PATH] [--gas-usd N]` | Read-only edge-reality report from daemon logs + ledger |
 | `jdl show flashloans [--interval N] [--once]` | Stream live activity/logs (`--once` for a single snapshot) |
 | `jdl integrate [--watch] [--interval N]` | Verify wiring: `.env`, RPC, contract, daemon (`--watch` loops) |
 | `jdl install` | Detect platform, install every dependency (python/node/hardhat/foundry/rust), auto-wire `.env` |
 | `jdl install-swarm-boot` | Install the always-on scanner's boot hook (Termux:Boot, or manual steps elsewhere) |
-| `jdl update [--force]` | `git pull` + reinstall — brings `jdl`/`flashloan`/`flashpro` up to date |
+| `jdl update [--force]` | `git pull` + reinstall + re-wire `.env` + refresh the learning/risk schema — brings `jdl`/`flashloan`/`flashpro` and their state up to date |
 | `jdl test [system] [--filter STR]` | Run the full test suite (same suites CI runs); `system` also auto-heals `.env` and retries |
+
+### Dry-Run Cycle Dashboard (engine `[d]` · `jdl pro` `[10]`)
+
+Dry-run scanning is built into the dashboard. Both terminal menus expose the same
+interactive **Dry-Run Cycle Dashboard** (`python/jdl_flash/dryrun_tui.py`),
+which drives the real `dryrun.run_cycles` path with `LIVE_EXECUTION` forced off
+and the scanner's dry-run flag forced on for every cycle, so nothing can
+broadcast. For the run it swaps in a **contract-free Arbitrum One mainnet**
+scanner (`prepare_paper_market`), so live mainnet quotes are paper-traded even
+when the install is configured for Sepolia, and no deployed contract or receiver
+address is required; the original feed/scanner and flags are restored in
+`finally`. If no live mainnet RPC answers, cycles report `OFFLINE` (never
+`TESTNET`, and no data is invented). `jdl dryrun` remains the headless/scriptable
+entry to the same cycle path.
+
+Use `[1]` for one mainnet paper-trade cycle, `[2]` for N mainnet paper-trade
+cycles, `[3]` for the automated mainnet paper-trade loop until Ctrl+C (using the
+`[4]` interval, blank = the daemon's market-aware cadence), `[5]` for the session
+results ledger and `[6]` for the read-only learning snapshot.
+
+- **Every result is shown in the dashboard.** Each cycle is streamed as its own
+  outcome row as it completes, including cycles produced by the automated loop
+  (`[3]`). The session ledger (`[5]`) lists **all** results from the session with
+  no row cap, and the dashboard session summary aggregates every cycle.
+- **The system learns from every result.** Each real quote and gate decision is
+  persisted to the learning ledger with `dry_run=1` / `live_exec=0`, so paper
+  trades train the same learning loop as live operation. Training deltas are read
+  before and after each run (`quotes`, `clears`, gate decisions, quoted net,
+  ledger totals), and `[6]` shows the read-only snapshot (`jdl training` serves
+  the same data).
+- **The simulated mainnet outcome is explicit.** Each outcome row is built from
+  the real cycle result and shows its paper value at quoted prices (`WIN` when
+  net > 0, `LOSS` when net < 0, `FLAT` at 0), the EV gate verdict and expected
+  value, what the live engine would do with it — `EXECUTE` (value = the quote
+  net) only when an edge cleared `MIN_PROFIT_USD`, the EV gate allowed it and the
+  paper risk decision approved it; otherwise `SKIP` at `$0` (avoided loss /
+  skipped positive quote, with `paper decision denied: CODE` on a risk denial) —
+  and its `PAPER` status (`WOULD_EXECUTE`, `GATE_DENIED`, `GATE_UNAVAILABLE`,
+  `BELOW_FLOOR`, `NO_OPPORTUNITY`, `RISK_DENIED`, `INSUFFICIENT_BALANCE`).
+  `NO DATA` appears when no live mainnet quote was returned (`OFFLINE`/`ERROR`).
+  The summary splits **PAPER IF EXECUTED ON MAINNET** (the simulated result if
+  the trade had been executed on mainnet, after the Aave premium and live gas),
+  **PAPER TRADE (simulated, Arbitrum One mainnet)** aggregates, and **PAPER
+  DECISION (floor + EV gate)**. In `--json` the same valuation is attached as
+  `paper_trade` with `simulated`, `paper`, `broadcast: false`, `realized: false`
+  and `requires_contract: false`.
+- **Simulated paper bankroll and risk decision.** Dry-run trades use a
+  persistent simulated paper account on chain 42161, initialized at
+  `PAPER_BALANCE_USD` (default 100,000 USD) and stored in the engine SQLite
+  ledger (`paper_accounts` / `paper_trades`). Scan sizing is capped by the
+  balance (`REAL_LOAN_USD` or `MAXIMISE_REVENUE` sizing, and FX loops) and a
+  zero balance skips scanning. Each clearing edge is evaluated by
+  `paper_decision.py`: EV gate, exact regularized-incomplete-beta posterior
+  `P(edge > break-even)`, exponential-utility certainty equivalent, fractional
+  Kelly with a Gottlieb ruin bound, empirical historical-simulation CVaR over
+  observed route quote nets (fallback: worst-case gas) and the balance notional
+  cap. Approved trades keep `WOULD_EXECUTE` and book their simulated net P&L to
+  the account (`paper_account` snapshot in the result and `PAPER ACCOUNT` line
+  on the dashboard); denied trades become `RISK_DENIED`, `GATE_DENIED` or
+  `INSUFFICIENT_BALANCE`, show `SKIP` with `paper decision denied: CODE`, and
+  book nothing.
+- **Never realized revenue.** Everything on the dashboard is a **simulated paper
+  projection from live Arbitrum One mainnet quotes** — never broadcast and never
+  written as revenue: no execution row is recorded. The simulated balance is
+  paper capital, not a wallet balance.
 
 ### Console scripts (from `python/pyproject.toml`)
 
@@ -183,6 +286,8 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 | Command | What it does |
 |---------|--------------|
 | `bash setup.sh` | Install only |
+| `bash setup.sh update` | Pull + reinstall + re-wire `.env` + refresh the schema (`jdl update`; a full install if nothing is installed yet) |
+| `bash setup.sh rebuild` | Fast refresh of an existing install: package, native extension, `.env`, schema, import check |
 | `bash setup.sh run` | Install + launch engine (`jdl start flashloan`) |
 | `bash setup.sh test` | Install + run the full test suite (`jdl test`) |
 | `bash setup.sh termux` | Termux-specific guided install |
@@ -192,7 +297,7 @@ Installed by `pip install -e python/`. Run `jdl --help` or `jdl <command> --help
 
 | Command | What it does |
 |---------|--------------|
-| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (83/83) |
+| `python3 -m jdl_flash.test_flash_engine` | Flash engine suite (128/128) |
 | `python3 -m jdl_flash.test_swarm_runtime` | Swarm runtime suite |
 | `python3 -m jdl_flash.test_bot_swarm` | Bot swarm suite |
 | `python3 -m jdl_flash.test_wallet_lanes` | Wallet-lanes suite |
@@ -331,7 +436,7 @@ malformed values; see `config.py`.
 | Suite | Command | Result |
 |-------|---------|--------|
 | **Full suite (all languages, mirrors CI)** | `bash scripts/run-all-tests.sh` | python + rust + node + solidity |
-| Python engine | `python3 -m jdl_flash.test_flash_engine` | 83/83 |
+| Python engine | `python3 -m jdl_flash.test_flash_engine` | 128/128 |
 | Config readers | `python3 jdl_flash/test_config.py` | 62/62 |
 | Risk governor | `python3 jdl_flash/test_risk_limits.py` | 224/224 |
 | Python (everything — same as CI) | `jdl test` | all suites |
@@ -357,6 +462,7 @@ revenue lands in your wallet per trade — there is no balance to withdraw later
 | `jdl status` · engine menu `[4]` | Recorded net profit and execution history |
 | Engine menu `[r]` | Stuck-funds check: any non-dust token balance left in the receiver means a sequence failed part-way — recover it with `rescueTokens()` / `rescueETH()` |
 | Engine menu `[c]` · `jdl integrate` | Live RPC, chain-id and contract wiring check |
+| Engine menu `[d]` · `jdl pro` `[10]` | Dry-Run Cycle Dashboard: live Arbitrum One mainnet paper-trade cycles (contract-free, no receiver needed) with execution forced off, every cycle result shown and retained in the session ledger, per-outcome simulated paper win/loss value after Aave premium + live gas, live floor + EV-gate decision/value, risk-adjusted paper decision (posterior edge confidence, certainty equivalent, Kelly + ruin cap, historical CVaR) booked to the persistent simulated paper account (100,000 USD default starting balance), and learning-ledger delta from persisted `dry_run=1` results (simulated projection only, never broadcast and never realized revenue) |
 
 ## License
 

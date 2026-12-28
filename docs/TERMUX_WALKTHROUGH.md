@@ -172,10 +172,30 @@ You get the interactive terminal dashboard. Menu options:
 | `[7]` | Configuration |
 | `[8]` | Run tests (or from a shell: `jdl test`) |
 | `[9]` | Flash-loan sources with live liquidity (the receiver uses Aave V3) |
+| `[d]` | **Dry-Run Cycle Dashboard & Training** — in-dashboard mainnet paper trades from live Arbitrum One quotes; every cycle result shown and retained, learning from persisted results |
 | `[0]` | Exit |
 
-The full menu (`[c]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
+The full menu (`[c]`, `[d]`, `[x]`, `[q]`, `[o]`, `[t]`, `[v]`, `[s]`, `[r]`) is described in
 [`README_FLASH.md`](README_FLASH.md#run).
+
+Dry-run scans live in the dashboard. Press **`[d]`** to run mainnet paper-trade
+cycles with execution forced off: each cycle prices live Arbitrum One mainnet
+values through a contract-free scanner (no deployed contract or receiver address
+needed) and shows the simulated outcome the trade would have had if executed on
+mainnet (after the Aave premium and live gas) — `[1]`/`[2]`/`[3]` run one, N, or
+automated continuous cycles, every result is streamed to the dashboard as it
+completes, and `[5]` shows all results from the session (no row cap). Trades are
+sized against a persistent simulated paper account starting at 100,000 USD
+(`PAPER_BALANCE_USD`) and judged with risk-adjusted decision math (exact Beta
+posterior edge confidence, exponential-utility certainty equivalent, fractional
+Kelly with ruin cap, historical-simulation CVaR, balance notional cap); approved
+trades book their simulated net P&L to that account, which persists across
+cycles and runs, while denied trades show `SKIP` with the decision code. Each
+quote and gate decision is persisted with `dry_run=1` / `live_exec=0` so the
+system learns from the results; `[6]` shows the read-only training snapshot.
+Nothing is broadcast and the simulated result is never realized revenue (the
+paper balance is not a wallet balance); `OFFLINE` means no live Arbitrum One
+mainnet RPC answered (never `TESTNET`, no fabricated data).
 
 Press **`[9]`** first to confirm live on-chain protocol discovery is working, then
 **`[2]`** to scan for opportunities.
@@ -259,11 +279,14 @@ nohup bash ~/projects/jdl-production-core/scripts/start-swarm-daemon.sh &
 
 ```bash
 cd ~/projects/jdl-production-core
-jdl update                            # git pull --ff-only + reinstall, one command
+jdl update                            # pull + reinstall + re-wire .env + refresh the learning/risk schema
 bash scripts/security-audit.sh        # optional: quick secret/config audit after updating
 ```
 
 `jdl update` refuses to pull over uncommitted local changes unless you pass `--force`.
+From the repo, `bash setup.sh update` runs the same sequence (and a full install if
+nothing is installed yet). `bash setup.sh rebuild` is the faster refresh when the
+code is already pulled (package, native extension, `.env`, schema, import check).
 
 ---
 
@@ -329,6 +352,10 @@ termux-wake-lock                      # prevent CPU sleep (needs Termux:API)
 nohup jdl supervisor &                # auto-restart daemon
 jdl show flashloans                   # stream live activity (from a 2nd shell)
 jdl status                            # one-shot: daemon liveness, execs, revenue
+jdl config                            # effective config, every secret redacted
+jdl risk                              # risk gate: breaker, daily P&L, kill switch
+jdl lanes                             # execution lanes (--verify reads owner() on-chain)
+jdl reconcile                         # stuck funds in the receiver
 pkill -f 'jdl supervisor'             # stop the daemon
 
 # ── Always-on across reboots ───────────────────────────────────
@@ -336,7 +363,7 @@ bash setup.sh swarm-boot              # install Termux:Boot hook (needs Termux:B
 nohup bash ~/projects/jdl-production-core/scripts/start-swarm-daemon.sh &   # start now
 
 # ── Maintenance ────────────────────────────────────────────────
-cd ~/projects/jdl-production-core && jdl update   # git pull + reinstall
+cd ~/projects/jdl-production-core && jdl update   # pull + reinstall + re-wire .env + schema
 bash scripts/security-audit.sh                    # quick secret/config audit
 jdl --help                                        # list every jdl subcommand
 ```

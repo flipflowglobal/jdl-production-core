@@ -146,7 +146,7 @@ bash scripts/termux-verify.sh --quick && bash scripts/start-swarm-daemon.sh
 4. **Keep alive** — `termux-wake-lock` (needs Termux:API) so Android doesn't suspend it.
 5. **Survive reboots** — `bash setup.sh swarm-boot` installs a Termux:Boot hook (needs the
    Termux:Boot app). See the [walkthrough](TERMUX_WALKTHROUGH.md#step-8--optional-always-on-across-reboots).
-6. **Update** — `jdl update` (git pull + reinstall); re-run `termux-verify.sh` afterward to
+6. **Update** — `jdl update` (pull + reinstall + re-wire `.env` + refresh the learning/risk schema); re-run `termux-verify.sh` afterward to
    confirm the update didn't break execution.
 
 ---
