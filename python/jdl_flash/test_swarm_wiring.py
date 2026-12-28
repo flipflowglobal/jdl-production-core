@@ -17,9 +17,15 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from jdl_flash.test_db_guard import IsolatedDatabase
+
+_SUITE_DB = IsolatedDatabase(prefix="jdl_swarm_wiring_test_")
+
 import jdl_flash.flash_loan_engine as e
 from jdl_flash.risk_limits import RiskGovernor
 from eth_account import Account
+
+_SUITE_DB.apply_to(e)
 
 KEY_A = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 KEY_B = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690e"

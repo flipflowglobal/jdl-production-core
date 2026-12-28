@@ -292,8 +292,8 @@ def load_training_data(
         return _state_data(
             path, STATUS_MISSING,
             f"Database not found: {path}. Nothing has been recorded on this "
-            "device yet — run `jdl dryrun` (real quotes, nothing broadcast) or "
-            "let the engine cycle to create it.",
+            "device yet — run `jdl dryrun` (live Arbitrum One mainnet paper "
+            "trades, nothing broadcast) or let the engine cycle to create it.",
             limit_n, generated,
         )
 
@@ -354,7 +354,8 @@ def load_training_data(
         message = (
             f"Ledger readable at {path} but no training data has been recorded yet "
             "(0 quotes, 0 decisions, 0 risk events). Run `jdl dryrun --cycles 1` "
-            "(real quotes, nothing broadcast) or let the engine cycle to populate it."
+            "(live mainnet paper trades, nothing broadcast) or let the engine cycle "
+            "to populate it."
         )
     else:
         status = STATUS_OK

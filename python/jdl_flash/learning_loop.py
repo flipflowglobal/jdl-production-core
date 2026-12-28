@@ -84,6 +84,7 @@ __all__ = [
     "record_quote_observation",
     "record_decision",
     "outcome_counts",
+    "recent_quote_nets",
     "landability_gate",
     "evaluate_trade",
     "route_stats",
@@ -484,6 +485,49 @@ def outcome_counts(
     route_s = None if route is None else _text("route", route)
     with _connection(db_path, connection) as con:
         return _outcome_counts_conn(con, route_s)
+
+
+def recent_quote_nets(
+    *,
+    route: str,
+    chain_id: Optional[int] = None,
+    limit: int = 200,
+    db_path: _DBType = None,
+    connection: Optional[sqlite3.Connection] = None,
+) -> List[float]:
+    """Recent real quote net values (``profit_usd - gas_usd``) for a route.
+
+    Newest first, at most ``limit`` rows. Used by the paper-trade decision
+    layer as the empirical tail sample for historical-simulation CVaR. Reads
+    only persisted ``quote_observations`` written from real QuoterV2 quotes;
+    a missing table returns ``[]`` rather than raising. ``chain_id`` filters
+    to one market when supplied. Complexity: O(log n + k) with the
+    ``(route, ts)`` index for k <= ``limit`` rows.
+    """
+    route_s = _text("route", route)
+    lim = _count("limit", limit, minimum=1)
+    cid = None if chain_id is None else _count("chain_id", chain_id, minimum=0)
+    with _connection(db_path, connection) as con:
+        if not _table_exists(con, "quote_observations"):
+            return []
+        if cid is None:
+            rows = con.execute(
+                "SELECT net_usd FROM quote_observations WHERE route = ? "
+                "ORDER BY ts DESC, id DESC LIMIT ?",
+                (route_s, lim),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT net_usd FROM quote_observations WHERE route = ? "
+                "AND chain_id = ? ORDER BY ts DESC, id DESC LIMIT ?",
+                (route_s, cid, lim),
+            ).fetchall()
+    out: List[float] = []
+    for (value,) in rows:
+        number = float(value)
+        if math.isfinite(number):
+            out.append(number)
+    return out
 
 
 @dataclass(frozen=True)

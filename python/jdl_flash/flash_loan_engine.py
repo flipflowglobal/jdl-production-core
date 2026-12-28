@@ -10,6 +10,7 @@
 import asyncio
 import inspect
 import json
+import math
 import os
 import sys
 import time
@@ -73,8 +74,8 @@ try:
     def _eth_call(w3, tx, block='latest'):
         return w3.eth.call(tx, block_identifier=block)
     def _wait_receipt(w3, tx_hash, timeout=180):
-        try: return w3.eth.wait_for_transaction_receipt(tx_hash, timeout=timeout)
-        except AttributeError: return w3.eth.waitForTransactionReceipt(tx_hash, timeout=timeout)
+        from jdl_flash.sent_trades import wait_for_receipt
+        return wait_for_receipt(w3, tx_hash, timeout)
 except ImportError:
     WEB3_OK = False
     def _w3_cs(a): return a
@@ -161,6 +162,7 @@ load_dotenv(os.path.expanduser('~/jdl/.env'))
 from jdl_flash.config import env_bool, env_float, env_int
 from jdl_flash import config as _config
 from jdl_flash.env_autowire import is_valid_private_key
+from jdl_flash import sent_trades
 from jdl_flash import venues
 
 def _env(*names, default=''):
@@ -192,7 +194,7 @@ SWARM_CONTRACTS = _env('SWARM_CONTRACTS', default='')
 # ─ RPC resolution: build a PRIORITISED list with automatic failover ─
 # Order: your Alchemy key → your RPC_URL → RPC_URLn → RPC_FALLBACKS →
 # built-in public endpoint pool (last resort, several Arbitrum endpoints).
-# get_w3() tries each in turn and uses the first that actually connects, so one
+# get_w3() pools all of them and moves a request on when one fails, so one
 # provider rate-limiting or going down never takes the engine offline.
 def _valid_rpc(u: str) -> bool:
     return bool(u) and 'YOUR_ALCHEMY' not in u and 'YOUR_KEY' not in u and ' ' not in u.strip()
@@ -292,6 +294,14 @@ _STEP_TUPLE = '(uint8,address,address,address,uint24,uint256,uint8,uint8,bytes32
 
 REAL_LOAN_USD   = env_float('REAL_LOAN_USD', default=10_000.0, minimum=0.0)
 
+# Simulated USD bankroll for dry-run paper trades. The persistent paper account
+# (paper_account.py) starts here, every dry-run trade's notional is capped by
+# its current balance, and approved simulated net P&L is booked back to it.
+# Paper-only capital: never a wallet balance, never broadcast, never realized.
+PAPER_STARTING_BALANCE_USD = env_float(
+    'PAPER_BALANCE_USD', 'PAPER_STARTING_BALANCE_USD',
+    default=100_000.0, minimum=0.0)
+
 # ── Real data only ──────────────────────────────────────────────────────────
 # Every opportunity comes from live on-chain quotes; there is no simulated
 # scanner on any network. The scan routes are Arbitrum One pools (QuoterV2 and
@@ -300,6 +310,11 @@ REAL_LOAN_USD   = env_float('REAL_LOAN_USD', default=10_000.0, minimum=0.0)
 # rather than quoting addresses that hold no code there. Real Sepolia flash
 # loans run through `jdl testnet-flash` (docs/SEPOLIA_DRYRUN.md).
 SEPOLIA_CHAIN_ID = 421614
+# Dry-run paper trades are ALWAYS priced against live Arbitrum One mainnet
+# pools (QuoterV2), independent of the configured CHAIN_ID and with no
+# deployed receiver required: the result is what the trade would have returned
+# if executed on mainnet. It is explicitly simulated and never broadcast.
+PAPER_MAINNET_CHAIN_ID = 42161
 IS_TESTNET  = CHAIN_ID == SEPOLIA_CHAIN_ID
 
 _SUPPORTED_CHAIN_IDS = (42161, SEPOLIA_CHAIN_ID)  # Arbitrum One, Arbitrum Sepolia
@@ -498,41 +513,97 @@ DB_PATH  = DATA_DIR / 'flash.db'
 #  SHARED WEB3 + LIVE CHAIN STATUS
 # ─────────────────────────────────────────────
 _W3_SINGLETON = None
+_W3_LOCK      = threading.Lock() # one pool, however many swarm threads ask first
 ACTIVE_RPC    = RPC_ARB          # the endpoint actually serving requests
+_PAPER_W3_SINGLETON = None       # Arbitrum One mainnet connection for paper pricing
+def _connect_pool(endpoints, chain_id: int, on_active=None):
+    """A Web3 over every endpoint that answers on `chain_id`, or None (rpc_pool)."""
+    from jdl_flash.rpc_pool import connect_pool
+    pool = connect_pool(endpoints, chain_id, on_active=on_active)
+    if pool is None:
+        return None
+    w3 = Web3(pool)
+    _inject_poa(w3)
+    # web3's 'validation' layer asks for eth_chainId before every eth_call, which
+    # doubles each quote's latency. The pool has already checked the chain, and
+    # signed transactions carry their own chainId.
+    try:
+        w3.middleware_onion.remove('validation')
+    except Exception:
+        pass
+    return w3
+
+
+def _set_active_rpc(url: str) -> None:
+    global ACTIVE_RPC
+    w3 = _W3_SINGLETON
+    if w3 is not None and url in w3.provider.urls:      # not a pool since replaced
+        ACTIVE_RPC = url
+
+
 def get_w3():
-    """Connect with automatic failover: try each RPC in RPC_ENDPOINTS and reuse
-    the first that genuinely connects. One provider being down/rate-limited never
-    takes the engine offline — it transparently falls through to the next."""
-    global _W3_SINGLETON, ACTIVE_RPC
+    """The engine's connection: all RPC_ENDPOINTS that answer on CHAIN_ID, pooled.
+    A provider being down, slow or rate-limited moves the request to the next one
+    instead of taking the engine offline. None when no endpoint answers."""
+    global _W3_SINGLETON
     if not WEB3_OK:
         return None
-    if _W3_SINGLETON is not None:
+    with _W3_LOCK:
+        if _W3_SINGLETON is None:
+            w3 = _connect_pool(RPC_ENDPOINTS, CHAIN_ID, _set_active_rpc)
+            if w3 is not None:
+                _W3_SINGLETON = w3
+                _set_active_rpc(w3.provider.active_url)
         return _W3_SINGLETON
-    for ep in RPC_ENDPOINTS:
-        try:
-            w3 = Web3(Web3.HTTPProvider(ep, request_kwargs={'timeout': 8}))
-            _inject_poa(w3)
-            if not _is_connected(w3):    # must actually answer, not just construct
-                continue
-            # Skip endpoints on the wrong chain (a mixed RPC pool may include other
-            # networks): only accept one whose chainId matches CHAIN_ID.
-            try:
-                if _chain_id(w3) != CHAIN_ID:
-                    continue
-            except Exception:
-                continue
-            _W3_SINGLETON = w3
-            ACTIVE_RPC = ep
-            return w3
-        except Exception:
-            continue
-    return None
 
 def reset_w3():
     """Drop the cached connection so the next get_w3() re-runs failover. Call
     after repeated RPC errors to fail over to the next endpoint at runtime."""
     global _W3_SINGLETON
     _W3_SINGLETON = None
+
+
+def paper_mainnet_rpc_endpoints(env=None) -> list:
+    """RPC endpoints for dry-run paper pricing on Arbitrum One mainnet (42161).
+
+    Always resolves the shared endpoint rules with CHAIN_ID overridden to 42161,
+    even when the process is configured for Arbitrum Sepolia: paper trades must
+    see real mainnet pools. Sepolia endpoints (the public Sepolia pool or an
+    explicit RPC_URL_SEPOLIA) are dropped as an extra guard; get_paper_w3() also
+    requires the connected chainId to report 42161.
+    """
+    from jdl_flash.rpc_endpoints import build_rpc_endpoints, PUBLIC_ARB_SEPOLIA_RPCS
+    source = dict(os.environ if env is None else env)
+    sepolia = set(PUBLIC_ARB_SEPOLIA_RPCS)
+    configured_sep = source.get('RPC_URL_SEPOLIA', '')
+    if isinstance(configured_sep, str) and configured_sep.strip():
+        sepolia.add(configured_sep.strip())
+    source['CHAIN_ID'] = str(PAPER_MAINNET_CHAIN_ID)
+    return [ep for ep in build_rpc_endpoints(source) if ep not in sepolia]
+
+
+def get_paper_w3():
+    """Connect to an Arbitrum One (42161) RPC for dry-run paper pricing.
+
+    Uses the same failover/verification discipline as get_w3() but ignores the
+    configured CHAIN_ID and accepts only an endpoint that reports chainId
+    42161. Returns None when no mainnet endpoint answers (caller reports OFFLINE
+    rather than fabricating prices).
+    """
+    global _PAPER_W3_SINGLETON
+    if not WEB3_OK:
+        return None
+    with _W3_LOCK:
+        if _PAPER_W3_SINGLETON is None:
+            _PAPER_W3_SINGLETON = _connect_pool(
+                paper_mainnet_rpc_endpoints(), PAPER_MAINNET_CHAIN_ID)
+        return _PAPER_W3_SINGLETON
+
+
+def reset_paper_w3():
+    """Drop the cached paper-mainnet connection so the next get_paper_w3() re-runs failover."""
+    global _PAPER_W3_SINGLETON
+    _PAPER_W3_SINGLETON = None
 
 _CHAIN_CACHE = {'ts': 0.0, 'data': None}
 def chain_status(force: bool = False) -> dict:
@@ -750,16 +821,18 @@ class RevenueTracker:
             realized=False, projected=None):
         """Ledger one execution. `realized` says whether profit/gas_cost were
         read from the confirmed receipt (True) or are the quote-time projection
-        (False); `projected` is the quote-time profit, kept for comparison."""
+        (False); `projected` is the quote-time profit, kept for comparison.
+        Returns the net, or None if this trade had already been booked."""
         net = profit - gas_cost
-        db_exec(
+        booked = sent_trades.book(
+            DB_PATH, tx_hash,
             'INSERT INTO executions(ts,strategy,gas_method,asset,loan_usd,profit_usd,gas_cost_usd,'
             'net_usd,tx_hash,success,realized,projected_usd) '
             'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
             (time.time(),strategy,gas_m,asset,loan,profit,gas_cost,net,tx_hash,success,
              1 if realized else 0, profit if projected is None else projected)
         )
-        return net
+        return net if booked else None
     @staticmethod
     def history(limit=20) -> list:
         """Rows of (ts, strategy, gas_method, loan_usd, profit_usd, net_usd,
@@ -777,17 +850,24 @@ class RevenueTracker:
 # ─────────────────────────────────────────────
 #  PRICE FEED
 # ─────────────────────────────────────────────
+_UNSET = object()
+
+
 class PriceFeed:
     WETH_USDC_POOL = '0xC6962004f452bE9203591991D15f6b388e09E8D0'
-    def __init__(self):
+    def __init__(self, w3=_UNSET, chain_id: Optional[int] = None):
         self.kf = KalmanPrice()
         # Real-data-only: 0.0 means "no real read yet" (never a fabricated price).
         # Display layers must check `online` and show "unavailable" rather than 0.
         self._eth: float = 0.0
         self._gas: float = 0.0
+        self._eth_at = self._gas_at = float('-inf')      # time.monotonic() of each read
         self.online: bool = False
-        # Always try to connect — public RPC works for reads even without a key.
-        self._w3 = get_w3()
+        # Default construction connects to the configured chain. An explicit
+        # w3 (including None) lets the paper market pin an Arbitrum One
+        # connection (or an explicitly offline feed) without calling get_w3().
+        self._w3 = get_w3() if w3 is _UNSET else w3
+        self.chain_id: int = int(CHAIN_ID if chain_id is None else chain_id)
 
     def eth_price(self) -> float:
         """Real ETH/USDC from the live Uniswap V3 pool. 0.0 if no real read (offline)."""
@@ -798,6 +878,7 @@ class PriceFeed:
                 s0   = pool.functions.slot0().call()
                 raw  = (s0[0]/(2**96))**2 * 1e12
                 self._eth = self.kf.update(raw)
+                self._eth_at = time.monotonic()
                 self.online = True
             except Exception:
                 pass
@@ -808,15 +889,20 @@ class PriceFeed:
         if self._w3:
             try:
                 self._gas = _gas_p(self._w3)/1e9
+                self._gas_at = time.monotonic()
                 self.online = True
             except Exception: pass
         return self._gas
 
+    REUSE_SEC = 2.0        # gas_usd() reuses prices read this recently (one cycle)
+
     def gas_usd(self, gas_units=500_000) -> float:
-        eth = self.eth_price()
+        oldest = time.monotonic() - self.REUSE_SEC
+        eth = self._eth if self._eth_at >= oldest else self.eth_price()
         if not eth:        # no real price → no fabricated gas cost
             return 0.0
-        return self.gas_gwei() * gas_units * 1e-9 * eth
+        gas = self._gas if self._gas_at >= oldest else self.gas_gwei()
+        return gas * gas_units * 1e-9 * eth
 
 # ─────────────────────────────────────────────
 #  PROTOCOL FINDER
@@ -952,8 +1038,10 @@ class Opportunity:
 class UniV3Quoter:
     """Uniswap V3 QuoterV2.quoteExactInputSingle via a raw eth_call with hand-rolled
     calldata — avoids eth-abi tuple encoding (broken under web3 5 on Python 3.11+)."""
-    def __init__(self, w3=None):
-        self._w3 = w3 if w3 is not None else get_w3()
+    def __init__(self, w3=_UNSET):
+        # An explicit w3 (including None) is used as-is so an explicitly
+        # offline paper feed never silently connects through get_w3().
+        self._w3 = get_w3() if w3 is _UNSET else w3
     def ready(self) -> bool:
         return self._w3 is not None and WEB3_OK
     def quote(self, token_in: str, token_out: str, amount_in: int, fee: int) -> Optional[int]:
@@ -1031,11 +1119,17 @@ class RealQuoteScanner:
     # only cost RPC calls (several Arbitrum USDC/WETH pools hold a few dollars).
     MIN_POOL_USDC = 1_000.0
 
-    def __init__(self, feed: 'PriceFeed', pools=None, contract: Optional[str] = None):
+    def __init__(self, feed: 'PriceFeed', pools=None, contract: Optional[str] = None,
+                 chain_id: Optional[int] = None):
         self.feed   = feed
         self.quoter = UniV3Quoter(feed._w3)
         self._pools = list(pools) if pools is not None else None
         self._contract = CONTRACT if contract is None else contract
+        if chain_id is None:
+            chain_id = getattr(feed, 'chain_id', None)
+        if not isinstance(chain_id, int) or isinstance(chain_id, bool) or chain_id <= 0:
+            chain_id = CHAIN_ID
+        self.chain_id: int = int(chain_id)
         self._direct: Optional[bool] = None
         # The last real round-trip quote this scanner priced (even when below
         # MIN_PROFIT_USD, when no Opportunity is returned). Cleared at the start
@@ -1046,7 +1140,7 @@ class RealQuoteScanner:
         self.force_dry_run: bool = False
 
     def ready(self) -> bool:
-        return CHAIN_ID == 42161 and self.quoter.ready()
+        return self.chain_id == PAPER_MAINNET_CHAIN_ID and self.quoter.ready()
 
     # ── pools ────────────────────────────────────────────────────────────────
     def trade_mode(self) -> Optional[str]:
@@ -1096,6 +1190,31 @@ class RealQuoteScanner:
         except Exception:
             return None
 
+    _ARB_BLOCK = ('0x' + '0' * 38 + '64', bytes.fromhex('a3b1b31d'))   # ArbSys.arbBlockNumber()
+
+    def quote_pools(self, asks, block=None):
+        """Quotes for [(pool, token_in, token_out, amount_in)] in one round trip:
+        ([amount or None, ...], block they were priced at). Passing that block
+        back prices the next leg on the same chain state. A quote missing from
+        the batch is asked for on its own, at the newest block."""
+        outs, w3 = [None] * len(asks), self.quoter._w3
+        try:
+            from jdl_flash.fx_engine import multicall
+            calls = [self._ARB_BLOCK]
+            for pool, token_in, token_out, amount in asks:
+                tx = pool.quote_tx(token_in, token_out, int(amount))
+                calls.append((tx['to'], bytes.fromhex(tx['data'][2:])))
+            (ok, head), *replies = multicall(
+                lambda to, data: bytes(w3.eth.call(
+                    {'to': _w3_cs(to), 'data': '0x' + data.hex()},
+                    block_identifier='latest' if block is None else block)), calls)
+            if block is None and ok and len(head) >= 32:
+                block = int.from_bytes(head[:32], 'big')
+            outs = [venues.parse_quote(raw) if good else None for good, raw in replies]
+        except Exception as ex:
+            logging.info(f'batched quotes unavailable, asking one by one: {type(ex).__name__}')
+        return [out if out else self.quote_pool(*ask) for out, ask in zip(outs, asks)], block
+
     # ── round trips ──────────────────────────────────────────────────────────
     def roundtrip(self, loan_usdc: float, buy, sell):
         """One live USDC->WETH (on `buy`) ->USDC (on `sell`) quote: (profit_base,
@@ -1122,21 +1241,21 @@ class RealQuoteScanner:
         amount_in = int(loan_usdc * 1e6)
         aave_fee  = amount_in * 5 // 10000
         pools = self.pools()
-        buys = []
-        for p in pools:
-            w = self.quote_pool(p, USDC_NATIVE, WETH_ARB_T, amount_in)
-            if w:
-                buys.append((w, p))
+        quotes, block = self.quote_pools(
+            [(p, USDC_NATIVE, WETH_ARB_T, amount_in) for p in pools])
+        buys = [(w, p) for w, p in zip(quotes, pools) if w]
         buys.sort(key=lambda x: x[0], reverse=True)
-        cands = []
+        picks = []
         for s in pools:
             pick = next(((w, b) for w, b in buys if b != s), None)
-            if pick is None:
-                continue
-            w, b = pick
-            u = self.quote_pool(s, WETH_ARB_T, USDC_NATIVE, w)
-            if u:
-                cands.append((u - amount_in - aave_fee, b, s, u, w))
+            if pick is not None:
+                picks.append((s, *pick))
+        if not picks:
+            return [], buys
+        quotes, _ = self.quote_pools(
+            [(s, WETH_ARB_T, USDC_NATIVE, w) for s, w, _b in picks], block)
+        cands = [(u - amount_in - aave_fee, b, s, u, w)
+                 for u, (s, w, b) in zip(quotes, picks) if u]
         return cands, buys
 
     def best_roundtrip(self, loan_usdc: float):
@@ -1266,11 +1385,15 @@ class RealQuoteScanner:
         forced_dry = bool(getattr(self, 'force_dry_run', False))
         is_dry = (not LIVE_EXEC) or forced_dry
         is_live = bool(LIVE_EXEC) and not forced_dry
+        amount_in = int(loan_usdc * 1e6)
+        aave_premium_usd = (amount_in * 5 // 10000) / 1e6
+        usdc_out_usd = usdc_out / 1e6
         self.last_quote = {
             'route': route, 'loan_usd': loan_usdc, 'profit_usd': profit_usd,
             'gas_usd': gas_usd, 'net_usd': profit_usd - gas_usd,
+            'aave_premium_usd': aave_premium_usd, 'usdc_out_usd': usdc_out_usd,
             'clears_min_profit': clears, 'dry_run': is_dry, 'live_exec': is_live,
-            'chain_id': CHAIN_ID, 'buy_pool': buy.address, 'sell_pool': sell.address,
+            'chain_id': self.chain_id, 'buy_pool': buy.address, 'sell_pool': sell.address,
             'source': 'POOL_QUOTERS',
         }
         try:
@@ -1279,7 +1402,7 @@ class RealQuoteScanner:
                 route=route, loan_usd=loan_usdc, profit_usd=profit_usd,
                 gas_usd=gas_usd, clears_min_profit=clears,
                 dry_run=is_dry, live_exec=is_live,
-                chain_id=CHAIN_ID, buy_pool=buy.address, sell_pool=sell.address,
+                chain_id=self.chain_id, buy_pool=buy.address, sell_pool=sell.address,
                 source='POOL_QUOTERS', db_path=DB_PATH)
         except Exception as ex:
             logging.warning(f'quote observation not recorded: {ex}')
@@ -1305,6 +1428,97 @@ class RealQuoteScanner:
             buy_pool=buy.address if direct else None,
             sell_pool=sell.address if direct else None,
             route=route)
+
+
+def paper_market_ready(scanner) -> bool:
+    """True when `scanner` is a contract-free RealQuoteScanner ready on Arbitrum One.
+
+    The dry-run paper market needs no deployed receiver: observe-only scanning
+    (contract='') prices every pool on live mainnet (chainId 42161).
+    """
+    if not isinstance(scanner, RealQuoteScanner):
+        return False
+    if getattr(scanner, 'chain_id', None) != PAPER_MAINNET_CHAIN_ID:
+        return False
+    if getattr(scanner, '_contract', None) not in ('', None):
+        return False
+    try:
+        return bool(scanner.ready())
+    except Exception:
+        return False
+
+
+def build_paper_market(existing_feed=None):
+    """A live Arbitrum One PriceFeed for dry-run paper pricing, or None.
+
+    Reuses `existing_feed` when it is already a connected chain-42161 PriceFeed;
+    otherwise connects through get_paper_w3() (which ignores the configured
+    CHAIN_ID and verifies chainId 42161). Returns None when no mainnet endpoint
+    answers so callers report OFFLINE instead of fabricating prices.
+    """
+    if (isinstance(existing_feed, PriceFeed)
+            and existing_feed.chain_id == PAPER_MAINNET_CHAIN_ID
+            and existing_feed._w3 is not None):
+        return existing_feed
+    w3 = get_paper_w3()
+    if w3 is None:
+        return None
+    return PriceFeed(w3=w3, chain_id=PAPER_MAINNET_CHAIN_ID)
+
+
+def offline_paper_market():
+    """An explicitly offline paper market on chain 42161 (no RPC connection).
+
+    Used when the mainnet paper connection cannot be established, so dry-run
+    cycles report OFFLINE on the paper chain rather than falling back to the
+    configured (possibly Sepolia) chain.
+    """
+    feed = PriceFeed(w3=None, chain_id=PAPER_MAINNET_CHAIN_ID)
+    scanner = RealQuoteScanner(feed, contract='', chain_id=PAPER_MAINNET_CHAIN_ID)
+    return feed, scanner
+
+
+def prepare_paper_market(daemon):
+    """Attach a contract-free Arbitrum One paper market to a real daemon.
+
+    Only real ``FlashDaemon`` instances using a real ``RealQuoteScanner`` are
+    touched; custom/test daemons are left unchanged. If the daemon's scanner is
+    already a ready contract-free mainnet scanner it is reused as-is. Otherwise
+    the feed/scanner are swapped for a live mainnet paper pair (or an explicitly
+    offline paper pair when no mainnet RPC answers), so a dry-run configured for
+    any chain still paper-trades live Arbitrum One mainnet without needing a
+    deployed contract or receiver address.
+
+    Returns a restore callable; callers must invoke it in ``finally`` to put
+    back the exact original feed, scanner and announcement state (even if a
+    cycle replaced them during an offline rebuild).
+    """
+    if not isinstance(daemon, FlashDaemon):
+        return lambda: None
+    if not isinstance(getattr(daemon, 'rqs', None), RealQuoteScanner):
+        return lambda: None
+    orig_feed = daemon.feed
+    orig_rqs = daemon.rqs
+    orig_announced = bool(getattr(daemon, '_announced', False))
+    if paper_market_ready(orig_rqs):
+        return lambda: None
+
+    feed = build_paper_market(existing_feed=orig_feed)
+    if feed is not None:
+        scanner = RealQuoteScanner(feed, contract='', chain_id=PAPER_MAINNET_CHAIN_ID)
+    else:
+        feed, scanner = offline_paper_market()
+    daemon.feed = feed
+    daemon.rqs = scanner
+    daemon._announced = False
+
+    def restore() -> None:
+        daemon.feed = orig_feed
+        daemon.rqs = orig_rqs
+        daemon._announced = orig_announced
+
+    return restore
+
 
 # ─────────────────────────────────────────────
 #  ADVANCED MODULE INTEGRATION  (real quotes only)
@@ -1558,10 +1772,12 @@ class NexusExecutor:
     def send(self, opp: 'Opportunity', priv_key: Optional[str] = None,
              contract: Optional[str] = None, nonce: Optional[int] = None) -> Optional[str]:
         """Broadcast on behalf of `priv_key`/`contract` if given (multi-wallet swarm
-        lanes), else the module-configured single wallet/contract (unchanged
-        single-wallet behavior). `nonce`, when supplied by the swarm coordinator,
-        is the caller-reserved nonce for this wallet's lane and MUST be honored so
-        parallel lanes don't collide; when None we fetch it as before."""
+        lanes), else the module-configured single wallet/contract. The nonce is
+        read from the chain unless the caller passes a real one.
+
+        Returns the transaction hash if the trade was sent or MAY have been (the
+        node did not answer); only its receipt settles which. None means it was
+        certainly not sent. The trade is stored before it is sent (sent_trades)."""
         priv_key = priv_key or PRIV_KEY
         contract = contract or CONTRACT
         if not (priv_key and contract and WEB3_OK and requests is not None):
@@ -1570,10 +1786,15 @@ class NexusExecutor:
             from eth_account import Account
             w3   = get_w3()
             acc  = Account.from_key(priv_key)
+            waiting = sent_trades.open_trade(DB_PATH, CHAIN_ID, acc.address)
+            if waiting:
+                logging.info(f'NexusExecutor: {acc.address} still has trade {waiting} unresolved — not sending')
+                return None
             data = build_initiate_calldata(opp)
             if not data:
                 return None
-            tx_nonce = nonce if nonce is not None else _nonce(w3, acc.address)
+            tx_nonce = nonce if nonce is not None else sent_trades.next_nonce(
+                DB_PATH, CHAIN_ID, acc.address, _nonce(w3, acc.address))
             tx = {'to': _w3_cs(contract), 'from': acc.address, 'data': data,
                   'nonce': tx_nonce, 'chainId': CHAIN_ID, 'value': 0}
             # T3: simulate before spending any gas. Skip broadcast if it would revert.
@@ -1601,11 +1822,28 @@ class NexusExecutor:
                 return None
             signed = acc.sign_transaction(tx)
             raw    = _raw_tx(signed)
-            h      = _send_raw(w3, raw)
-            return h.hex() if hasattr(h, 'hex') else (str(h) if h else None)
+            tx_hash = sent_trades.tx_hash_of(raw)
+            if not sent_trades.reserve(DB_PATH, tx_hash, CHAIN_ID, acc.address, tx_nonce, contract, opp):
+                logging.info(f'NexusExecutor: {acc.address} already has a trade in flight — not sending')
+                return None
         except Exception as e:
             logging.warning(f'NexusExecutor: {e}')
             return None
+        # From here on the trade may exist on-chain, so an error is never "not sent".
+        _, state, error = sent_trades.broadcast(w3, raw, _send_raw)
+        if state == sent_trades.REFUSED:
+            logging.warning(f'NexusExecutor: the node refused the trade, nothing sent — {error}')
+            sent_trades.forget(DB_PATH, tx_hash)
+            return None
+        if state == sent_trades.DOUBTFUL:
+            logging.warning(f'NexusExecutor: the node refused {tx_hash} ({error}) — '
+                            f'nothing sent, unless it already had it; its receipt will be looked for')
+            sent_trades.drop(DB_PATH, tx_hash)
+            return None
+        if state == sent_trades.UNKNOWN:
+            logging.warning(f'NexusExecutor: no clear answer for {tx_hash} ({error}) — '
+                            f'treating it as sent until its receipt says otherwise')
+        return tx_hash
 
 
 class GelatoExecutor:
@@ -1813,8 +2051,117 @@ def realize_execution(tx_hash: str, route: str, opp: 'Opportunity', priv_key: st
             return profit, (est_gas_usd if gas is None else gas), True
     return opp.profit_usd, est_gas_usd, False
 
+def _confirm_sent(tx_hash: str) -> str:
+    """Wait for a sent trade:
+    'mined'     succeeded; RevenueTracker.log books it
+    'reverted'  mined and reverted (or unconfirmed with no stored record)
+    'open'      no receipt yet: unknown, left for settle_sent_trades
+    'settled'   another process has already dealt with it"""
+    status = _receipt_status(tx_hash)
+    if status == 1:
+        return 'mined'
+    if status is None and sent_trades.is_unsettled(DB_PATH, tx_hash):
+        logging.warning(f'{tx_hash} has no receipt yet — unresolved, not counted as failed')
+        return 'open'
+    if not sent_trades.finish_reverted(DB_PATH, tx_hash):
+        return 'settled'
+    logging.warning(f'{tx_hash} did not confirm status==1 — not recording revenue')
+    return 'reverted'
+
+
+def _keep_relayed(tx_hash: str, opp: 'Opportunity', priv_key: str, contract: str) -> None:
+    """Store a Gelato execution so settle_sent_trades can book it if we cannot."""
+    try:
+        sent_trades.keep_relayed(DB_PATH, tx_hash, CHAIN_ID, _wallet_of(priv_key), contract, opp)
+    except Exception as ex:
+        logging.error(f'Gelato trade {tx_hash} executed but could not be stored: {ex}')
+
+
+def _risk_outcome(risk, tx_hash: str, method: str, *args, route: str, **kwargs):
+    """Record how a sent trade ended, then note that the risk ledger has it."""
+    out = _risk_record(risk, method, *args, route=route, **kwargs)
+    sent_trades.risk_recorded(DB_PATH, tx_hash)
+    return out
+
+
+def settle_sent_trades(risk, wallets: List[str], est_gas_usd: float, eth_usd: float,
+                       dropped: bool = True) -> None:
+    """Resolve trades whose outcome was unknown when they were sent, and book the
+    ones that were mined. Trades left open keep their wallet from sending.
+    dropped=False skips those that no longer do, for a caller about to trade."""
+    for row in sent_trades.missing_risk(DB_PATH, CHAIN_ID, wallets):
+        if not sent_trades.lease_risk(DB_PATH, row['tx_hash']):
+            continue
+        with risk.session() as con:      # written, but the process died before noting it?
+            written = con.execute("SELECT 1 FROM risk_events WHERE instr(detail, ?) AND "
+                                  "outcome IN ('success', 'failure')", (row['tx_hash'],)).fetchone()
+        if written:
+            sent_trades.risk_recorded(DB_PATH, row['tx_hash'])
+            continue
+        if row['status'] == sent_trades.MINED:
+            _risk_outcome(risk, row['tx_hash'], 'record_success', row['profit_usd'] or 0.0,
+                          row['gas_cost_usd'] or 0.0, row['tx_hash'], route=row['route'],
+                          sent_at=row['ts'])
+        else:
+            _risk_outcome(risk, row['tx_hash'], 'record_failure', est_gas_usd,
+                          f"{row['tx_hash']} reverted", route=row['route'])
+    rows = sent_trades.unsettled(DB_PATH, CHAIN_ID, wallets, dropped)
+    w3 = get_w3() if rows else None
+    if w3 is None:
+        return
+    for row in rows:
+        tx_hash = row['tx_hash']
+        try:
+            rcpt = sent_trades.find_receipt(w3, tx_hash)
+        except Exception as ex:
+            logging.info(f'trade {tx_hash} could not be looked up: {type(ex).__name__}')
+            if (row['status'] == sent_trades.OPEN and time.time() - row['ts'] > sent_trades.DROP_BLIND_SEC
+                    and sent_trades.drop(DB_PATH, tx_hash)):
+                logging.warning(f'trade {tx_hash} still cannot be looked up — the wallet may trade again, '
+                                f'and it will be booked if it turns out to be mined')
+            continue
+        if rcpt is None:
+            if (row['status'] == sent_trades.OPEN and time.time() - row['ts'] > sent_trades.DROP_AFTER_SEC
+                    and sent_trades.drop(DB_PATH, tx_hash)):
+                logging.warning(f'trade {tx_hash} was not mined — the wallet may trade again')
+                _risk_record(risk, 'record_skip', f'{tx_hash} was sent but not mined', route=row['route'])
+            elif (row['status'] == sent_trades.DROPPED
+                  and time.time() - row['dropped_at'] > sent_trades.RECHECK_SEC):
+                sent_trades.give_up(DB_PATH, tx_hash)
+            continue
+        if _rget(rcpt, 'status') != 1:
+            if sent_trades.finish_reverted(DB_PATH, tx_hash):
+                logging.warning(f'trade {tx_hash} was mined and reverted')
+                _risk_outcome(risk, tx_hash, 'record_failure', est_gas_usd,
+                              f'{tx_hash} reverted (settled late)', route=row['route'])
+            continue
+        swarm = row['strategy'] == 'SWARM'
+        # The swarm's projection is already net of gas; the ledger subtracts gas itself.
+        projected = row['projected_usd'] + (est_gas_usd if swarm else 0.0)
+        out = realized_outcome(rcpt, row['asset'], row['contract'], row['wallet'],
+                               row['gas_method'], eth_usd)
+        profit, gas = out if out is not None else (projected, None)
+        gas = est_gas_usd if gas is None else gas
+        net = RevenueTracker.log(row['strategy'], 'SWARM' if swarm else row['gas_method'], row['asset'],
+                                 row['loan_usd'], profit, gas, tx_hash, 1,
+                                 realized=out is not None, projected=projected)
+        if net is not None:
+            logging.info(f'trade {tx_hash} was mined after all and is now booked: ${net:.4f} net')
+            _risk_outcome(risk, tx_hash, 'record_success', profit, gas, tx_hash, route=row['route'],
+                          sent_at=row['ts'])
+
+
+def _wallet_of(priv_key: str) -> str:
+    """The key's address, or '' if the key is unusable (send() then declines)."""
+    try:
+        from eth_account import Account
+        return Account.from_key(priv_key).address
+    except Exception:
+        return ''
+
+
 def _risk_record(risk, method: str, *args, route: Optional[str] = None, **kwargs):
-    """Call a RiskGovernor record_* method, passing ``route`` only if accepted.
+    """Call a RiskGovernor record_* method, passing keywords only if accepted.
 
     Route attribution is structured metadata on ``risk_events`` that the
     learning loop's posterior reads. Offline test stand-ins for the governor
@@ -1825,15 +2172,14 @@ def _risk_record(risk, method: str, *args, route: Optional[str] = None, **kwargs
     """
     fn = getattr(risk, method)
     if route is not None:
+        kwargs["route"] = route
+    if kwargs:
         try:
             params = inspect.signature(fn).parameters
         except (TypeError, ValueError):
             params = {}
-        accepts_route = "route" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-        if accepts_route:
-            return fn(*args, route=route, **kwargs)
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
     return fn(*args, **kwargs)
 
 
@@ -1880,16 +2226,315 @@ def execution_route() -> str:
 
 def _opportunity_result(opp: 'Opportunity', gas_usd: float) -> Dict[str, object]:
     """JSON-safe summary of an Opportunity for a cycle result."""
+    loan_base = _loan_base(opp)
+    premium_base = (int(opp.premium_base) if getattr(opp, 'premium_base', 0)
+                    else loan_base * 5 // 10000)
+    aave_premium_usd = premium_base / 1e6
+    usdc_out_usd = (loan_base + premium_base) / 1e6 + float(opp.profit_usd)
     return {
         'type': opp.type, 'asset': opp.asset, 'token_inter': opp.token_inter,
         'loan_usd': float(opp.loan_usd), 'profit_usd': float(opp.profit_usd),
         'gas_usd': float(gas_usd), 'net_usd': float(opp.profit_usd) - float(gas_usd),
+        'aave_premium_usd': float(aave_premium_usd),
+        'usdc_out_usd': float(usdc_out_usd),
         'buy_fee': int(opp.buy_fee), 'sell_fee': int(opp.sell_fee),
         'dex_type': int(opp.dex_type), 'source': opp.source,
         'route': opp.route_label, 'spread': float(opp.spread),
         'buy_pool': opp.buy_pool, 'sell_pool': opp.sell_pool,
         'path': list(opp.path), 'fees': list(opp.fees), 'pools': list(opp.pools),
     }
+
+
+def _finite_number(value) -> Optional[float]:
+    """A finite float, or None for bool/missing/non-numeric/NaN/Inf."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]]:
+    """Explicitly-simulated mainnet outcome for a dry-run cycle result.
+
+    Derived only from the real Arbitrum One QuoterV2 values the cycle returned
+    (``edge`` when an opportunity was found, else the best ``quote``), the Aave
+    premium and the live gas estimate: what the trade would have returned if it
+    had been executed on mainnet, without any deployed contract or receiver.
+    ``result['execution']`` (mainnet_sim) supersedes the quote arithmetic when
+    the trade was executed on live mainnet state: ``exact`` is then True and
+    profit/gas/net are what that transaction settled at. ``mainnet_pnl_usd`` is
+    what the live engine would have booked: that net for a trade it would send,
+    0 for one it would not, None if it could not be measured.
+    Returns None when the result carries neither a quote nor an edge (nothing
+    real to value, e.g. OFFLINE). Every returned dict is explicitly marked
+    simulated/paper, not broadcast and not realized.
+    """
+    if not isinstance(result, dict):
+        return None
+    edge = result.get('edge') if isinstance(result.get('edge'), dict) else None
+    quote = result.get('quote') if isinstance(result.get('quote'), dict) else None
+    src = edge if edge is not None else quote
+    if not isinstance(src, dict):
+        return None
+    gate = result.get('gate') if isinstance(result.get('gate'), dict) else None
+    mode = str(result.get('mode') or '')
+
+    if mode == 'ERROR':
+        status = 'ERROR'
+    elif edge is not None:
+        if gate is None:
+            status = 'GATE_UNAVAILABLE'
+        elif gate.get('allowed') is True:
+            status = 'WOULD_EXECUTE'
+        elif gate.get('allowed') is False:
+            status = 'GATE_DENIED'
+        else:
+            status = 'GATE_UNAVAILABLE'
+    elif quote is not None:
+        if quote.get('clears_min_profit') is True:
+            status = 'NO_OPPORTUNITY'
+        else:
+            status = 'BELOW_FLOOR'
+    else:
+        status = 'NOT_EXECUTED'
+
+    route = src.get('route')
+    if not route and quote is not None:
+        route = quote.get('route')
+    loan = _finite_number(src.get('loan_usd'))
+    profit = _finite_number(src.get('profit_usd'))
+    gas = _finite_number(src.get('gas_usd'))
+    net = _finite_number(src.get('net_usd'))
+    premium = _finite_number(src.get('aave_premium_usd'))
+    usdc_out = _finite_number(src.get('usdc_out_usd'))
+    if premium is None and loan is not None:
+        premium = (int(loan * 1e6) * 5 // 10000) / 1e6
+    if profit is None and usdc_out is not None and loan is not None and premium is not None:
+        profit = usdc_out - loan - premium
+    if usdc_out is None and loan is not None and premium is not None and profit is not None:
+        usdc_out = loan + premium + profit
+    if net is None and profit is not None and gas is not None:
+        net = profit - gas
+
+    # The quote figures above are an estimate. When the trade was executed on
+    # live mainnet state (mainnet_sim), its settled values replace them.
+    quote_values = {'quote_profit_usd': profit, 'quote_gas_usd': gas, 'quote_net_usd': net}
+    execution = result.get('execution') if isinstance(result.get('execution'), dict) else None
+    exact = execution is not None and execution.get('status') in ('SETTLED', 'REVERTED')
+    if exact:
+        profit, gas, net = (execution['profit_usd'], execution['gas_usd'], execution['net_usd'])
+        if execution.get('premium_base') is not None:
+            premium = execution['premium_base'] / 1e6
+        loan = execution['loan_base'] / 1e6
+        if execution['status'] == 'SETTLED':
+            usdc_out = (execution['loan_base'] + execution['premium_base']
+                        + execution['profit_base']) / 1e6
+        elif execution.get('shortfall_usd') is not None:
+            usdc_out = loan + premium - execution['shortfall_usd']
+        if status == 'WOULD_EXECUTE' and not execution['live_tx_succeeds']:
+            status = 'WOULD_REVERT'       # live pre-flight drops it: nothing sent, $0
+    if status != 'WOULD_EXECUTE':
+        mainnet_pnl = 0.0                 # the live engine would not have sent it
+    else:
+        mainnet_pnl = net if exact else None
+
+    return {
+        'status': status,
+        'would_execute': status == 'WOULD_EXECUTE',
+        'exact': exact,
+        'value_basis': 'MAINNET_EXECUTION' if exact else 'QUOTE_ESTIMATE',
+        'mainnet_pnl_usd': mainnet_pnl,
+        'execution': execution,
+        **quote_values,
+        'chain_id': PAPER_MAINNET_CHAIN_ID,
+        'route': str(route or ''),
+        'loan_usd': loan,
+        'aave_premium_usd': premium,
+        'profit_usd': profit,
+        'gas_usd': gas,
+        'net_usd': net,
+        'usdc_out_usd': usdc_out,
+        'simulated': True,
+        'paper': True,
+        'broadcast': False,
+        'realized': False,
+        'requires_contract': False,
+    }
+
+
+def _apply_paper_decision(result: Dict[str, object],
+                          paper: Dict[str, object]) -> Optional[Dict[str, object]]:
+    """Run the risk-adjusted paper decision and book an approved trade.
+
+    Reads the simulated balance from ``result['paper_account']`` and the real
+    learning-loop gate verdict from ``result['gate']``, pulls the route's real
+    historical quote nets for historical-simulation CVaR, and evaluates
+    ``paper_decision.decide_paper_trade``. Attaches the decision dict to
+    ``result['decision']``.
+
+    Only a base ``WOULD_EXECUTE`` paper trade is acted on:
+
+    * approved -> booked to the persistent simulated paper account
+      (``paper_account.apply_trade``) and ``result['paper_account']`` replaced
+      with the updated snapshot; the paper trade stays ``WOULD_EXECUTE``;
+    * denied -> status becomes ``INSUFFICIENT_BALANCE``, ``GATE_DENIED`` or
+      ``RISK_DENIED``, ``would_execute`` False and ``mainnet_pnl_usd`` 0 (the
+      live engine would not have sent it); the account is unchanged.
+
+    Returns the decision dict (or None when no decision applies). Never
+    raises: a decision/account fault denies rather than books a trade.
+    """
+    if not isinstance(result, dict) or not isinstance(paper, dict):
+        return None
+    if str(result.get('mode') or '') == 'ERROR':
+        return None
+    account = result.get('paper_account') if isinstance(result.get('paper_account'), dict) else None
+    balance = _finite_number(account.get('balance_usd')) if account is not None else None
+    edge = result.get('edge') if isinstance(result.get('edge'), dict) else None
+    status = paper.get('status')
+    if status != 'WOULD_EXECUTE' and edge is None:
+        return None
+    if balance is None:
+        if status == 'WOULD_EXECUTE':
+            paper['status'] = 'RISK_DENIED'
+            paper['would_execute'] = False
+            paper['mainnet_pnl_usd'] = 0.0
+        return None
+
+    gate = result.get('gate') if isinstance(result.get('gate'), dict) else None
+    route = str(paper.get('route') or '')
+    history: List[float] = []
+    if route:
+        try:
+            from jdl_flash import learning_loop as _ll
+            history = _ll.recent_quote_nets(
+                route=route, chain_id=PAPER_MAINNET_CHAIN_ID, limit=200,
+                db_path=DB_PATH)
+        except Exception as ex:
+            logging.warning(f'paper decision history: {ex}')
+    try:
+        from jdl_flash import paper_decision as _pd
+        decision = _pd.decide_paper_trade(
+            route=route,
+            loan_usd=paper.get('loan_usd'),
+            profit_usd=paper.get('profit_usd'),
+            gas_usd=paper.get('gas_usd'),
+            balance_usd=balance,
+            gate=gate,
+            net_if_filled_usd=paper.get('net_usd'),
+            historical_nets=history,
+        )
+    except Exception as ex:
+        logging.error(f'paper decision: {ex}')
+        decision = None
+
+    decision_dict = decision.as_dict() if decision is not None else None
+    result['decision'] = decision_dict
+    if status != 'WOULD_EXECUTE':
+        return decision_dict
+
+    if decision is not None and decision.approved:
+        try:
+            from jdl_flash import paper_account as _pa
+            updated, _trade = _pa.apply_trade(
+                route=route,
+                chain_id=PAPER_MAINNET_CHAIN_ID,
+                loan_usd=paper.get('loan_usd'),
+                profit_usd=paper.get('profit_usd'),
+                gas_usd=paper.get('gas_usd'),
+                net_usd=paper.get('net_usd'),
+                basis=str(paper.get('value_basis') or 'QUOTE_ESTIMATE'),
+                decision_code=decision.code,
+                decision_reason=decision.reason,
+                decision=decision_dict,
+                starting_balance_usd=PAPER_STARTING_BALANCE_USD,
+                db_path=DB_PATH,
+            )
+        except Exception as ex:
+            logging.error(f'paper account apply: {ex}')
+            if isinstance(decision_dict, dict):
+                decision_dict['approved'] = False
+                decision_dict['code'] = 'ACCOUNT_ERROR'
+                decision_dict['reason'] = (
+                    f'paper account update failed: {type(ex).__name__}: {ex}')
+            paper['status'] = 'RISK_DENIED'
+            paper['would_execute'] = False
+            paper['mainnet_pnl_usd'] = 0.0
+            return decision_dict
+        result['paper_account'] = updated.as_dict()
+        return decision_dict
+
+    code = decision.code if decision is not None else 'GATE_UNAVAILABLE'
+    if code == 'INSUFFICIENT_BALANCE':
+        paper['status'] = 'INSUFFICIENT_BALANCE'
+    elif code == 'GATE_DENIED':
+        paper['status'] = 'GATE_DENIED'
+    else:
+        paper['status'] = 'RISK_DENIED'
+    paper['would_execute'] = False
+    paper['mainnet_pnl_usd'] = 0.0
+    return decision_dict
+
+
+def _opportunity_from_quote(quote: Dict[str, object]) -> Optional['Opportunity']:
+    """The two-pool trade behind a scanner quote that did not clear the floor."""
+    if not (isinstance(quote, dict) and quote.get('buy_pool') and quote.get('sell_pool')):
+        return None
+    return Opportunity(
+        type='CROSS_POOL_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
+        loan_usd=float(quote['loan_usd']), profit_usd=float(quote['profit_usd']),
+        buy_fee=0, sell_fee=0, dex_type=3, source='POOL_QUOTERS',      # fee unused on a direct pool swap
+        buy_pool=str(quote['buy_pool']), sell_pool=str(quote['sell_pool']),
+        route=str(quote.get('route') or ''))
+
+
+def _paper_trade_line(paper: Dict[str, object],
+                      decision: Optional[Dict[str, object]] = None,
+                      account: Optional[Dict[str, object]] = None) -> str:
+    """One human line for a dry-run trade, saying how its value was obtained.
+
+    When supplied, appends the paper risk decision code and the current
+    simulated paper-account balance so each cycle line shows the verdict and
+    the capital base it was sized against.
+    """
+    def usd(key, digits=4):
+        value = _finite_number(paper.get(key))
+        return 'n/a' if value is None else f"{'-' if value < 0 else '+'}${abs(value):,.{digits}f}"
+    head = (f"PAPER TRADE — Arbitrum One mainnet (42161), simulated: status={paper['status']}  "
+            f"route={paper.get('route') or '-'}  loan=${paper.get('loan_usd') or 0:,.2f}  ")
+    ex = paper.get('execution') if isinstance(paper.get('execution'), dict) else {}
+    if not paper.get('exact'):
+        why = ex.get('reason') or 'no live mainnet connection'
+        text = head + (f"QUOTE ESTIMATE profit={usd('profit_usd')} gas={usd('gas_usd')} "
+                       f"net={usd('net_usd')} — mainnet execution unavailable: {why}")
+    else:
+        where = f"at block {ex['block']}  gas_used={ex['gas_used']:,}  gas={usd('gas_usd', 6)}"
+        if ex['status'] == 'SETTLED':
+            body = (f"EXECUTED {where}  Aave_premium={usd('aave_premium_usd', 6)}  "
+                    f"profit={usd('profit_usd', 6)}  net={usd('net_usd', 6)}")
+            if not ex['live_tx_succeeds']:
+                body += f"  (live tx reverts on the MIN_PROFIT_USD floor: {ex['reason']})"
+        else:
+            short = _finite_number(ex.get('shortfall_usd'))
+            body = (f"REVERTS {where}  cannot repay the loan"
+                    + (f", short ${short:,.6f}" if short is not None else '')
+                    + f"  ({ex['reason']})")
+        text = head + body + f"  live P&L={usd('mainnet_pnl_usd', 6)}"
+    extras: List[str] = []
+    if isinstance(decision, dict):
+        code = decision.get('code')
+        if code:
+            extras.append(f"paper decision={code}")
+    if isinstance(account, dict):
+        balance = _finite_number(account.get('balance_usd'))
+        if balance is not None:
+            extras.append(f"simulated balance=${balance:,.2f}")
+    if extras:
+        text += "  [" + "  ".join(extras) + "]"
+    return text
 
 
 def _gate_result(gate: object) -> Dict[str, object]:
@@ -1913,6 +2558,7 @@ class FlashDaemon:
         self.nexus   = NexusExecutor()
         self.gelato_exec = GelatoExecutor()
         self.rqs     = RealQuoteScanner(self.feed)
+        self.mainnet_sim = None    # MainnetSimulator, built by the first dry-run trade
         self.risk    = build_risk_governor()
         self.running = False
         self.cycle   = 0
@@ -1931,6 +2577,19 @@ class FlashDaemon:
             logging.warning(f'cadence: fixed interval — {ex}')
             return None
         return ScanIntensity(base_sec=base_sec, fast_sec=min(FAST_CYCLE_SEC, base_sec))
+
+    def _market_chain_id(self) -> int:
+        """Chain actually being priced: scanner's chain, else feed's, else CHAIN_ID.
+
+        Dry-run swaps in a chain-42161 paper scanner, so results and learning
+        rows report the mainnet paper market even when the process itself is
+        configured for Sepolia.
+        """
+        for obj in (self.rqs, self.feed):
+            cid = getattr(obj, 'chain_id', None)
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+                return cid
+        return int(CHAIN_ID)
 
     def _dislocation_event(self, opp, fx_report) -> bool:
         """Did this cycle see the market move? An edge from either scanner, a
@@ -1968,14 +2627,21 @@ class FlashDaemon:
                          rediscover_sec=FX_REDISCOVER_SEC, extra_tokens=FX_EXTRA_TOKENS,
                          patterns=FxPatternBook(latency_s=3.0), learner=RouteLearner())
 
-    def _fx_opportunity(self) -> Optional['Opportunity']:
+    def _fx_opportunity(self, max_notional_usd: Optional[float] = None) -> Optional['Opportunity']:
         """This cycle's best verified currency loop as an Opportunity, or None.
 
         Sized up to REAL_LOAN_USD (MAX_LOAN_USD with MAXIMISE_REVENUE) and no larger
-        than Aave can lend; accepted only if the QuoterV2 profit at that size, after
-        the gas a loop of that many hops costs, is at least MIN_PROFIT_USD."""
+        than Aave can lend; dry-run passes ``max_notional_usd`` (the simulated paper
+        balance) to cap the notional at available paper capital. Accepted only if
+        the QuoterV2 profit at that size, after the gas a loop of that many hops
+        costs, is at least MIN_PROFIT_USD."""
         from jdl_flash.fx_engine import gas_units_for
         cap_usd = MAX_LOAN_USD if MAXIMISE_REVENUE else REAL_LOAN_USD
+        if max_notional_usd is not None:
+            limit = _finite_number(max_notional_usd)
+            cap_usd = min(cap_usd, max(0.0, limit if limit is not None else 0.0))
+        if cap_usd * 1e6 < 1.0:
+            return None
         report = self.fx.scan(
             max_loan=int(cap_usd * 1e6), min_loan=int(min(FX_MIN_LOAN_USD, cap_usd) * 1e6),
             min_profit_usd=MIN_PROFIT_USD,
@@ -1993,7 +2659,7 @@ class FlashDaemon:
                 profit_usd=e.net_usd, gas_usd=e.est_gas_usd,
                 clears_min_profit=(e.net_usd - e.est_gas_usd) >= MIN_PROFIT_USD,
                 dry_run=not LIVE_EXEC, live_exec=bool(LIVE_EXEC),
-                chain_id=CHAIN_ID,
+                chain_id=self._market_chain_id(),
                 buy_pool=e.cycle[0].pool if e.cycle else None,
                 sell_pool=e.cycle[-1].pool if e.cycle else None,
                 source='FX_QUOTER', db_path=DB_PATH)
@@ -2010,7 +2676,9 @@ class FlashDaemon:
         # Each leg is a known Uniswap V3 pool: swap it directly (protocol 3) when the
         # receiver can; otherwise through its Uniswap router at the leg's fee tier,
         # which reaches the same pool (protocol 0, every receiver).
-        direct = bool(CONTRACT) and contract_supports_pool_swaps(getattr(self.feed, '_w3', None), CONTRACT) is True
+        # A dry run without a receiver executes through the packaged one, which can.
+        direct = (contract_supports_pool_swaps(getattr(self.feed, '_w3', None), CONTRACT) is True
+                  if CONTRACT else bool(getattr(self.rqs, 'force_dry_run', False)))
         return Opportunity(
             type='FX_CYCLE', asset=e.path[0], token_inter=e.path[1],
             loan_usd=e.amount_in / 1e6, profit_usd=e.net_usd,
@@ -2019,6 +2687,28 @@ class FlashDaemon:
             pools=tuple(leg.pool for leg in e.cycle) if direct else (),
             amount_base=e.amount_in, premium_base=e.premium,
             min_profit_base=int(round(MIN_PROFIT_USD * 1e6)))
+
+    def _execute_on_mainnet_state(self, opp: Optional['Opportunity']) -> Optional[Dict[str, object]]:
+        """Run `opp` through the receiver on live mainnet state, unsent (mainnet_sim).
+
+        None when there is no trade or no live mainnet connection. Never raises:
+        a simulator fault is reported as UNAVAILABLE and the cycle carries on."""
+        if opp is None:
+            return None
+        try:
+            from jdl_flash import mainnet_sim
+            if self.mainnet_sim is None:
+                if not (isinstance(self.feed, PriceFeed) and self.feed._w3 is not None):
+                    return None
+                self.mainnet_sim = mainnet_sim.MainnetSimulator()
+            # The operator's own receiver, when it is on mainnet and can take
+            # direct pool swaps; otherwise the packaged one is deployed in the sim.
+            mine = (CONTRACT if CONTRACT and CHAIN_ID == PAPER_MAINNET_CHAIN_ID
+                    and contract_supports_pool_swaps(getattr(self.feed, '_w3', None), CONTRACT) else '')
+            return self.mainnet_sim.simulate(opp, owner=WALLET, receiver=mine)
+        except Exception as ex:
+            logging.warning(f'mainnet simulation: {ex}')
+            return {'status': 'UNAVAILABLE', 'reason': f'{type(ex).__name__}: {ex}'}
 
     def _after_gas(self, opp: 'Opportunity') -> float:
         from jdl_flash.fx_engine import gas_units_for
@@ -2045,25 +2735,67 @@ class FlashDaemon:
                     orig_rqs.force_dry_run = True
             self.cycle += 1
             ts      = datetime.now().strftime('%H:%M:%S')
+            market_chain = self._market_chain_id()
+            result_chain = PAPER_MAINNET_CHAIN_ID if dry_run else market_chain
             result: Dict[str, object] = {
                 'cycle': self.cycle, 'ts': time.time(), 'time': ts,
-                'chain_id': CHAIN_ID, 'dry_run': bool(dry_run),
+                'chain_id': result_chain, 'dry_run': bool(dry_run),
                 'mode': 'ERROR', 'reason': '', 'market': None, 'quote': None,
                 'edge': None, 'gate': None, 'calldata': None, 'tx_hash': None,
+                'execution': None, 'paper_trade': None,
+                'decision': None, 'paper_account': None,
             }
 
             def finish(mode: str, reason: str = '') -> Dict[str, object]:
                 result['mode'] = mode
                 result['reason'] = reason
+                if dry_run:
+                    paper = _paper_trade_result(result)
+                    result['paper_trade'] = paper
+                    decision = None
+                    if isinstance(paper, dict):
+                        decision = _apply_paper_decision(result, paper)
+                    if verbose and isinstance(paper, dict) and mode in ('NO_EDGE', 'DRY'):
+                        account = (result.get('paper_account')
+                                   if isinstance(result.get('paper_account'), dict) else None)
+                        print(f"  {C.DIM}[{ts}]       "
+                              f"{_paper_trade_line(paper, decision, account)}  "
+                              f"— not broadcast, not realized{C.RESET}")
                 self.last_cycle = result
                 return result
 
             try:
+                paper_balance: Optional[float] = None
+                if dry_run:
+                    try:
+                        from jdl_flash import paper_account as _pa
+                        acct = _pa.get_account(
+                            chain_id=PAPER_MAINNET_CHAIN_ID,
+                            starting_balance_usd=PAPER_STARTING_BALANCE_USD,
+                            db_path=DB_PATH)
+                    except Exception as ex:
+                        logging.error(f'paper account: {ex}')
+                        self.errors += 1
+                        return finish('ERROR', f'paper account unavailable: '
+                                               f'{type(ex).__name__}: {ex}')
+                    result['paper_account'] = acct.as_dict()
+                    paper_balance = acct.balance_usd
                 eth_p   = self.feed.eth_price()
                 gas_g   = self.feed.gas_gwei()
                 gas_usd = self.feed.gas_usd()
                 result['market'] = {'eth_usd': eth_p, 'gas_gwei': gas_g, 'gas_usd': gas_usd}
+                if CONTRACT and WEB3_OK and LIVE_EXEC and not dry_run and PRIV_KEY:
+                    settle_sent_trades(self.risk, [_wallet_of(PRIV_KEY)], gas_usd, eth_p)
                 if self.rqs.ready():
+                    if dry_run:
+                        balance = (float(paper_balance)
+                                   if paper_balance is not None else 0.0)
+                        if balance <= 0.0:
+                            if verbose:
+                                print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} simulated paper "
+                                      f"balance $0.00 — cannot fund a trade{C.RESET}")
+                            return finish('NO_EDGE',
+                                          'simulated paper balance $0.00 — cannot fund a trade')
                     describe = getattr(self.rqs, 'describe', None)
                     if describe and not self._announced:
                         self._announced = True
@@ -2073,14 +2805,23 @@ class FlashDaemon:
                             print(f"  {C.CYAN}Scanning {line}{C.RESET}")
                     # Real on-chain quotes only. MAXIMISE_REVENUE sizes every fee
                     # pair from SIZE_PROBE_USD up to MAX_LOAN_USD; otherwise a fixed
-                    # REAL_LOAN_USD.
-                    opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
-                           else self.rqs.scan(REAL_LOAN_USD))
+                    # REAL_LOAN_USD. Dry-run caps the notional at the simulated paper
+                    # balance, so the paper account is the capital base of every trade.
+                    if dry_run:
+                        balance = float(paper_balance) if paper_balance is not None else 0.0
+                        if MAXIMISE_REVENUE:
+                            opp = self.rqs.scan_sized(min(MAX_LOAN_USD, balance))
+                        else:
+                            opp = self.rqs.scan(min(REAL_LOAN_USD, balance))
+                    else:
+                        opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
+                               else self.rqs.scan(REAL_LOAN_USD))
                     last_quote = getattr(self.rqs, 'last_quote', None)
                     result['quote'] = dict(last_quote) if isinstance(last_quote, dict) else last_quote
                     if self.fx is not None:
                         try:
-                            fx_opp = self._fx_opportunity()
+                            fx_opp = (self._fx_opportunity(max_notional_usd=paper_balance)
+                                      if dry_run else self._fx_opportunity())
                         except Exception as ex:            # the currency scan never breaks the cycle
                             logging.warning(f'fx: {ex}')
                             fx_opp = None
@@ -2098,34 +2839,57 @@ class FlashDaemon:
                                   + (f"market moving — scanning every {self.cadence.interval():.1f}s"
                                      if self.cadence.hot() else f"quiet again — every {self.cadence.base_sec:g}s")
                                   + C.RESET)
-                elif IS_TESTNET:
+                elif self._market_chain_id() == SEPOLIA_CHAIN_ID and not dry_run:
                     # Not a connection fault, so no reconnect: there is nothing on Sepolia
                     # for these routes to quote. Said every cycle rather than once, so a
                     # daemon left running on the wrong chain can't look like it's working.
+                    # Dry-run never takes this branch: paper trades always use live
+                    # Arbitrum One mainnet (42161) via prepare_paper_market/rebuild.
                     if verbose:
                         print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} {RealQuoteScanner.NOT_ON_TESTNET}{C.RESET}")
                     return finish('TESTNET', RealQuoteScanner.NOT_ON_TESTNET)
                 else:
                     if verbose:
-                        print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} no live RPC — refusing to "
-                              f"fabricate data (real-data-only). Set RPC_URL/ALCHEMY_ARB_KEY.{C.RESET}")
+                        if dry_run:
+                            print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} no live Arbitrum One mainnet "
+                                  f"RPC for paper pricing — refusing to fabricate data "
+                                  f"(real-data-only). Set RPC_URL/ALCHEMY_ARB_KEY.{C.RESET}")
+                        else:
+                            print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} no live RPC — refusing to "
+                                  f"fabricate data (real-data-only). Set RPC_URL/ALCHEMY_ARB_KEY.{C.RESET}")
                     self.errors += 1
-                    reset_w3()                 # drop dead connection → next cycle re-runs failover
-                    self.feed = PriceFeed()    # rebuild feed against the next endpoint
-                    self.rqs  = RealQuoteScanner(self.feed)
-                    return finish('OFFLINE', 'no live RPC — refusing to fabricate data (real-data-only)')
+                    if dry_run:
+                        # Retry the mainnet paper market (not the configured testnet);
+                        # fall back to an explicitly offline 42161 pair so the next
+                        # cycle still reports OFFLINE instead of TESTNET.
+                        reset_paper_w3()
+                        new_feed = build_paper_market()
+                        if new_feed is not None:
+                            self.feed = new_feed
+                            self.rqs = RealQuoteScanner(
+                                new_feed, contract='', chain_id=PAPER_MAINNET_CHAIN_ID)
+                        else:
+                            self.feed, self.rqs = offline_paper_market()
+                    else:
+                        reset_w3()                 # drop dead connection → next cycle re-runs failover
+                        self.feed = PriceFeed()    # rebuild feed against the next endpoint
+                        self.rqs  = RealQuoteScanner(self.feed)
+                    self._announced = False
+                    offline_reason = (
+                        'no live Arbitrum One mainnet RPC for paper pricing — '
+                        'refusing to fabricate data (real-data-only)'
+                        if dry_run else
+                        'no live RPC — refusing to fabricate data (real-data-only)')
+                    return finish('OFFLINE', offline_reason)
                 if not opp:
                     quote = result['quote']
                     if verbose:
                         print(f"  {C.DIM}[{ts}] #{self.cycle:04d} scanning — no edge detected  eth=${eth_p:,.0f}  gas={gas_g:.3f}gwei{C.RESET}")
-                        if dry_run and isinstance(quote, dict):
-                            print(f"  {C.DIM}[{ts}]       best quote: {quote['route']}  "
-                                  f"loan=${quote['loan_usd']:,.0f}  profit=${quote['profit_usd']:+.4f}  "
-                                  f"gas=${quote['gas_usd']:.4f}  net=${quote['net_usd']:+.4f}  "
-                                  f"clears_min_profit={bool(quote['clears_min_profit'])}  "
-                                  f"(MIN_PROFIT_USD=${MIN_PROFIT_USD:g}) — not broadcast, not recorded{C.RESET}")
-                        elif dry_run:
-                            print(f"  {C.DIM}[{ts}]       no live round-trip quote returned — not broadcast, not recorded{C.RESET}")
+                        if dry_run and not isinstance(quote, dict):
+                            print(f"  {C.DIM}[{ts}]       PAPER TRADE (Arbitrum One mainnet, simulated): "
+                                  f"no live round-trip quote returned — not broadcast, not recorded{C.RESET}")
+                    if dry_run:
+                        result['execution'] = self._execute_on_mainnet_state(_opportunity_from_quote(quote))
                     if isinstance(quote, dict):
                         if quote.get('clears_min_profit'):
                             reason = 'quote cleared MIN_PROFIT_USD but produced no Opportunity'
@@ -2167,13 +2931,19 @@ class FlashDaemon:
                 gate = _ll.evaluate_trade(
                     route=opp.route_label, loan_usd=opp.loan_usd,
                     profit_usd=opp.profit_usd, gas_usd=gas_usd,
-                    mode=learn_mode, chain_id=CHAIN_ID)
+                    mode=learn_mode, chain_id=self._market_chain_id())
                 result['gate'] = _gate_result(gate)
             except Exception as ex:
                 logging.error(f'learning gate: {ex}')
                 gate = None
             try:
-                if CONTRACT and WEB3_OK and LIVE_EXEC and not dry_run:
+                unresolved = None
+                if CONTRACT and WEB3_OK and LIVE_EXEC and not dry_run and route != 'GELATO' and PRIV_KEY:
+                    unresolved = sent_trades.open_trade(DB_PATH, CHAIN_ID, _wallet_of(PRIV_KEY))
+                if unresolved:
+                    mode = 'PENDING'
+                    result['tx_hash'] = unresolved
+                elif CONTRACT and WEB3_OK and LIVE_EXEC and not dry_run:
                     # Risk gate — the last thing between a projected edge and a signed
                     # transaction. Blocks on the kill switch, an open failure breaker,
                     # the daily loss cap, an oversized loan or a sub-floor profit.
@@ -2195,6 +2965,9 @@ class FlashDaemon:
                         # route the executor declined (costing nothing) is never
                         # confused with a broadcast that failed (costing gas).
                         broadcast = False
+                        # A trade that confirms late must not close a breaker that
+                        # newer failures have opened (see record_success).
+                        sent_at = time.time()
                         if route == 'GELATO':
                             # Gasless: Gelato pays gas from profit and only returns a tx
                             # once it has waited for ExecSuccess, so the hash is already
@@ -2204,26 +2977,33 @@ class FlashDaemon:
                             # here means executed and a None means Gelato never got
                             # it on-chain (and charged no fee).
                             broadcast = bool(tx_hash)
+                            if tx_hash:
+                                _keep_relayed(tx_hash, opp, PRIV_KEY, CONTRACT)
                         else:
                             tx_hash = self.nexus.send(opp)       # real on-chain broadcast (owner pays gas)
                             # Real-data-only fix: a broadcast hash is NOT proof of success —
                             # the tx can still revert. Await the receipt and only keep
                             # tx_hash (→ record revenue) if it mined with status==1. A
-                            # revert/timeout nulls it, so mode becomes FAILED and nothing
-                            # is recorded.
-                            broadcast = bool(tx_hash)
-                            if tx_hash and _receipt_status(tx_hash) != 1:
-                                logging.warning(f'cycle: broadcast {tx_hash} did not confirm '
-                                                f'status==1 — not recording revenue')
-                                tx_hash = None
-                        result['tx_hash'] = tx_hash
-                        mode = 'LIVE' if tx_hash else ('FAILED' if broadcast else 'SKIPPED')
+                            # revert nulls it, so mode becomes FAILED. No receipt in time
+                            # means unknown, not failed: the trade stays open and
+                            # settle_sent_trades books it once the chain has answered.
+                            broadcast, sent_hash = bool(tx_hash), tx_hash
+                            if tx_hash:
+                                outcome = _confirm_sent(tx_hash)
+                                if outcome in ('open', 'settled'):
+                                    unresolved = tx_hash
+                                if outcome != 'mined':
+                                    tx_hash = None
+                        result['tx_hash'] = tx_hash or unresolved
+                        mode = ('PENDING' if unresolved else 'LIVE' if tx_hash
+                                else 'FAILED' if broadcast else 'SKIPPED')
                         # Ledger the outcome. The distinction that matters is whether
                         # anything actually reached the chain:
                         #
                         #   broadcast + confirmed  -> success, closes the breaker
-                        #   broadcast, not confirmed -> failure; gas was spent, so it
+                        #   broadcast, reverted -> failure; gas was spent, so it
                         #       counts against the daily cap and advances the breaker
+                        #   broadcast, no receipt yet -> nothing until it is settled
                         #   never broadcast -> skip; costs nothing, touches neither
                         #
                         # That last case is the one worth being careful about. send()
@@ -2238,17 +3018,25 @@ class FlashDaemon:
                             # not the quote-time projection (see realize_execution).
                             real_profit, real_gas, realized = realize_execution(
                                 tx_hash, route, opp, PRIV_KEY, CONTRACT, gas_usd, eth_p)
-                            _risk_record(self.risk, 'record_success', real_profit, real_gas,
-                                         tx_hash, route=opp.route_label)
-                        elif broadcast:
-                            tripped = _risk_record(
-                                self.risk, 'record_failure',
-                                gas_usd, f'{route} {opp.type} {opp.asset} — broadcast unconfirmed',
+                            net = RevenueTracker.log(
+                                opp.type, route, opp.asset,
+                                opp.loan_usd, real_profit, real_gas, tx_hash, 1,
+                                realized=realized, projected=opp.profit_usd)
+                            if net is None:              # another process booked it first
+                                unresolved, tx_hash, mode = tx_hash, None, 'PENDING'
+                            else:
+                                _risk_outcome(self.risk, tx_hash, 'record_success', real_profit,
+                                              real_gas, tx_hash, route=opp.route_label,
+                                              sent_at=sent_at)
+                        elif broadcast and not unresolved:
+                            tripped = _risk_outcome(
+                                self.risk, sent_hash, 'record_failure',
+                                gas_usd, f'{route} {opp.type} {opp.asset} — {sent_hash} reverted',
                                 route=opp.route_label)
                             if not tripped.allowed:
                                 print(f"  {C.RED}  ⏸ {tripped.reason}{C.RESET}")
                                 logging.warning(f'risk: {tripped.reason}')
-                        else:
+                        elif not broadcast:
                             _risk_record(
                                 self.risk, 'record_skip',
                                 f'{route} {opp.type} {opp.asset} — not broadcast '
@@ -2260,6 +3048,7 @@ class FlashDaemon:
                     calldata_hex = build_initiate_calldata(opp) if WEB3_OK else None
                     cal = _calldata_result(calldata_hex)
                     result['calldata'] = cal
+                    result['execution'] = self._execute_on_mainnet_state(opp)
                     mode = 'DRY'
                     gate_ok = gate is not None and gate.allowed
                     if verbose:
@@ -2291,10 +3080,6 @@ class FlashDaemon:
                 # Revenue is recorded ONLY for a confirmed on-chain execution, with
                 # the route it actually took. DRY/SCAN/SKIPPED/BLOCKED/FAILED never are.
                 if mode == 'LIVE' and tx_hash:
-                    net = RevenueTracker.log(
-                        opp.type, route, opp.asset,
-                        opp.loan_usd, real_profit, real_gas, tx_hash, 1,
-                        realized=realized, projected=opp.profit_usd)
                     total = RevenueTracker.total()
                     basis = 'realised' if realized else 'PROJECTED — receipt unreadable'
                     print(f"  {C.BGREEN}  ✓ LIVE via {route}{C.RESET}  hash={C.DIM}{tx_hash[:18]}...{C.RESET}  "
@@ -2310,6 +3095,10 @@ class FlashDaemon:
                     print(f"  {C.BYELLOW}  ⏸ EV GATE{C.RESET} {gate_reason} — "
                           f"{C.DIM}not broadcast, not recorded{C.RESET}")
                     return finish(mode, f"EV gate denied: {gate_reason}")
+                elif mode == 'PENDING':
+                    print(f"  {C.BYELLOW}  … WAITING{C.RESET} trade {unresolved[:18]}… is not booked by this cycle — "
+                          f"{C.DIM}no new trade until it is resolved{C.RESET}")
+                    return finish(mode, f'trade {unresolved} is unresolved or booked elsewhere; nothing new sent')
                 elif mode == 'FAILED':
                     self.errors += 1
                     print(f"  {C.RED}  ✗ broadcast failed{C.RESET}  via {route}")
@@ -2409,7 +3198,7 @@ def print_menu():
   {C.CYAN}[7]{C.RESET} Configuration
   {C.CYAN}[8]{C.RESET} Run Tests
   {C.CYAN}[9]{C.RESET} Discover Flash Loan Protocols
-  {C.CYAN}[d]{C.RESET} Dry-Run Cycle Dashboard & Training (real cycles, win/loss, EV gate)
+  {C.CYAN}[d]{C.RESET} Dry-Run Cycle Dashboard & Training (live Arbitrum One paper trades, win/loss, EV gate)
   {C.CYAN}[c]{C.RESET} Test On-Chain Connection
   {C.CYAN}[x]{C.RESET} Build Execution Calldata (dry-run)
   {C.CYAN}[q]{C.RESET} Real Quote Scan (Uniswap V3)
@@ -3006,26 +3795,14 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
             lanes = []
     n_wallets = max(1, len(lanes))
 
-    execute_fn = None
+    execute_fn = settle_fn = None
     if execute and lanes and WEB3_OK and (PRIV_KEY or GELATO_ENABLED or SWARM_KEYS):
         executor = GelatoExecutor() if GELATO_ENABLED else NexusExecutor()
-        # Only thread the swarm lane nonce into send() if that executor accepts it.
-        # The real NexusExecutor/GelatoExecutor do (GelatoExecutor ignores it); test
-        # fakes may not, so we probe the signature rather than risk a TypeError that
-        # could mask a real error or trigger a double-broadcast retry.
-        import inspect as _inspect
-        try:
-            _send_params = _inspect.signature(executor.send).parameters
-            _send_takes_nonce = ('nonce' in _send_params or
-                                 any(p.kind == _inspect.Parameter.VAR_KEYWORD
-                                     for p in _send_params.values()))
-        except (TypeError, ValueError):
-            _send_takes_nonce = False
-        # One lock per lane: send() does blocking network I/O and now runs on a
-        # background thread (BotSwarm._call uses asyncio.to_thread), so if
-        # n_workers > n_wallets, multiple scan workers can map to the SAME wallet —
-        # this lock keeps that wallet's nonce-fetch+sign+broadcast strictly
-        # serialized, preventing a nonce race between two threads on one wallet.
+        # One lock per lane: send() runs on a background thread (BotSwarm._call uses
+        # asyncio.to_thread), so if n_workers > n_wallets, several workers can map to
+        # the SAME wallet. It is held from reading the wallet's nonce on-chain until
+        # the trade's outcome is known, because Arbitrum does not count a trade in
+        # flight: a second one signed meanwhile would reuse its nonce.
         lane_locks = [threading.Lock() for _ in lanes]
         # The swarm daemon is the unattended path — no operator watching, kept
         # alive by flash_supervisor. It gets the same risk gate cycle_run() uses,
@@ -3034,7 +3811,34 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
         # than each burning its own quota of gas.
         risk = build_risk_governor()
 
-        def execute_fn(opp, nonce, lane_idx):  # noqa: F811
+        init_db()          # the daemon may be the first thing ever run here
+
+        def settle_fn(dropped: bool = True):  # noqa: F811
+            """Every lane's open trades, so one wallet's late loss counts for all."""
+            settle_sent_trades(risk, [lane.address for lane in lanes], gas_usd, eth_usd, dropped)
+
+        def execute_fn(opp, _seq, lane_idx):  # noqa: F811
+            """One trade per wallet at a time. `_seq` is BotSwarm's own counter, not
+            a wallet nonce; a worker finding the wallet busy drops its edge, which
+            would be stale by the time the wallet is free."""
+            lane = lanes[lane_idx % len(lanes)]
+            lock = lane_locks[lane_idx % len(lanes)]
+            if not lock.acquire(blocking=False):
+                return sr.BUSY
+            try:
+                try:
+                    settle_fn(dropped=False)
+                    held = not GELATO_ENABLED and sent_trades.open_trade(DB_PATH, CHAIN_ID, lane.address)
+                except Exception as ex:
+                    logging.warning(f'swarm: earlier trades could not be settled, not trading: {ex}')
+                    held = True
+                if held:
+                    return sr.BUSY
+                return _execute_on(lane, opp)
+            finally:
+                lock.release()
+
+        def _execute_on(lane, opp):
             path = opp.get('path', [])
             fees = opp.get('fees', [])
             if len(path) != 3 or len(fees) != 2 or None in fees:
@@ -3076,7 +3880,6 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
                 _risk_record(risk, 'record_blocked', decision, route=route_label)
                 logging.warning(f'swarm: risk block — {decision.reason}')
                 return None
-            lane = lanes[lane_idx % len(lanes)]
             mid = path[1]
             # jdl_native.scan emits realized net as 'net_profit_usd'; use that exact
             # key so recorded profit isn't silently 0.
@@ -3085,14 +3888,8 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
                 loan_usd=loan_usd, profit_usd=float(opp.get('net_profit_usd', 0.0)),
                 buy_fee=int(fees[0]), sell_fee=int(fees[1]), dex_type=0,
                 source='UNISWAP_V3', route=route_label)
-            with lane_locks[lane_idx % len(lanes)]:
-                # Honor the lane's reserved nonce (nonce-lane safety) when supported.
-                if _send_takes_nonce:
-                    tx_hash = executor.send(o, priv_key=lane.priv_key,
-                                            contract=lane.contract, nonce=nonce)
-                else:
-                    tx_hash = executor.send(o, priv_key=lane.priv_key,
-                                            contract=lane.contract)
+            sent_at = time.time()       # see cycle_run: a late success is not news
+            tx_hash = executor.send(o, priv_key=lane.priv_key, contract=lane.contract)
             if not tx_hash:
                 # Nothing reached the chain (pre-flight simulation refused it, or
                 # the executor declined) — no gas spent, so this is a skip, not a
@@ -3106,12 +3903,18 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
             # direct (Nexus) path must confirm status==1 before recording.
             # _receipt_status no-ops to None with no live w3, so tests never hit the
             # network (and simply don't record — which the wiring tests don't check).
-            if not GELATO_ENABLED and _receipt_status(tx_hash) != 1:
-                _risk_record(
-                    risk, 'record_failure',
-                    gas_usd, f'SWARM {tx_hash} did not confirm status==1',
-                    route=route_label)
-                return None
+            if GELATO_ENABLED:
+                _keep_relayed(tx_hash, o, lane.priv_key, lane.contract)
+            else:
+                outcome = _confirm_sent(tx_hash)
+                if outcome in ('open', 'settled'):
+                    return None          # settled before this wallet's next trade
+                if outcome != 'mined':
+                    _risk_outcome(
+                        risk, tx_hash, 'record_failure',
+                        gas_usd, f'SWARM {tx_hash} did not confirm status==1',
+                        route=route_label)
+                    return None
             # `net_profit_usd` from the Rust hot path is ALREADY net of gas
             # (rust/hotpath/src/lib.rs: gross_gain - premium - gas_usd), whereas
             # both ledgers below subtract gas themselves. Add it back so gas is
@@ -3124,14 +3927,13 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
             real_profit, real_gas, realized = realize_execution(
                 tx_hash, 'GELATO' if GELATO_ENABLED else 'DIRECT', o,
                 lane.priv_key, lane.contract, gas_usd, eth_usd)
-            _risk_record(risk, 'record_success', real_profit, real_gas, tx_hash,
-                         route=route_label)
-            try:
-                RevenueTracker.log('SWARM', 'SWARM', o.asset, o.loan_usd,
-                                   real_profit, real_gas, tx_hash, 1,
-                                   realized=realized, projected=gross_profit_usd)
-            except Exception as _log_err:
-                logging.warning(f'swarm revenue log failed: {_log_err}')
+            # Not caught: if this fails the trade stays open and settle_fn books it.
+            if RevenueTracker.log('SWARM', 'SWARM', o.asset, o.loan_usd,
+                                  real_profit, real_gas, tx_hash, 1,
+                                  realized=realized, projected=gross_profit_usd) is None:
+                return None
+            _risk_outcome(risk, tx_hash, 'record_success', real_profit, real_gas, tx_hash,
+                          route=route_label, sent_at=sent_at)
             return tx_hash
 
     return sr.SwarmCoordinator(
@@ -3143,7 +3945,7 @@ def build_live_coordinator(feed: 'PriceFeed', loan_usd: float, execute: bool):
         # noise). The gate still re-checks it — defence in depth on the one
         # decision that decides whether real money moves.
         loan_usd=loan_usd, gas_usd=gas_usd, min_profit_usd=MIN_PROFIT_USD,
-        n_wallets=n_wallets)
+        n_wallets=n_wallets, settle_fn=settle_fn)
 
 
 async def menu_swarm():
@@ -3212,12 +4014,13 @@ def menu_reconcile():
 
 
 async def menu_dryrun_training():
-    """Dry-run cycle dashboard & training page (real data, execution forced off).
+    """Dry-run dashboard: live Arbitrum One mainnet paper trades, forced off.
 
     Delegates to ``dryrun_tui.run_page_async`` as a coroutine because the
     engine's ``main()`` already runs inside an event loop. The page keeps the
-    full dry-run execution lock for every cycle and restores it in
-    ``finally``; nothing is ever broadcast.
+    full dry-run execution lock and the contract-free mainnet paper market for
+    every cycle and restores both in ``finally``; nothing is ever broadcast or
+    realized and no deployed contract/receiver is required.
     """
     from jdl_flash import dryrun_tui
 

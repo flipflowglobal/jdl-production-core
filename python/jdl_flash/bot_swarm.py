@@ -11,6 +11,8 @@ Nonce lane assignment:
     Worker i uses nonces: nonce_base + i, nonce_base + i + n_workers, nonce_base + i + 2*n_workers, ...
     (stride = n_workers).  Because the executor is serialised per worker lane, nonces
     within a lane are consumed strictly in order, and different lanes never share a nonce.
+    They are sequence numbers, not wallet nonces: starting at nonce_base says nothing
+    about the wallet's transaction count, so the live engine reads that from the chain.
 """
 
 from __future__ import annotations

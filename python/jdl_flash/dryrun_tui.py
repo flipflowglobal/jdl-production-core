@@ -1,19 +1,36 @@
 """
-dryrun_tui.py — terminal dashboard for dry-run cycles, win/loss valuation and
-learning-loop training.
+dryrun_tui.py — terminal dashboard for mainnet paper-trade cycles, win/loss
+valuation and learning-loop training.
 
 Why this exists
 ---------------
 ``jdl dryrun`` answers "what does the engine see right now without risking
-money?", and ``jdl training`` shows what the learning loop has recorded. This
-module puts both behind one interactive terminal page so an operator can run
-single cycles or an unattended loop and read, cycle by cycle, what each real
-quote would have been worth **if it had run live**:
+money, and what would the trade have returned on Arbitrum One mainnet?", and
+``jdl training`` shows what the learning loop has recorded. This module puts
+both behind one interactive terminal page so an operator can run single cycles
+or an unattended loop and read, cycle by cycle, the simulated paper outcome:
 
-* ``net_if_filled_usd`` — the real QuoterV2 round trip minus the Aave premium
-  and the live gas estimate, i.e. the true value of that outcome at quoted
-  prices. Positive = WIN, negative = LOSS. This is a projection from live
-  quotes, never a simulated fill and never realized revenue.
+* ``net_if_filled_usd`` — the real QuoterV2 round trip on Arbitrum One mainnet
+  minus the Aave premium and the live gas estimate, i.e. the true value of that
+  outcome at quoted prices. Positive = WIN, negative = LOSS. This is a
+  simulated paper projection from live quotes, never a broadcast and never
+  realized revenue.
+* ``paper_trade`` / ``paper_status`` / ``paper_would_execute`` — the engine's
+  explicit paper-trade object (``WOULD_EXECUTE``, ``WOULD_REVERT``,
+  ``GATE_DENIED``, ``GATE_UNAVAILABLE``, ``BELOW_FLOOR``, ``NO_OPPORTUNITY``,
+  ``RISK_DENIED``, ``INSUFFICIENT_BALANCE`` or ``ERROR``) and the simulated
+  mainnet outcome after Aave premium + live gas. No deployed contract or
+  receiver address is required.
+* ``decision`` / ``decision_code`` — the engine's risk-adjusted paper decision
+  (exact Beta posterior edge confidence, exponential-utility certainty
+  equivalent, fractional Kelly with ruin cap, historical-simulation CVaR and
+  the simulated-balance notional cap). A denied base ``WOULD_EXECUTE`` trade is
+  shown as ``SKIP`` with ``paper decision denied: CODE`` and books nothing.
+* ``paper_account`` / the session ``PAPER ACCOUNT`` line — the persistent
+  simulated bankroll (starts at ``PAPER_STARTING_BALANCE_USD``, 100,000 USD by
+  default, on chain 42161) with booked trades, wins/losses and simulated P&L.
+  Approved paper trades book their simulated net P&L to it; it is never a
+  wallet balance and never realized revenue.
 * ``live_action`` / ``live_value_usd`` — what the live path would actually do
   with that quote under the same strategy floor and EV gate the engine uses:
   ``EXECUTE`` (the gate allowed it; value = the quote net) or ``SKIP`` (below
@@ -24,18 +41,20 @@ quote would have been worth **if it had run live**:
   those are not exercised by a dry run and the page says so.
 
 Every cycle is executed by ``dryrun.run_cycles``: the same real RPC failover,
-QuoterV2 quotes, FX search, EV gate, ABI calldata path and forced-off
-``LIVE_EXEC`` lock. Each quote and gate decision is persisted with
-``dry_run=1`` / ``live_exec=0``, so running a page cycle is also a training
-cycle for the learning loop. The page reads the learning snapshot before and
-after each run and reports the exact delta (quotes, clears, decisions).
+QuoterV2 quotes, FX search, EV gate, ABI calldata path, mainnet paper market
+(chain 42161, contract-free) and forced-off ``LIVE_EXEC`` lock. Each quote and
+gate decision is persisted with ``dry_run=1`` / ``live_exec=0``, so running a
+page cycle is also a training cycle for the learning loop. The page reads the
+learning snapshot before and after each run and reports the exact delta
+(quotes, clears, decisions).
 
 Honesty contract
 ----------------
 - No value is invented: outcomes are derived only from the structured result a
-  cycle returned. ``TESTNET`` / ``OFFLINE`` / ``ERROR`` cycles show no quote,
-  no win/loss and their real reason.
+  cycle returned. ``OFFLINE`` / ``ERROR`` cycles (and legacy ``TESTNET``
+  results) show no quote, no win/loss and their real reason.
 - The page never broadcasts and never records revenue; the summary says so.
+  Paper outcomes are explicitly labelled simulated and NOT realized.
 - A snapshot failure (locked/corrupt database) is shown with its exception
   type, never replaced by zeros.
 - Arithmetic tolerates malformed/NaN fields without crashing the page.
@@ -217,13 +236,37 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
     edge = result.get("edge") if isinstance(result.get("edge"), dict) else None
     quote = result.get("quote") if isinstance(result.get("quote"), dict) else None
     gate = result.get("gate") if isinstance(result.get("gate"), dict) else None
+    paper_raw = result.get("paper_trade")
+    paper = paper_raw if isinstance(paper_raw, dict) else None
+    paper_status = str(paper.get("status") or "") if paper is not None else ""
+    paper_would_execute = paper.get("would_execute") is True if paper is not None else False
+    decision_raw = result.get("decision")
+    decision = decision_raw if isinstance(decision_raw, dict) else None
+    decision_code = ""
+    decision_approved: Optional[bool] = None
+    decision_reason = ""
+    if decision is not None:
+        raw_code = decision.get("code")
+        if isinstance(raw_code, str):
+            decision_code = raw_code
+        if decision.get("approved") is True:
+            decision_approved = True
+        elif decision.get("approved") is False:
+            decision_approved = False
+        raw_reason = decision.get("reason")
+        if isinstance(raw_reason, str):
+            decision_reason = raw_reason
+    account_raw = result.get("paper_account")
+    paper_account = account_raw if isinstance(account_raw, dict) else None
 
     route = ""
     loan: Optional[float] = None
     profit: Optional[float] = None
     gas: Optional[float] = None
     net: Optional[float] = None
-    for mapping in (edge, quote):
+    # A trade executed on live mainnet state supersedes the quote arithmetic.
+    exact = paper is not None and paper.get("exact") is True
+    for mapping in ((paper, edge, quote) if exact else (edge, quote, paper)):
         if not isinstance(mapping, dict):
             continue
         if not route:
@@ -238,6 +281,15 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
             net = _finite_opt(mapping.get("net_usd"))
     if net is None and profit is not None and gas is not None:
         net = profit - gas
+    aave_premium: Optional[float] = None
+    usdc_out: Optional[float] = None
+    for mapping in (paper, edge, quote):
+        if not isinstance(mapping, dict):
+            continue
+        if aave_premium is None:
+            aave_premium = _finite_opt(mapping.get("aave_premium_usd"))
+        if usdc_out is None:
+            usdc_out = _finite_opt(mapping.get("usdc_out_usd"))
 
     gate_allowed: Optional[bool] = None
     p_fill: Optional[float] = None
@@ -273,6 +325,17 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
         live_action = NO_DATA
         live_value = 0.0
         live_note = reason or mode
+    elif has_edge and gate_allowed is True and paper_status == "WOULD_REVERT":
+        live_action = SKIP
+        live_value = 0.0
+        live_note = f"pre-flight reverts: {paper['execution'].get('reason') or 'unknown'}"
+    elif has_edge and gate_allowed is True and (
+            decision_approved is False
+            or paper_status in ("RISK_DENIED", "INSUFFICIENT_BALANCE")):
+        live_action = SKIP
+        live_value = 0.0
+        code_label = decision_code or paper_status or "RISK_DENIED"
+        live_note = f"paper decision denied: {code_label}"
     elif has_edge and gate_allowed is True:
         live_action = EXECUTE
         live_value = net
@@ -320,6 +383,25 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "live_note": live_note,
         "broadcast": bool(result.get("tx_hash")),
         "clears_min_profit": clears,
+        "paper_trade": paper,
+        "paper_status": paper_status or None,
+        "paper_would_execute": paper_would_execute,
+        "exact": exact,
+        "aave_premium_usd": aave_premium,
+        "usdc_out_usd": usdc_out,
+        "decision": decision,
+        "decision_code": decision_code or None,
+        "decision_approved": decision_approved,
+        "decision_reason": decision_reason,
+        "decision_p_edge": (_finite_opt(decision.get("p_edge_positive"))
+                            if decision is not None else None),
+        "decision_ce_usd": (_finite_opt(decision.get("certainty_equivalent_usd"))
+                            if decision is not None else None),
+        "decision_kelly_fraction": (_finite_opt(decision.get("kelly_fraction"))
+                                    if decision is not None else None),
+        "decision_cvar_usd": (_finite_opt(decision.get("tail_cvar_usd"))
+                              if decision is not None else None),
+        "paper_account": paper_account,
     }
 
 
@@ -348,6 +430,14 @@ def summarize_outcomes(outcomes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     broadcasts = 0
     modes: Counter[str] = Counter()
     cycles = 0
+    paper_trades = paper_would = paper_denied = paper_below = 0
+    paper_would_net = 0.0
+    paper_best: Optional[float] = None
+    exact_trades = 0
+    decision_approved = decision_denied = 0
+    decision_codes: Counter[str] = Counter()
+    paper_risk_denied = paper_insufficient = 0
+    latest_account: Optional[Dict[str, Any]] = None
 
     for raw in outcomes:
         if not isinstance(raw, dict):
@@ -365,6 +455,39 @@ def summarize_outcomes(outcomes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             gate_ev_sum += expected
         if raw.get("broadcast") is True:
             broadcasts += 1
+        has_paper = isinstance(raw.get("paper_trade"), dict) or bool(raw.get("paper_status"))
+        if has_paper:
+            paper_trades += 1
+            if raw.get("exact") is True:
+                exact_trades += 1
+            status = str(raw.get("paper_status") or "")
+            if raw.get("paper_would_execute") is True:
+                paper_would += 1
+                if net is not None:
+                    paper_would_net += net
+            elif status == "GATE_DENIED":
+                paper_denied += 1
+            elif status == "BELOW_FLOOR":
+                paper_below += 1
+            elif status == "RISK_DENIED":
+                paper_risk_denied += 1
+            elif status == "INSUFFICIENT_BALANCE":
+                paper_insufficient += 1
+            if net is not None and (paper_best is None or net > paper_best):
+                paper_best = net
+        dec = raw.get("decision")
+        if isinstance(dec, dict):
+            if dec.get("approved") is True:
+                decision_approved += 1
+            elif dec.get("approved") is False:
+                decision_denied += 1
+            code = dec.get("code")
+            if isinstance(code, str) and code:
+                decision_codes[code] += 1
+        acct = raw.get("paper_account")
+        if (isinstance(acct, dict)
+                and _finite_opt(acct.get("balance_usd")) is not None):
+            latest_account = acct
 
         if net is None:
             no_quote += 1
@@ -446,6 +569,33 @@ def summarize_outcomes(outcomes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "mode_text": mode_text,
         "live_projected_net_usd": executed_net,
         "live_projected_expected_usd": executed_ev,
+        "paper_trades": paper_trades,
+        "paper_would_execute": paper_would,
+        "paper_would_execute_net_usd": paper_would_net,
+        "paper_gate_denied": paper_denied,
+        "paper_below_floor": paper_below,
+        "paper_best_net_usd": paper_best,
+        "exact_trades": exact_trades,
+        "paper_decision_approved": decision_approved,
+        "paper_decision_denied": decision_denied,
+        "decision_codes": dict(decision_codes),
+        "paper_risk_denied": paper_risk_denied,
+        "paper_insufficient_balance": paper_insufficient,
+        "paper_account": latest_account,
+        "paper_balance_usd": (_finite_opt(latest_account.get("balance_usd"))
+                              if latest_account is not None else None),
+        "paper_starting_balance_usd": (_finite_opt(latest_account.get("starting_balance_usd"))
+                                       if latest_account is not None else None),
+        "paper_simulated_pnl_usd": (_finite_opt(latest_account.get("simulated_pnl_usd"))
+                                    if latest_account is not None else None),
+        "paper_return_pct": (_finite_opt(latest_account.get("return_pct"))
+                             if latest_account is not None else None),
+        "paper_account_trades": (_int_opt(latest_account.get("trades"))
+                                 if latest_account is not None else 0),
+        "paper_account_wins": (_int_opt(latest_account.get("wins"))
+                               if latest_account is not None else 0),
+        "paper_account_losses": (_int_opt(latest_account.get("losses"))
+                                 if latest_account is not None else 0),
     }
 
 
@@ -494,7 +644,7 @@ def training_update(before: Optional[Dict[str, Any]],
 # ═══════════════════════════════════════════════════════════════════════════
 
 _OUTCOMES_HEADER = (
-    "  #   time      mode     result   if-filled net  gate  EV         "
+    "  #   time      mode     result   paper net      gate  EV         "
     "live     live value  route / why"
 )
 
@@ -516,7 +666,24 @@ def render_outcome_row(outcome: Dict[str, Any], index: int, *, color: bool = Fal
     if live_value is None:
         live_value = 0.0
     route = _clip(outcome.get("route") or "-", 28)
-    note = _clip(outcome.get("live_note") or "", 60)
+    base_note = outcome.get("live_note") or ""
+    paper_status = outcome.get("paper_status")
+    decision_code = ""
+    if isinstance(outcome.get("decision"), dict) and outcome["decision"].get("code"):
+        decision_code = str(outcome["decision"]["code"])
+    elif outcome.get("decision_code"):
+        decision_code = str(outcome["decision_code"])
+    if paper_status:
+        if not outcome.get("exact"):
+            base_note = f"quote estimate · {base_note}" if base_note else "quote estimate"
+        head = f"PAPER {paper_status}"
+        if decision_code:
+            head += f" · decision {decision_code}"
+        note = _clip(f"{head} · {base_note}" if base_note else head, 96)
+    else:
+        if decision_code:
+            base_note = f"decision {decision_code} · {base_note}" if base_note else f"decision {decision_code}"
+        note = _clip(base_note, 80)
 
     padded_result = f"{result_label:<8}"
     if result_label == "WIN":
@@ -580,7 +747,7 @@ def render_summary(summary: Dict[str, Any], *, title: str = "THIS RUN",
     if not isinstance(summary, dict):
         summary = summarize_outcomes([])
     title_text = _color(
-        f"── {title} — real quotes valued if filled at quote · NOT realized ──",
+        f"── {title} — mainnet paper trade from live quotes · simulated · NOT realized ──",
         "bright_cyan", color,
     )
     lines = [f"  {title_text}"]
@@ -591,7 +758,7 @@ def render_summary(summary: Dict[str, Any], *, title: str = "THIS RUN",
     )
     if summary.get("quoted", 0):
         lines.append(
-            f"    IF FILLED AT QUOTE:  WINS {summary.get('wins', 0)}  "
+            f"    PAPER IF EXECUTED ON MAINNET:  WINS {summary.get('wins', 0)}  "
             f"{_signed_usd(_finite_opt(summary.get('wins_usd')) or 0.0)}   "
             f"LOSSES {summary.get('losses', 0)}  "
             f"{_signed_usd(_finite_opt(summary.get('losses_usd')) or 0.0)}   "
@@ -614,15 +781,31 @@ def render_summary(summary: Dict[str, Any], *, title: str = "THIS RUN",
                 f"  {_clip(worst.get('route') or '-', 34)}  ({loan_text})"
             )
     else:
-        lines.append("    IF FILLED AT QUOTE:  no real quote returned — nothing to value")
+        lines.append(
+            "    PAPER IF EXECUTED ON MAINNET:  no live mainnet quote returned — nothing to value"
+        )
+    if summary.get("paper_trades", 0):
+        lines.append(
+            f"    PAPER TRADE (simulated, Arbitrum One mainnet):  outcomes "
+            f"{summary.get('paper_trades', 0)}   would execute "
+            f"{summary.get('paper_would_execute', 0)} net "
+            f"{_signed_usd(_finite_opt(summary.get('paper_would_execute_net_usd')) or 0.0)}   "
+            f"gate denied {summary.get('paper_gate_denied', 0)}   "
+            f"below floor {summary.get('paper_below_floor', 0)}"
+        )
+        priced = summary.get("exact_trades", 0)
+        estimated = summary.get("paper_trades", 0) - priced
+        lines.append(
+            f"      executed on live mainnet state: {priced}   quote estimates only: {estimated}"
+        )
     lines.append(
-        f"    LIVE ENGINE (floor + EV gate):  EXECUTE {summary.get('executed', 0)}  "
+        f"    PAPER DECISION (floor + EV gate):  EXECUTE {summary.get('executed', 0)}  "
         f"net {_signed_usd(_finite_opt(summary.get('executed_net_usd')) or 0.0)}  "
         f"expected (p_fill-weighted) "
         f"{_signed_usd(_finite_opt(summary.get('executed_ev_usd')) or 0.0)}"
     )
     lines.append(
-        f"                                    SKIP {summary.get('skipped', 0)}  value $0.0000  "
+        f"                                       SKIP {summary.get('skipped', 0)}  value $0.0000  "
         f"(avoided loss {_signed_usd(_finite_opt(summary.get('avoided_loss_usd')) or 0.0)}; "
         f"skipped positive quotes "
         f"{_signed_usd(_finite_opt(summary.get('skipped_positive_usd')) or 0.0)}; "
@@ -638,8 +821,46 @@ def render_summary(summary: Dict[str, Any], *, title: str = "THIS RUN",
             "    WARNING: a dry-run result carried a tx_hash — investigate; no revenue is counted here."
         )
     lines.append(
-        "    projection, not a fill: nothing was broadcast and no revenue was recorded."
+        "    simulated paper projection, never broadcast and never realized revenue "
+        "(no contract required)."
     )
+    dec_approved = _int_opt(summary.get("paper_decision_approved"))
+    dec_denied = _int_opt(summary.get("paper_decision_denied"))
+    codes_raw = summary.get("decision_codes")
+    code_text = ""
+    if isinstance(codes_raw, dict):
+        code_text = ", ".join(
+            f"{str(k)}×{_int_opt(v)}"
+            for k, v in sorted(codes_raw.items(), key=lambda kv: str(kv[0]))
+            if _int_opt(v) > 0
+        )
+    balance = _finite_opt(summary.get("paper_balance_usd"))
+    if balance is not None:
+        starting = _finite_opt(summary.get("paper_starting_balance_usd"))
+        pnl = _finite_opt(summary.get("paper_simulated_pnl_usd"))
+        pct = _finite_opt(summary.get("paper_return_pct"))
+        lines.append(
+            f"    SIMULATED PAPER ACCOUNT (paper capital, not a wallet):  balance "
+            f"${balance:,.2f}"
+            + (f"   started ${starting:,.2f}" if starting is not None else "")
+            + (f"   simulated P&L {_signed_usd(pnl)}" if pnl is not None else "")
+            + (f" ({pct:+.4f}%)" if pct is not None else "")
+        )
+        lines.append(
+            f"      booked paper trades {_int_opt(summary.get('paper_account_trades'))}"
+            f"   wins {_int_opt(summary.get('paper_account_wins'))}"
+            f"   losses {_int_opt(summary.get('paper_account_losses'))}"
+            f"   risk decisions approved {dec_approved} / denied {dec_denied}"
+            f"   risk denied {_int_opt(summary.get('paper_risk_denied'))}"
+            f"   insufficient balance {_int_opt(summary.get('paper_insufficient_balance'))}"
+            + (f"   codes: {code_text}" if code_text else "")
+        )
+    elif dec_approved or dec_denied:
+        lines.append(
+            "    PAPER RISK DECISIONS (risk-adjusted paper gate):  approved "
+            f"{dec_approved} / denied {dec_denied}"
+            + (f"   codes: {code_text}" if code_text else "")
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -720,26 +941,29 @@ def render_page(*, outcomes: Sequence[Dict[str, Any]],
                 color: bool = False) -> str:
     """The dashboard body: configuration, session status, menu."""
     chain = _CHAIN_NAMES.get(engine.CHAIN_ID, f"chain {engine.CHAIN_ID}")
-    contract = (engine.CONTRACT[:10] + "…" + engine.CONTRACT[-8:]) if engine.CONTRACT else "not set"
+    contract = ((engine.CONTRACT[:10] + "…" + engine.CONTRACT[-8:])
+                if engine.CONTRACT else "not required for paper trade")
+    paper_chain = _CHAIN_NAMES.get(engine.PAPER_MAINNET_CHAIN_ID,
+                                   f"chain {engine.PAPER_MAINNET_CHAIN_ID}")
     interval_text = "daemon cadence" if interval is None else f"{interval:g}s"
     title = _color("╭─ DRY-RUN CYCLE DASHBOARD & TRAINING ────────────────────────────────╮",
                    "cyan", color)
     lines = [
         "",
         title,
-        "  real on-chain data · LIVE_EXECUTION forced OFF for every cycle · nothing broadcasts",
-        f"  chain: {chain} ({engine.CHAIN_ID})   contract: {contract}   route: {engine.execution_route()}",
+        "  live Arbitrum One mainnet quotes · paper trade · LIVE_EXECUTION forced OFF · nothing broadcasts",
+        f"  configured chain: {chain} ({engine.CHAIN_ID})   "
+        f"paper market: {paper_chain} ({engine.PAPER_MAINNET_CHAIN_ID})",
+        f"  contract: {contract}   route: {engine.execution_route()}",
         f"  floor MIN_PROFIT_USD=${engine.MIN_PROFIT_USD:g}   interval: {interval_text}   db: {engine.DB_PATH}",
-    ]
-    if getattr(engine, "IS_TESTNET", False):
-        lines.append(
-            "  NOTE: Sepolia — the scan pools are Arbitrum One contracts, so cycles report "
-            "TESTNET (no quote, no invented edge)."
-        )
-    lines += [
-        "  net = real QuoterV2 round-trip − Aave premium − live gas estimate. LIVE applies the",
-        "  same floor + EV gate the live path uses (risk governor + pre-flight run only live);",
-        "  projection only — no fill, no revenue.",
+        "  net = real QuoterV2 round-trip on Arbitrum One mainnet − Aave premium − live gas estimate.",
+        "  Paper outcome = simulated result if the trade executed on mainnet; no deployed contract",
+        "  or receiver address is required. LIVE applies the same floor + EV gate the live path",
+        "  uses (risk governor + pre-flight run only live); simulated projection only — never",
+        "  broadcast, never realized revenue.",
+        "  Paper decisions use Beta-posterior edge confidence, exponential-utility certainty equivalent,",
+        "  fractional Kelly with ruin cap and historical-simulation CVaR; notional is capped by and",
+        "  approved net P&L is booked to the persistent simulated paper balance (not a wallet).",
         "",
     ]
     s = summarize_outcomes(outcomes)
@@ -749,10 +973,27 @@ def render_page(*, outcomes: Sequence[Dict[str, Any]],
             f"WINS {s['wins']} {_signed_usd(s['wins_usd'])} / "
             f"LOSSES {s['losses']} {_signed_usd(s['losses_usd'])} · "
             f"live EXECUTE {s['executed']} {_signed_usd(s['executed_net_usd'])} / "
-            f"SKIP {s['skipped']} · modes: {s['mode_text']}"
+            f"SKIP {s['skipped']} · paper would-execute {s['paper_would_execute']} "
+            f"{_signed_usd(s['paper_would_execute_net_usd'])} · modes: {s['mode_text']}"
         )
+        balance = _finite_opt(s.get("paper_balance_usd"))
+        if balance is not None:
+            starting = _finite_opt(s.get("paper_starting_balance_usd"))
+            pnl = _finite_opt(s.get("paper_simulated_pnl_usd"))
+            lines.append(
+                f"  PAPER ACCOUNT: simulated balance ${balance:,.2f}"
+                + (f" (started ${starting:,.2f}" if starting is not None else " (")
+                + (f", simulated P&L {_signed_usd(pnl)})" if pnl is not None else ")")
+            )
     else:
-        lines.append("  SESSION: 0 cycles — run [1], [2] or [3] to read real live-quote outcomes.")
+        lines.append(
+            "  SESSION: 0 cycles — run [1], [2] or [3] to paper-trade live Arbitrum One mainnet quotes."
+        )
+        lines.append(
+            f"  PAPER ACCOUNT: starts at simulated "
+            f"${engine.PAPER_STARTING_BALANCE_USD:,.2f} on chain "
+            f"{engine.PAPER_MAINNET_CHAIN_ID} (persistent paper capital, not a wallet)"
+        )
     if daemon_error:
         lines.append(f"  engine: NOT STARTED — {_clip(daemon_error, 70)} (option [1/2/3] retries)")
     if isinstance(last_training, dict):
@@ -770,9 +1011,9 @@ def render_page(*, outcomes: Sequence[Dict[str, Any]],
             lines.append(f"  TRAINING (last run): snapshot unavailable — {_clip(last_training.get('error'), 60)}")
     lines += [
         "",
-        "  [1] Run 1 real dry-run cycle (records dry_run=1 quotes/decisions)",
-        "  [2] Run N real dry-run cycles",
-        "  [3] Automated dry-run loop until Ctrl+C (uses the interval above)",
+        "  [1] Run 1 mainnet paper-trade cycle (records dry_run=1 quotes/decisions)",
+        "  [2] Run N mainnet paper-trade cycles",
+        "  [3] Automated mainnet paper-trade loop until Ctrl+C (uses the interval above)",
         "  [4] Set interval (blank = daemon cadence)",
         "  [5] Wins & losses ledger (this session)",
         "  [6] Training ledger snapshot (read-only)",
@@ -853,9 +1094,11 @@ async def run_page_async(
 
     Returns 0 on Back / quit / EOF / Ctrl-C at a prompt. The real runner keeps
     the full execution lock (``LIVE_EXEC`` forced False and scanner
-    ``force_dry_run`` forced True, restored in ``finally``) for every cycle.
-    Outcomes completed before a runner failure stay in the session ledger and
-    are summarised as a partial run.
+    ``force_dry_run`` forced True, restored in ``finally``) and the
+    contract-free Arbitrum One mainnet paper market (original feed/scanner
+    restored in ``finally``) for every cycle. Outcomes completed before a
+    runner failure stay in the session ledger and are summarised as a partial
+    run.
     """
     stream: TextIO = out if out is not None else sys.stdout
     ask = prompt if prompt is not None else _prompt
@@ -962,7 +1205,8 @@ async def run_page_async(
 
             plan = "continuous until Ctrl+C" if cycles == 0 else f"{cycles} cycle(s)"
             stream.write(
-                f"\n  Running {plan} — real data, LIVE_EXECUTION forced OFF, nothing broadcast…\n"
+                f"\n  Running {plan} — live Arbitrum One mainnet paper data, "
+                f"LIVE_EXECUTION forced OFF, nothing broadcast…\n"
             )
             stream.flush()
             before, before_err = _snapshot_state(make_snapshot, snapshot_db)

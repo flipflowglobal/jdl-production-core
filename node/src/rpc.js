@@ -11,18 +11,17 @@ export const SEPOLIA_CHAIN_ID = 421614;
 // Public Arbitrum One endpoints, verified live (eth_chainId -> 0xa4b1).
 // Keep in sync with python/jdl_flash/rpc_endpoints.py.
 export const PUBLIC_ARB_RPCS = Object.freeze([
-  'https://arb1.arbitrum.io/rpc',
   'https://arbitrum-one-rpc.publicnode.com',
   'https://arbitrum.drpc.org',
-  'https://1rpc.io/arb',
+  'https://arb1.arbitrum.io/rpc',
   'https://arbitrum-one.public.blastapi.io',
 ]);
 
 // Public Arbitrum Sepolia endpoints (chainId 421614), verified live.
 export const PUBLIC_ARB_SEPOLIA_RPCS = Object.freeze([
-  'https://sepolia-rollup.arbitrum.io/rpc',
   'https://arbitrum-sepolia-rpc.publicnode.com',
   'https://arbitrum-sepolia.drpc.org',
+  'https://sepolia-rollup.arbitrum.io/rpc',
   'https://arbitrum-sepolia.gateway.tenderly.co',
 ]);
 

@@ -830,6 +830,8 @@ class RiskGovernor:
             if self.db_path == ":memory:"
             else None
         )
+        self._tx: Optional[sqlite3.Connection] = None     # open _atomic() transaction
+        self._tx_thread = 0
         with self._connect() as con:
             con.executescript(_SCHEMA)
             # Ledgers created before route attribution lack this column. Add it
@@ -850,20 +852,45 @@ class RiskGovernor:
     class _Conn:
         """Context manager that commits, and only closes non-shared connections."""
 
-        def __init__(self, con: sqlite3.Connection, owned: bool) -> None:
+        def __init__(self, con: sqlite3.Connection, owned: bool, commit: bool = True) -> None:
             self._con = con
             self._owned = owned
+            self._commit = commit
 
         def __enter__(self) -> sqlite3.Connection:
             return self._con
 
         def __exit__(self, exc_type, exc, tb) -> None:
-            if exc_type is None:
+            if exc_type is None and self._commit:
                 self._con.commit()
             if self._owned:
                 self._con.close()
 
+    @contextmanager
+    def _atomic(self) -> Iterator[None]:
+        """Every read and write this thread makes inside is one transaction: an
+        event and the breaker state it causes are stored together or not at all,
+        and another process cannot change the streak in between."""
+        with self._lock:
+            con = self._shared or sqlite3.connect(self.db_path, timeout=10.0)
+            try:
+                if not con.in_transaction:
+                    con.execute("BEGIN IMMEDIATE")
+                self._tx, self._tx_thread = con, threading.get_ident()
+                yield
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
+            finally:
+                self._tx = None
+                if con is not self._shared:
+                    con.close()
+
     def _connect(self) -> "RiskGovernor._Conn":
+        tx = self._tx
+        if tx is not None and self._tx_thread == threading.get_ident():
+            return RiskGovernor._Conn(tx, owned=False, commit=False)
         if self._shared is not None:
             return RiskGovernor._Conn(self._shared, owned=False)
         con = sqlite3.connect(self.db_path, timeout=10.0)
@@ -1078,7 +1105,7 @@ class RiskGovernor:
             )
 
     def record_success(self, net_usd: float, gas_usd: float = 0.0, detail: str = "",
-                       *, route: str = "") -> None:
+                       *, route: str = "", sent_at: Optional[float] = None) -> None:
         """Log a confirmed on-chain execution and close the breaker.
 
         ``net_usd`` is profit *before* gas; gas is subtracted by the ledger so a
@@ -1088,9 +1115,18 @@ class RiskGovernor:
         ``route`` is the optional structured route identifier (e.g.
         ``"uniswap-3000 -> uniswap-500"``) the learning loop attributes fill
         outcomes to; it is stored in ``risk_events.route``.
+
+        ``sent_at`` is given for a trade recorded late: if anything has failed
+        since it was sent, its success says nothing about now and the breaker is
+        left as it is.
         """
-        with self._lock:
+        with self._atomic():
             self._record(OUTCOME_SUCCESS, net_usd, gas_usd, detail, route=route)
+            if sent_at is not None:
+                with self._connect() as con:
+                    if con.execute("SELECT 1 FROM risk_events WHERE outcome = ? AND ts > ?",
+                                   (OUTCOME_FAILURE, float(sent_at))).fetchone():
+                        return
             self._set_state(_KEY_CONSECUTIVE, 0.0)
             self._set_state(_KEY_COOLDOWN_UNTIL, 0.0)
 
@@ -1101,7 +1137,7 @@ class RiskGovernor:
         Returns the resulting state as a :class:`RiskDecision` so the caller can
         log the cooldown without a second round-trip.
         """
-        with self._lock:
+        with self._atomic():
             self._record(OUTCOME_FAILURE, 0.0, gas_usd, detail, route=route)
             failures = self.consecutive_failures() + 1
             self._set_state(_KEY_CONSECUTIVE, float(failures))

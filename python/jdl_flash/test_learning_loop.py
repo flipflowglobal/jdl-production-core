@@ -316,6 +316,121 @@ def test_quote_observation_storage_validation_retention():
           "retention_days=None disables pruning for that write", str(sorted(routes_left2)))
 
 
+def test_recent_quote_nets():
+    section("Recent real quote nets (paper-trade CVaR history)")
+    db = _fresh_db("recent_nets")
+    ll.ensure_schema(db_path=db)
+
+    check("recent_quote_nets" in ll.__all__,
+          "recent_quote_nets is exported in learning_loop.__all__")
+
+    # Read-only on an empty database: no observations -> [].
+    check(ll.recent_quote_nets(route="uniswap-500 -> uniswap-3000", db_path=db) == [],
+          "route with no observations returns []")
+
+    empty_db = _fresh_db("recent_nets_no_table")
+    sqlite3.connect(str(empty_db)).close()
+    check(ll.recent_quote_nets(route="r", db_path=empty_db) == [],
+          "database without quote_observations returns []")
+    check(_tables(empty_db) == set(),
+          "recent_quote_nets never creates tables on a read-only database")
+
+    route = "uniswap-500 -> uniswap-3000"
+    rows = [
+        (1000.0, 4.5, 0.03, 42161),
+        (1001.0, -2.0, 0.05, 42161),
+        (1002.0, 1.25, 0.01, 42161),
+        (1003.0, 9.0, 0.04, 421614),
+    ]
+    for ts, profit, gas, chain in rows:
+        ll.record_quote_observation(
+            route=route, loan_usd=1000.0, profit_usd=profit, gas_usd=gas,
+            clears_min_profit=profit - gas > 0.5, dry_run=True, live_exec=False,
+            chain_id=chain, ts=ts, retention_days=None, db_path=db)
+    ll.record_quote_observation(
+        route="other-route", loan_usd=1000.0, profit_usd=7.0, gas_usd=0.1,
+        clears_min_profit=True, dry_run=True, chain_id=42161, ts=1004.0,
+        retention_days=None, db_path=db)
+
+    all_nets = ll.recent_quote_nets(route=route, db_path=db)
+    check(all_nets == [8.96, 1.24, -2.05, 4.47],
+          "all chains newest-first with net = profit - gas", str(all_nets))
+    check(ll.recent_quote_nets(route=route, chain_id=42161, db_path=db)
+          == [1.24, -2.05, 4.47],
+          "chain_id filters to one market")
+    check(ll.recent_quote_nets(route=route, chain_id=1, db_path=db) == [],
+          "unobserved chain returns []")
+    check(ll.recent_quote_nets(route=route, limit=2, db_path=db) == [8.96, 1.24],
+          "limit caps rows and still returns newest first")
+    check(ll.recent_quote_nets(route=route, chain_id=42161, limit=1, db_path=db)
+          == [1.24],
+          "chain filter composes with limit")
+    check(ll.recent_quote_nets(route=" other-route ", db_path=db) == [6.9],
+          "route is trimmed before matching")
+    check(ll.recent_quote_nets(route="absent-route", db_path=db) == [],
+          "other routes are isolated")
+
+    # Ties on ts fall back to id DESC.
+    for profit in (10.0, 20.0):
+        ll.record_quote_observation(
+            route="tie", loan_usd=1000.0, profit_usd=profit, gas_usd=1.0,
+            clears_min_profit=True, dry_run=True, chain_id=42161, ts=2000.0,
+            retention_days=None, db_path=db)
+    check(ll.recent_quote_nets(route="tie", db_path=db) == [19.0, 9.0],
+          "equal timestamps order newest insert first")
+
+    # Non-finite stored values are skipped defensively.
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "INSERT INTO quote_observations(ts, day, chain_id, route, loan_usd, "
+        "profit_usd, gas_usd, net_usd, clears_min_profit, dry_run, live_exec) "
+        "VALUES(3000.0, '2027-01-01', 42161, 'infinite', 1000.0, 1.0, 0.0, ?, 0, 1, 0)",
+        (float("inf"),))
+    con.commit()
+    con.close()
+    inf_nets = ll.recent_quote_nets(route="infinite", db_path=db)
+    check(inf_nets == [], "non-finite stored nets are skipped", str(inf_nets))
+
+    for kwargs, label in (
+        (dict(route=""), "empty route"),
+        (dict(route="   "), "whitespace route"),
+        (dict(route=None), "None route"),
+        (dict(route=123), "non-string route"),
+        (dict(route="r", limit=0), "limit 0"),
+        (dict(route="r", limit=-1), "negative limit"),
+        (dict(route="r", limit=True), "bool limit"),
+        (dict(route="r", limit="10"), "string limit"),
+        (dict(route="r", limit=1.5), "float limit"),
+        (dict(route="r", chain_id=-1), "negative chain_id"),
+        (dict(route="r", chain_id=True), "bool chain_id"),
+        (dict(route="r", chain_id="42161"), "string chain_id"),
+        (dict(route="r", chain_id=1.5), "float chain_id"),
+    ):
+        try:
+            ll.recent_quote_nets(db_path=db, **kwargs)
+        except ValueError:
+            check(True, f"rejects {label}")
+        except Exception as exc:
+            check(False, f"rejects {label}", f"raised {type(exc).__name__}: {exc}")
+        else:
+            check(False, f"rejects {label}", "did not raise")
+
+    check(ll.recent_quote_nets(route="r", chain_id=0, db_path=db) == [],
+          "chain_id=0 is a valid filter")
+
+    # Caller-supplied connection.
+    mem = sqlite3.connect(":memory:")
+    try:
+        ll.record_quote_observation(
+            route="mem-route", loan_usd=10.0, profit_usd=2.0, gas_usd=0.25,
+            clears_min_profit=True, dry_run=True, connection=mem,
+            retention_days=None)
+        check(ll.recent_quote_nets(route="mem-route", connection=mem) == [1.75],
+              "works on an explicit in-memory connection")
+    finally:
+        mem.close()
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  Decision persistence and validation
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1561,6 +1676,7 @@ def main():
     try:
         test_schema_and_empty_snapshot()
         test_quote_observation_storage_validation_retention()
+        test_recent_quote_nets()
         test_decision_recording_and_validation()
         test_landability_gate_math()
         test_risk_governor_routes_migration_and_session()
