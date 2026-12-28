@@ -39,20 +39,21 @@ SEPOLIA_CHAIN_ID = 421614
 
 #: Public Arbitrum One endpoints, verified live (eth_chainId -> 0xa4b1) at
 #: config time. Tried in this order after every user-configured endpoint.
+#: Fastest first, as measured on 2026-12-27; 1rpc.io was removed because it
+#: returned errors and blocks up to 9 behind.
 #: Keep in sync with node/src/rpc.js.
 PUBLIC_ARB_RPCS: Tuple[str, ...] = (
-    "https://arb1.arbitrum.io/rpc",
     "https://arbitrum-one-rpc.publicnode.com",
     "https://arbitrum.drpc.org",
-    "https://1rpc.io/arb",
+    "https://arb1.arbitrum.io/rpc",
     "https://arbitrum-one.public.blastapi.io",
 )
 
 #: Public Arbitrum Sepolia endpoints (chainId 421614), verified live.
 PUBLIC_ARB_SEPOLIA_RPCS: Tuple[str, ...] = (
-    "https://sepolia-rollup.arbitrum.io/rpc",
     "https://arbitrum-sepolia-rpc.publicnode.com",
     "https://arbitrum-sepolia.drpc.org",
+    "https://sepolia-rollup.arbitrum.io/rpc",
     "https://arbitrum-sepolia.gateway.tenderly.co",
 )
 
