@@ -47,7 +47,7 @@ from jdl_flash.test_db_guard import IsolatedDatabase
 _SUITE_DB = IsolatedDatabase(prefix="jdl_dryrun_test_")
 
 import jdl_flash.flash_loan_engine as engine
-from jdl_flash import dryrun
+from jdl_flash import dryrun, dryrun_tui
 from jdl_flash import learning_loop as ll
 from jdl_flash import rpc_endpoints
 from jdl_flash import venues
@@ -1232,7 +1232,7 @@ def test_ndjson_output_is_clean_and_strict():
                 expected_keys = {
                     "cycle", "ts", "time", "chain_id", "dry_run", "mode", "reason",
                     "market", "quote", "edge", "gate", "calldata", "tx_hash",
-                    "execution", "paper_trade", "decision", "paper_account",
+                    "execution", "live_execution", "paper_trade", "decision", "paper_account",
                 }
                 check(all(set(p) == expected_keys for p in parsed),
                       "every NDJSON object has the documented result keys",
@@ -1243,11 +1243,11 @@ def test_ndjson_output_is_clean_and_strict():
                           for p in parsed),
                       "NDJSON dry results report unbuilt calldata and dry observations")
                 paper_ok = True
-                for p in parsed:
+                for p, status in zip(parsed, ("WOULD_EXECUTE", "RISK_DENIED")):
                     paper = p.get("paper_trade")
                     if not (isinstance(paper, dict)
-                            and paper.get("status") == "WOULD_EXECUTE"
-                            and paper.get("would_execute") is True
+                            and paper.get("status") == status
+                            and paper.get("would_execute") is (status == "WOULD_EXECUTE")
                             and paper.get("chain_id") == 42161
                             and abs(paper.get("aave_premium_usd", -1) - 0.05) < 1e-12
                             and abs(paper.get("usdc_out_usd", -1) - 105.0) < 1e-12
@@ -2019,6 +2019,55 @@ def test_paper_account_decision_across_runs():
             check(len(results3) == 1, "JSON run returned one result")
 
 
+def test_gap_is_booked_once_and_gas_is_never_free():
+    section("One booking per price gap, and no booking without a gas price")
+    db = _fresh_db("paper_gap")
+    with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=False,
+                        CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
+                        MAX_LOAN_USD=500000.0, PAPER_STARTING_BALANCE_USD=100000.0):
+        _prepare_db(db)
+
+        def codes(d, n):
+            with contextlib.redirect_stdout(io.StringIO()):
+                res = asyncio.run(dryrun.run_cycles(
+                    cycles=n, interval=0.01, daemon=d, stream=io.StringIO(),
+                    sleep=lambda _s: asyncio.sleep(0)))
+            return [(r["decision"] or {}).get("code") for r in res], res[-1]
+
+        with _daemon(db, market=_market_profitable) as d:
+            got, last = codes(d, 5)
+            check(got == ["APPROVED"] + ["ALREADY_BOOKED"] * 4
+                  and abs(last["paper_account"]["balance_usd"] - 100004.92) < 1e-9
+                  and last["paper_trade"]["status"] == "RISK_DENIED"
+                  and last["paper_trade"]["mainnet_pnl_usd"] == 0.0,
+                  "a gap that stays open for five cycles is booked once", f"{got} {last}")
+            check(dryrun_tui.outcome_from_result(last)["live_action"] == dryrun_tui.SKIP,
+                  "the dashboard shows the repeat as skipped")
+            d.rqs.quote_pool = lambda *a: None
+            codes(d, 1)
+            d.rqs.quote_pool = _market_profitable
+            check(codes(d, 1)[0] == ["ALREADY_BOOKED"],
+                  "a scan no pool answered does not reopen the gap")
+            d.rqs.quote_pool = _market_flat
+            codes(d, 1)
+            d.rqs.quote_pool = _market_profitable
+            check(codes(d, 1)[0] == ["APPROVED"], "a gap that closed and reopened is booked again")
+        with _daemon(db, feed=_Feed(0.0), market=_market_profitable) as d:
+            got, last = codes(d, 1)
+            check(got == ["GAS_UNAVAILABLE"] and last["paper_account"]["trades"] == 2,
+                  "a trade with no gas price and no execution is not booked at $0 gas", str(got))
+            sim = {"status": "SETTLED", "live_tx_succeeds": True, "reason": "", "block": 1,
+                   "gas_used": 400_000, "loan_base": 100_000_000, "premium_base": 50_000,
+                   "profit_base": 4_000_000, "profit_usd": 4.0, "gas_usd": 0.02, "net_usd": 3.98}
+            d.mainnet_sim = types.SimpleNamespace(simulate=lambda opp, **k: dict(sim))
+            got, last = codes(d, 1)
+            check(got == ["APPROVED"] and last["edge"]["gas_usd"] == 0.02
+                  and last["gate"]["expected_value_usd"] < 3.98
+                  and abs(last["paper_account"]["balance_usd"] - (100009.84 + 3.98)) < 1e-9,
+                  "with an execution its exact gas is charged in the same cycle", str(last))
+
+
 def test_paper_risk_denial_and_balance_guards():
     section("Paper risk denial, zero-balance guard and balance notional caps")
     db = _fresh_db("paper_risk_denial")
@@ -2182,6 +2231,65 @@ def test_paper_risk_denial_and_balance_guards():
               str(seen2))
 
 
+def test_paper_loan_amount_profitable_and_varies():
+    """Paper scan picks a profitable loan amount and varies values per simulation."""
+    db = _fresh_db("paper_varies")
+    with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=False,
+                        CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=True,
+                        REAL_LOAN_USD=1000.0, MAX_LOAN_USD=500000.0,
+                        PAPER_STARTING_BALANCE_USD=100000.0):
+        _prepare_db(db)
+        buy = types.SimpleNamespace(address="0xbuy", fee=500, label="BUY")
+        sell = types.SimpleNamespace(address="0xsell", fee=3000, label="SELL")
+
+        def fake_roundtrip(loan_usdc, buy_pool, sell_pool):
+            x = float(loan_usdc)
+            # Concave profit curve: peaks near $5,000 loan, profitable over a wide range.
+            profit_usd = 50.0 - ((x - 5000.0) ** 2) / 500000.0
+            profit_base = int(profit_usd * 1e6)
+            usdc_out = int((x + profit_usd) * 1e6)
+            weth_mid = int(x * 0.3 * 1e18)
+            return (profit_base, usdc_out, weth_mid)
+
+        s = object.__new__(engine.RealQuoteScanner)
+        s.feed = types.SimpleNamespace(_w3=None, gas_usd=lambda: 0.05, chain_id=42161)
+        s.quoter = types.SimpleNamespace(_w3=None, ready=lambda: True)
+        s._pools = []
+        s._contract = ""
+        s.chain_id = 42161
+        s._direct = True
+        s.last_quote = None
+        s.force_dry_run = True
+        s.roundtrip = fake_roundtrip
+        s.best_sized = lambda lo, hi: (5000.0, (int(50e6), buy, sell, int(5050e6), int(1500e18)))
+        s.ready = lambda: True
+        s.trade_mode = lambda: "direct"
+
+        loans = []
+        profits = []
+        for _ in range(8):
+            opp = s.scan_sized_paper(100000)
+            check(opp is not None, "paper scan returns a profitable opportunity", str(opp))
+            if opp is None:
+                continue
+            check(opp.profit_usd >= engine.MIN_PROFIT_USD,
+                  f"paper loan amount {opp.loan_usd:.2f} returns a profit (>= MIN_PROFIT_USD)",
+                  f"profit={opp.profit_usd} min={engine.MIN_PROFIT_USD}")
+            check(100.0 <= opp.loan_usd <= 100000.0,
+                  "paper loan amount is within the scanned balance range",
+                  str(opp.loan_usd))
+            loans.append(round(opp.loan_usd, 6))
+            profits.append(round(opp.profit_usd, 6))
+
+        check(len(set(loans)) >= 2,
+              "paper trade loan amount/values change across simulations",
+              f"unique_loans={len(set(loans))} loans={loans}")
+        check(len(set(profits)) >= 2,
+              "paper trade profit values change across simulations",
+              f"unique_profits={len(set(profits))} profits={profits}")
+
+
 def main():
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  Dry-Run Cycle Tests                                      ║")
@@ -2199,7 +2307,9 @@ def main():
         test_run_sync_and_cli()
         test_on_result_callback()
         test_paper_account_decision_across_runs()
+        test_gap_is_booked_once_and_gas_is_never_free()
         test_paper_risk_denial_and_balance_guards()
+        test_paper_loan_amount_profitable_and_varies()
     finally:
         _SUITE_DB.close()
 

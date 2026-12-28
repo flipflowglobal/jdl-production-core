@@ -22,7 +22,7 @@ import traceback
 from datetime   import datetime
 from pathlib    import Path
 from typing     import Dict, List, Optional, Tuple
-from dataclasses import asdict as _dataclass_asdict, dataclass
+from dataclasses import asdict as _dataclass_asdict, dataclass, replace as _dataclass_replace
 from dotenv     import load_dotenv
 
 try:
@@ -1356,6 +1356,98 @@ class RealQuoteScanner:
         loan_usdc, best = found
         return self._opportunity(loan_usdc, best)
 
+    def _profit_clears_floor(self, loan_usdc: float, buy, sell) -> Optional[tuple]:
+        """Real round-trip quote at `loan_usdc`, or None when it fails/doesn't clear MIN_PROFIT_USD."""
+        leg = self.roundtrip(loan_usdc, buy, sell)
+        if leg is None:
+            return None
+        profit_base, usdc_out, weth_mid = leg
+        if (profit_base / 1e6) < MIN_PROFIT_USD:
+            return None
+        return (profit_base, buy, sell, usdc_out, weth_mid)
+
+    def _bisect_profitable_bound(self, buy, sell, good: float, bad: float) -> float:
+        """Bisection: return a loan size between good (profitable) and bad (not known profitable)
+        that is closest to the profitable edge. Uses real quoter calls."""
+        lo, hi = (good, bad) if good <= bad else (bad, good)
+        good_is_lo = good <= bad
+        for _ in range(8):
+            mid = (lo + hi) / 2.0
+            if mid <= self.SIZE_PROBE_USD or hi - lo < max(self.SIZE_TOL_USD, 1.0):
+                break
+            ok = self._profit_clears_floor(mid, buy, sell) is not None
+            if good_is_lo:
+                if ok:
+                    lo = mid
+                else:
+                    hi = mid
+            else:
+                if ok:
+                    hi = mid
+                else:
+                    lo = mid
+        return lo if good_is_lo else hi
+
+    def scan_sized_paper(self, hi_usdc: float = None, *, rng=None) -> Optional[Opportunity]:
+        """Like scan_sized(), but picks a loan amount that is profitable and varies each simulation.
+
+        The optimum (max-profit size) is found first so the result is always a real profitable
+        opportunity when one exists. Then a loan size is sampled uniformly from the profitable
+        range around that optimum (bounds discovered by real-quote bisection), so paper-trade
+        values change on every simulation while the chosen loan amount still returns a profit.
+        Falls back to the optimum when the profitable range cannot be widened.
+        """
+        import random as _random
+        self.last_quote = None
+        hi = MAX_LOAN_USD if hi_usdc is None else hi_usdc
+        found = self.best_sized(self.SIZE_PROBE_USD, hi)
+        if not found:
+            return None
+        loan_usdc, best = found
+        # Confirm the optimum is actually profitable at the MIN_PROFIT_USD floor.
+        if (best[0] / 1e6) < MIN_PROFIT_USD:
+            return None
+        buy, sell = best[1], best[2]
+        rng = rng or _random
+        # Find profitable bounds around the optimum using real quotes.
+        lo = self.SIZE_PROBE_USD
+        if self._profit_clears_floor(lo, buy, sell) is None:
+            lo = self._bisect_profitable_bound(buy, sell, loan_usdc, lo)
+        hi_bound = hi
+        if hi_bound > loan_usdc and self._profit_clears_floor(hi_bound, buy, sell) is None:
+            hi_bound = self._bisect_profitable_bound(buy, sell, loan_usdc, hi_bound)
+        lo = max(self.SIZE_PROBE_USD, min(lo, loan_usdc))
+        hi_bound = min(hi, max(hi_bound, loan_usdc))
+        if hi_bound < lo:
+            lo, hi_bound = hi_bound, lo
+        # Sample varied profitable candidates. Avoid repeating the exact optimum when possible.
+        candidates = []
+        for _ in range(8):
+            pick = lo + rng.random() * (hi_bound - lo) if hi_bound > lo else loan_usdc
+            pick = round(max(lo, min(hi_bound, pick)), 2)
+            if pick >= self.SIZE_PROBE_USD:
+                candidates.append(pick)
+        if hi_bound >= lo + 1:
+            candidates.append(float(rng.randint(int(math.ceil(lo)), int(math.floor(hi_bound)))))
+        rng.shuffle(candidates)
+        chosen_loan = None
+        chosen_best = None
+        for pick in candidates:
+            if abs(pick - loan_usdc) < 0.01 and len(candidates) > 1:
+                continue
+            leg = self.roundtrip(pick, buy, sell)
+            if leg is None:
+                continue
+            profit_base, usdc_out, weth_mid = leg
+            if (profit_base / 1e6) >= MIN_PROFIT_USD:
+                chosen_loan = float(pick)
+                chosen_best = (profit_base, buy, sell, usdc_out, weth_mid)
+                break
+        if chosen_loan is None or chosen_best is None:
+            # Fallback: known-profitable optimum (profit confirmed above).
+            chosen_loan, chosen_best = loan_usdc, best
+        return self._opportunity(chosen_loan, chosen_best)
+
     def scan(self, loan_usdc: float = None) -> Optional[Opportunity]:
         self.last_quote = None
         loan_usdc = loan_usdc if loan_usdc is not None else REAL_LOAN_USD
@@ -1983,6 +2075,38 @@ def _fetch_receipt(tx_hash, timeout: int = 180):
         return None
 
 
+def _eth_usd_at_receipt(w3, rcpt) -> float:
+    """ETH/USD from the WETH/USDC pool at the receipt's own block, or at the
+    newest one if the node no longer has that state. 0.0 if neither can be read.
+
+    Values a trade's gas at once when the feed has no price, so booking neither
+    waits for a later cycle nor charges $0."""
+    for block in (_rget(rcpt, 'blockNumber'), 'latest'):
+        if block is None:
+            continue
+        try:
+            raw = bytes(_eth_call(w3, {'to': _w3_cs(PriceFeed.WETH_USDC_POOL),
+                                       'data': '0x3850c7bd'}, block))      # slot0()
+            sqrt_price = int.from_bytes(raw[:32], 'big')
+            if sqrt_price >> 160:
+                raise ValueError('not a sqrtPriceX96 (uint160)')
+            price = (sqrt_price / 2 ** 96) ** 2 * 1e12
+        except Exception as ex:
+            logging.info(f'ETH price at block {block}: {type(ex).__name__}')
+            continue
+        if math.isfinite(price) and price > 0:
+            return price
+    return 0.0
+
+
+def _receipt_gas_usd(rcpt, eth_usd: float) -> float:
+    """What a mined transaction's gas cost at `eth_usd`; 0.0 if unknown."""
+    used, price = _rget(rcpt, 'gasUsed'), _rget(rcpt, 'effectiveGasPrice')
+    if used is None or price is None or not eth_usd or eth_usd <= 0:
+        return 0.0
+    return int(used) * int(price) / 1e18 * float(eth_usd)
+
+
 def realized_outcome(rcpt, asset: str, contract: str, owner: str,
                      route: str, eth_usd: float) -> Optional[Tuple[float, Optional[float]]]:
     """(profit_usd, gas_cost_usd) a confirmed trade actually realised, or None.
@@ -2044,10 +2168,15 @@ def realize_execution(tx_hash: str, route: str, opp: 'Opportunity', priv_key: st
     except Exception:
         owner = None
     if owner and contract:
-        out = realized_outcome(_fetch_receipt(tx_hash), opp.asset, contract,
-                               owner, route, eth_usd)
+        rcpt = _fetch_receipt(tx_hash)
+        if rcpt is not None and route != 'GELATO' and not eth_usd:
+            eth_usd = _eth_usd_at_receipt(_W3_SINGLETON, rcpt)
+        out = realized_outcome(rcpt, opp.asset, contract, owner, route, eth_usd)
         if out is not None:
             profit, gas = out
+            if gas is None and est_gas_usd <= 0:
+                logging.warning(f'trade {tx_hash}: no ETH price for its gas — booked as unrealized')
+                return profit, est_gas_usd, False
             return profit, (est_gas_usd if gas is None else gas), True
     return opp.profit_usd, est_gas_usd, False
 
@@ -2129,22 +2258,29 @@ def settle_sent_trades(risk, wallets: List[str], est_gas_usd: float, eth_usd: fl
                   and time.time() - row['dropped_at'] > sent_trades.RECHECK_SEC):
                 sent_trades.give_up(DB_PATH, tx_hash)
             continue
+        relayed = row['gas_method'] == 'GELATO'
+        price = eth_usd if eth_usd or relayed else _eth_usd_at_receipt(w3, rcpt)
         if _rget(rcpt, 'status') != 1:
             if sent_trades.finish_reverted(DB_PATH, tx_hash):
                 logging.warning(f'trade {tx_hash} was mined and reverted')
-                _risk_outcome(risk, tx_hash, 'record_failure', est_gas_usd,
+                lost = est_gas_usd if est_gas_usd > 0 else _receipt_gas_usd(rcpt, price)
+                _risk_outcome(risk, tx_hash, 'record_failure', lost,
                               f'{tx_hash} reverted (settled late)', route=row['route'])
             continue
         swarm = row['strategy'] == 'SWARM'
         # The swarm's projection is already net of gas; the ledger subtracts gas itself.
         projected = row['projected_usd'] + (est_gas_usd if swarm else 0.0)
         out = realized_outcome(rcpt, row['asset'], row['contract'], row['wallet'],
-                               row['gas_method'], eth_usd)
+                               row['gas_method'], price)
         profit, gas = out if out is not None else (projected, None)
-        gas = est_gas_usd if gas is None else gas
+        realized = out is not None and (gas is not None or est_gas_usd > 0)
+        if gas is None:
+            gas = est_gas_usd if est_gas_usd > 0 else _receipt_gas_usd(rcpt, price)
+            if gas <= 0:
+                logging.warning(f'trade {tx_hash}: no ETH price for its gas — booked as unrealized')
         net = RevenueTracker.log(row['strategy'], 'SWARM' if swarm else row['gas_method'], row['asset'],
                                  row['loan_usd'], profit, gas, tx_hash, 1,
-                                 realized=out is not None, projected=projected)
+                                 realized=realized, projected=projected)
         if net is not None:
             logging.info(f'trade {tx_hash} was mined after all and is now booked: ${net:.4f} net')
             _risk_outcome(risk, tx_hash, 'record_success', profit, gas, tx_hash, route=row['route'],
@@ -2267,7 +2403,9 @@ def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]
     the trade was executed on live mainnet state: ``exact`` is then True and
     profit/gas/net are what that transaction settled at. ``mainnet_pnl_usd`` is
     what the live engine would have booked: that net for a trade it would send,
-    0 for one it would not, None if it could not be measured.
+    0 for one it would not, None if it could not be measured. When live would
+    borrow another amount (``result['live_execution']``, see _live_sized) it is
+    the net of the same route at that amount, ``live_loan_usd``.
     Returns None when the result carries neither a quote nor an edge (nothing
     real to value, e.g. OFFLINE). Every returned dict is explicitly marked
     simulated/paper, not broadcast and not realized.
@@ -2340,6 +2478,16 @@ def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]
         mainnet_pnl = 0.0                 # the live engine would not have sent it
     else:
         mainnet_pnl = net if exact else None
+    live = result.get('live_execution') if isinstance(result.get('live_execution'), dict) else None
+    live_loan = _finite_number(live.get('loan_usd')) if live is not None else None
+    if live is not None and status == 'WOULD_EXECUTE':
+        if live.get('status') not in ('SETTLED', 'REVERTED'):
+            mainnet_pnl = None
+        else:
+            p_fill = _finite_number(gate.get('p_fill'))
+            sends = live['live_tx_succeeds'] and live_loan <= MAX_LOAN_USD and (p_fill is None or
+                    p_fill * live['net_usd'] - (1.0 - p_fill) * live['gas_usd'] > 0.0)
+            mainnet_pnl = live['net_usd'] if sends else 0.0
 
     buy_pool = src.get('buy_pool') if isinstance(src.get('buy_pool'), str) else None
     sell_pool = src.get('sell_pool') if isinstance(src.get('sell_pool'), str) else None
@@ -2352,6 +2500,7 @@ def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]
         'exact': exact,
         'value_basis': 'MAINNET_EXECUTION' if exact else 'QUOTE_ESTIMATE',
         'mainnet_pnl_usd': mainnet_pnl,
+        'live_loan_usd': live_loan,
         'execution': execution,
         **quote_values,
         'chain_id': PAPER_MAINNET_CHAIN_ID,
@@ -2375,8 +2524,14 @@ def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]
     }
 
 
-def _apply_paper_decision(result: Dict[str, object],
-                          paper: Dict[str, object]) -> Optional[Dict[str, object]]:
+def _paper_gap(edge: Dict[str, object]) -> set:
+    """What a trade uses up: the pools it swaps on, or its route if they are unknown."""
+    pools = [edge.get('buy_pool'), edge.get('sell_pool'), *(edge.get('pools') or ())]
+    return {str(p).lower() for p in pools if p} or {str(edge.get('route') or '')}
+
+
+def _apply_paper_decision(result: Dict[str, object], paper: Dict[str, object],
+                          taken: Optional[set] = None) -> Optional[Dict[str, object]]:
     """Run the risk-adjusted paper decision and book an approved trade.
 
     Reads the simulated balance from ``result['paper_account']`` and the real
@@ -2393,6 +2548,13 @@ def _apply_paper_decision(result: Dict[str, object],
     * denied -> status becomes ``INSUFFICIENT_BALANCE``, ``GATE_DENIED`` or
       ``RISK_DENIED``, ``would_execute`` False and ``mainnet_pnl_usd`` 0 (the
       live engine would not have sent it); the account is unchanged.
+
+    Two trades the risk mathematics approves are still denied: one whose gas has
+    no live price (``GAS_UNAVAILABLE`` — its net would be overstated), and one on
+    a price gap already in ``taken`` (``ALREADY_BOOKED``). A real trade closes the
+    gap it takes; the simulation leaves the pools as they are, so the same gap is
+    quoted again every cycle. ``taken`` gains the pools of each booked trade and
+    the daemon empties it once a scan finds no edge.
 
     Returns the decision dict (or None when no decision applies). Never
     raises: a decision/account fault denies rather than books a trade.
@@ -2446,7 +2608,17 @@ def _apply_paper_decision(result: Dict[str, object],
     if status != 'WOULD_EXECUTE':
         return decision_dict
 
+    gap = _paper_gap(edge) if edge is not None else {route}
+    refusal = None
     if decision is not None and decision.approved:
+        if not (_finite_number(paper.get('gas_usd')) or 0.0) > 0.0:
+            refusal = ('GAS_UNAVAILABLE', 'no live gas cost, so the net is overstated')
+        elif taken and gap & taken:
+            refusal = ('ALREADY_BOOKED', 'this price gap was already taken by an earlier paper trade')
+    if refusal is not None:
+        decision_dict.update(approved=False, code=refusal[0], reason=refusal[1],
+                             failed_checks=[refusal[0].lower()])
+    elif decision is not None and decision.approved:
         try:
             from jdl_flash import paper_account as _pa
             updated, _trade = _pa.apply_trade(
@@ -2475,6 +2647,8 @@ def _apply_paper_decision(result: Dict[str, object],
             paper['mainnet_pnl_usd'] = 0.0
             return decision_dict
         result['paper_account'] = updated.as_dict()
+        if taken is not None:
+            taken |= gap
         return decision_dict
 
     code = decision.code if decision is not None else 'GATE_UNAVAILABLE'
@@ -2537,6 +2711,9 @@ def _paper_trade_line(paper: Dict[str, object],
                     + (f", short ${short:,.6f}" if short is not None else '')
                     + f"  ({ex['reason']})")
         text = head + body + f"  live P&L={usd('mainnet_pnl_usd', 6)}"
+        live_loan = _finite_number(paper.get('live_loan_usd'))
+        if live_loan is not None:
+            text += f" (at the live loan of ${live_loan:,.2f})"
     extras: List[str] = []
     if isinstance(decision, dict):
         code = decision.get('code')
@@ -2573,6 +2750,7 @@ class FlashDaemon:
         self.gelato_exec = GelatoExecutor()
         self.rqs     = RealQuoteScanner(self.feed)
         self.mainnet_sim = None    # MainnetSimulator, built by the first dry-run trade
+        self.paper_taken: set = set()   # pools whose price gap a paper trade already used
         self.risk    = build_risk_governor()
         self.running = False
         self.cycle   = 0
@@ -2728,6 +2906,21 @@ class FlashDaemon:
             logging.warning(f'mainnet simulation: {ex}')
             return {'status': 'UNAVAILABLE', 'reason': f'{type(ex).__name__}: {ex}'}
 
+    @staticmethod
+    def _live_sized(opp: 'Opportunity') -> Optional['Opportunity']:
+        """`opp` at the amount the live engine would borrow, or None if that is
+        the amount it already has.
+
+        Dry-run searches for the best size within the paper balance. Live only
+        does so with MAXIMISE_REVENUE; otherwise a two-pool trade borrows exactly
+        REAL_LOAN_USD and a currency loop at most that."""
+        base, live = _loan_base(opp), int(REAL_LOAN_USD * 1e6)
+        if MAXIMISE_REVENUE or live <= 0 or live == base or (opp.path and base < live):
+            return None
+        return _dataclass_replace(
+            opp, loan_usd=live / 1e6, amount_base=live if opp.amount_base else 0,
+            premium_base=-(-opp.premium_base * live // base) if opp.premium_base else 0)
+
     def _after_gas(self, opp: 'Opportunity') -> float:
         from jdl_flash.fx_engine import gas_units_for
         return opp.profit_usd - self.feed.gas_usd(gas_units_for(len(opp.fees) or 2))
@@ -2760,7 +2953,7 @@ class FlashDaemon:
                 'chain_id': result_chain, 'dry_run': bool(dry_run),
                 'mode': 'ERROR', 'reason': '', 'market': None, 'quote': None,
                 'edge': None, 'gate': None, 'calldata': None, 'tx_hash': None,
-                'execution': None, 'paper_trade': None,
+                'execution': None, 'live_execution': None, 'paper_trade': None,
                 'decision': None, 'paper_account': None,
             }
 
@@ -2772,7 +2965,7 @@ class FlashDaemon:
                     result['paper_trade'] = paper
                     decision = None
                     if isinstance(paper, dict):
-                        decision = _apply_paper_decision(result, paper)
+                        decision = _apply_paper_decision(result, paper, self.paper_taken)
                     if verbose and isinstance(paper, dict) and mode in ('NO_EDGE', 'DRY'):
                         account = (result.get('paper_account')
                                    if isinstance(result.get('paper_account'), dict) else None)
@@ -2825,28 +3018,42 @@ class FlashDaemon:
                     # pair from SIZE_PROBE_USD up to MAX_LOAN_USD; otherwise a fixed
                     # REAL_LOAN_USD. Dry-run always uses profit-seeking sizing capped
                     # by the simulated paper balance so the paper account is the
-                    # capital base and the scanner picks the most profitable real
-                    # loan size it can fill (not a fixed notional that may miss an edge).
+                    # capital base and the scanner picks a profitable real loan size
+                    # it can fill (not a fixed notional that may miss an edge). The
+                    # paper size is varied per simulation so trade values change each
+                    # cycle while the chosen loan amount remains profitable.
                     if dry_run:
                         balance = float(paper_balance) if paper_balance is not None else 0.0
-                        opp = self.rqs.scan_sized(min(MAX_LOAN_USD, balance))
+                        scan_cap = min(MAX_LOAN_USD, balance)
+                        paper_scan = getattr(self.rqs, 'scan_sized_paper', None)
+                        if callable(paper_scan):
+                            opp = paper_scan(scan_cap)
+                        else:
+                            opp = self.rqs.scan_sized(scan_cap)
                     else:
                         opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
                                else self.rqs.scan(REAL_LOAN_USD))
                     last_quote = getattr(self.rqs, 'last_quote', None)
                     result['quote'] = dict(last_quote) if isinstance(last_quote, dict) else last_quote
+                    fx_ok = True
                     if self.fx is not None:
                         try:
                             fx_opp = (self._fx_opportunity(max_notional_usd=paper_balance)
                                       if dry_run else self._fx_opportunity())
                         except Exception as ex:            # the currency scan never breaks the cycle
                             logging.warning(f'fx: {ex}')
-                            fx_opp = None
+                            fx_opp, fx_ok = None, False
                         if fx_opp is not None and (opp is None or self._after_gas(fx_opp) > self._after_gas(opp)):
                             opp = fx_opp
                         r = self.fx.report
+                        fx_ok = fx_ok and not r.note
                         if verbose and (self.cycle == 1 or self.cycle % 20 == 0 or r.verified or r.note):
                             print(f"  {C.DIM}[{ts}]       {self.fx.summary()}{C.RESET}")
+                    # Nothing clears any more: the gaps paper trades took have closed.
+                    # A scan that failed or got no quote says nothing about them.
+                    if (dry_run and opp is None and fx_ok and isinstance(result['quote'], dict)
+                            and not result['quote'].get('clears_min_profit')):
+                        self.paper_taken.clear()
                     if self.cadence is not None:
                         was_hot = self.cadence.hot()
                         if self._dislocation_event(opp, self.fx.report if self.fx is not None else None):
@@ -2921,6 +3128,19 @@ class FlashDaemon:
                       f"  loan={C.BCYAN}${opp.loan_usd:,.0f}{C.RESET}"
                       f"  route={opp.route_label}"
                       f"  src={C.DIM}{opp.source}{C.RESET}")
+                if dry_run:
+                    # Run the trade now: its simulated receipt has the exact gas even
+                    # when the feed has no price, so nothing is valued at $0 gas.
+                    result['execution'] = execution = self._execute_on_mainnet_state(opp)
+                    exact = execution is not None and execution.get('status') in ('SETTLED', 'REVERTED')
+                    live_opp = self._live_sized(opp) if exact else None
+                    if live_opp is not None:
+                        result['live_execution'] = {
+                            'loan_usd': live_opp.loan_usd,
+                            **(self._execute_on_mainnet_state(live_opp) or {'status': 'UNAVAILABLE'})}
+                    if gas_usd <= 0:
+                        gas_usd = execution['gas_usd'] if exact else self.feed.gas_usd()
+                        result['market']['gas_usd'] = gas_usd
                 result['edge'] = _opportunity_result(opp, gas_usd)
                 route = execution_route()
             except Exception as e:
@@ -3065,7 +3285,6 @@ class FlashDaemon:
                     calldata_hex = build_initiate_calldata(opp) if WEB3_OK else None
                     cal = _calldata_result(calldata_hex)
                     result['calldata'] = cal
-                    result['execution'] = self._execute_on_mainnet_state(opp)
                     mode = 'DRY'
                     gate_ok = gate is not None and gate.allowed
                     if verbose:
