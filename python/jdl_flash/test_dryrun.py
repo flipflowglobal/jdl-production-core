@@ -472,13 +472,13 @@ def test_no_edge_real_scanner_loop_and_flags():
             quote = first["quote"]
             check(isinstance(quote, dict), "the real best quote is included in the result")
             if isinstance(quote, dict):
-                check(quote["route"] in ("uniswap-500 -> uniswap-3000",
+                check(quote["route"] in ("uniswap-3000 -> uniswap-500",
                                          "uniswap-3000 -> uniswap-500"),
                       "quote route is the structured pool pair", quote["route"])
-                check(abs(quote["loan_usd"] - 1000.0) < 1e-9
-                      and abs(quote["profit_usd"] - (-0.5)) < 1e-9
+                check(abs(quote["loan_usd"] - 100.0) < 1e-9
+                      and abs(quote["profit_usd"] - (-0.05)) < 1e-9
                       and abs(quote["gas_usd"] - 0.03) < 1e-12
-                      and abs(quote["net_usd"] - (-0.53)) < 1e-9,
+                      and abs(quote["net_usd"] - (-0.08)) < 1e-9,
                       "quote carries real loan, profit, gas and net", str(quote))
                 check(quote["clears_min_profit"] is False
                       and quote["dry_run"] is True and quote["live_exec"] is False
@@ -506,8 +506,8 @@ def test_no_edge_real_scanner_loop_and_flags():
                              "FROM quote_observations ORDER BY id")
             check(len(rows) == 2, "both real quotes were persisted to the learning ledger",
                   str(len(rows)))
-            check(all(abs(r[1] - 1000.0) < 1e-9 and abs(r[2] - (-0.5)) < 1e-9
-                      and abs(r[3] - 0.03) < 1e-12 and abs(r[4] - (-0.53)) < 1e-9
+            check(all(abs(r[1] - 100.0) < 1e-9 and abs(r[2] - (-0.05)) < 1e-9
+                      and abs(r[3] - 0.03) < 1e-12 and abs(r[4] - (-0.08)) < 1e-9
                       for r in rows),
                   "observations store the real loan/profit/gas/net", str(rows))
             check(all(r[5] == 0 and r[6] == 1 and r[7] == 0 and r[8] == "POOL_QUOTERS"
@@ -532,10 +532,10 @@ def test_no_edge_real_scanner_loop_and_flags():
                   "footer summarises the actual modes/errors/broadcasts", text[-220:])
             check("POTENTIAL P&L" in text and "NOT realized" in text,
                   "footer labels the P&L as a projection, not realized", text[-700:])
-            check("sum profit: $-1.0000" in text and "sum gas: $0.0600" in text
-                  and "sum net: $-1.0600" in text,
+            check("sum profit: $-0.1000" in text and "sum gas: $0.0600" in text
+                  and "sum net: $-0.1600" in text,
                   "footer sums the real per-cycle profit/gas/net", text[-700:])
-            check("best quote net: $-0.5300" in text and "TRAINING:" in text,
+            check("best quote net: $-0.0800" in text and "TRAINING:" in text,
                   "footer reports the best quote and the training contribution", text[-700:])
             check("TRAINING SNAPSHOT (read-only):" in text and "quotes=2" in text,
                   "train_report prints the read-only learning snapshot", text[-900:])
@@ -546,10 +546,10 @@ def test_no_edge_real_scanner_loop_and_flags():
             paper = results[0]["paper_trade"]
             check(isinstance(paper, dict) and paper["status"] == "BELOW_FLOOR"
                   and paper["would_execute"] is False
-                  and abs(paper["aave_premium_usd"] - 0.5) < 1e-12
-                  and abs(paper["usdc_out_usd"] - 1000.0) < 1e-12
-                  and abs(paper["profit_usd"] - (-0.5)) < 1e-12
-                  and abs(paper["net_usd"] - (-0.53)) < 1e-12
+                  and abs(paper["aave_premium_usd"] - 0.05) < 1e-12
+                  and abs(paper["usdc_out_usd"] - 100.0) < 1e-12
+                  and abs(paper["profit_usd"] - (-0.05)) < 1e-12
+                  and abs(paper["net_usd"] - (-0.08)) < 1e-12
                   and paper["simulated"] is True and paper["paper"] is True
                   and paper["broadcast"] is False and paper["realized"] is False
                   and paper["requires_contract"] is False
@@ -606,8 +606,8 @@ def test_dry_mode_calldata_gate_no_broadcast():
                   "DRY reason states no broadcast and the gate verdict", res["reason"])
 
             edge = res["edge"]
-            check(isinstance(edge, dict) and abs(edge["loan_usd"] - 1000.0) < 1e-9
-                  and abs(edge["profit_usd"] - 4.5) < 1e-9
+            check(isinstance(edge, dict) and abs(edge["loan_usd"] - 100.0) < 1e-9
+                  and abs(edge["profit_usd"] - 4.95) < 1e-9
                   and edge["source"] == "POOL_QUOTERS" and "->" in edge["route"],
                   "result includes the structured real opportunity", str(edge))
             quote = res["quote"]
@@ -642,8 +642,8 @@ def test_dry_mode_calldata_gate_no_broadcast():
                 row = dec[0]
                 check(row[0] == edge["route"] and row[1] == "dry" and row[2] == 42161,
                       "decision stores route, mode=dry and chain id", str(row[:3]))
-                check(abs(row[3] - 1000.0) < 1e-9 and abs(row[4] - 4.5) < 1e-9
-                      and abs(row[5] - 0.03) < 1e-12 and abs(row[6] - 4.47) < 1e-9
+                check(abs(row[3] - 100.0) < 1e-9 and abs(row[4] - 4.95) < 1e-9
+                      and abs(row[5] - 0.03) < 1e-12 and abs(row[6] - 4.92) < 1e-9
                       and row[9] == 1,
                       "decision stores loan/profit/gas/net_if_filled and allowed=1",
                       str(row[3:7] + (row[9],)))
@@ -670,25 +670,25 @@ def test_dry_mode_calldata_gate_no_broadcast():
                   and "route: GELATO" in text,
                   "footer summarises DRY×1 and zero broadcasts on the GELATO route",
                   text[-220:])
-            check("clears MIN_PROFIT: 1" in text and "sum profit: $+4.5000" in text
+            check("clears MIN_PROFIT: 1" in text and "sum profit: $+4.9500" in text
                   and "gate: allowed 1 / denied 0" in text,
                   "footer projects the clearing quote's profit and gate verdict",
                   text[-500:])
             paper = res["paper_trade"]
             check(isinstance(paper, dict) and paper["status"] == "WOULD_EXECUTE"
                   and paper["would_execute"] is True
-                  and abs(paper["aave_premium_usd"] - 0.5) < 1e-12
-                  and abs(paper["usdc_out_usd"] - 1005.0) < 1e-12
-                  and abs(paper["profit_usd"] - 4.5) < 1e-12
+                  and abs(paper["aave_premium_usd"] - 0.05) < 1e-12
+                  and abs(paper["usdc_out_usd"] - 105.0) < 1e-12
+                  and abs(paper["profit_usd"] - 4.95) < 1e-12
                   and abs(paper["gas_usd"] - 0.03) < 1e-12
-                  and abs(paper["net_usd"] - 4.47) < 1e-12
+                  and abs(paper["net_usd"] - 4.92) < 1e-12
                   and paper["route"] == edge["route"]
                   and paper["simulated"] is True and paper["broadcast"] is False
                   and paper["realized"] is False and paper["requires_contract"] is False,
                   "clearing DRY edge carries WOULD_EXECUTE simulated mainnet outcome",
                   str(paper))
             check("would execute: 1" in text
-                  and "simulated paper net if executed: $+4.4700" in text
+                  and "simulated paper net if executed: $+4.9200" in text
                   and "no contract/receiver required" in text,
                   "footer reports the simulated mainnet paper net if executed",
                   text[-800:])
@@ -745,7 +745,7 @@ def test_dry_without_web3_and_gate_denied():
             dec = _rows(db2, "SELECT mode, allowed, expected_value_usd, net_if_filled "
                              "FROM learning_decisions")
             check(len(dec) == 1 and dec[0][0] == "dry" and dec[0][1] == 0
-                  and dec[0][2] < 0 and abs(dec[0][3] - (-5.5)) < 1e-9,
+                  and dec[0][2] < 0 and abs(dec[0][3] - (-5.05)) < 1e-9,
                   "denied mode=dry decision persists negative EV/net_if_filled", str(dec))
             check("gate=DENIED" in cycle_out.getvalue(),
                   "human output reports gate=DENIED", cycle_out.getvalue()[-200:])
@@ -754,10 +754,10 @@ def test_dry_without_web3_and_gate_denied():
             paper = res["paper_trade"]
             check(isinstance(paper, dict) and paper["status"] == "GATE_DENIED"
                   and paper["would_execute"] is False
-                  and abs(paper["aave_premium_usd"] - 0.5) < 1e-12
-                  and abs(paper["usdc_out_usd"] - 1005.0) < 1e-12
-                  and abs(paper["profit_usd"] - 4.5) < 1e-12
-                  and abs(paper["net_usd"] - (-5.5)) < 1e-12
+                  and abs(paper["aave_premium_usd"] - 0.05) < 1e-12
+                  and abs(paper["usdc_out_usd"] - 105.0) < 1e-12
+                  and abs(paper["profit_usd"] - 4.95) < 1e-12
+                  and abs(paper["net_usd"] - (-5.05)) < 1e-12
                   and paper["simulated"] is True and paper["broadcast"] is False
                   and paper["realized"] is False and paper["requires_contract"] is False,
                   "denied edge carries GATE_DENIED simulated mainnet paper outcome",
@@ -1249,9 +1249,9 @@ def test_ndjson_output_is_clean_and_strict():
                             and paper.get("status") == "WOULD_EXECUTE"
                             and paper.get("would_execute") is True
                             and paper.get("chain_id") == 42161
-                            and abs(paper.get("aave_premium_usd", -1) - 0.5) < 1e-12
-                            and abs(paper.get("usdc_out_usd", -1) - 1005.0) < 1e-12
-                            and abs(paper.get("net_usd", -1) - 4.47) < 1e-12
+                            and abs(paper.get("aave_premium_usd", -1) - 0.05) < 1e-12
+                            and abs(paper.get("usdc_out_usd", -1) - 105.0) < 1e-12
+                            and abs(paper.get("net_usd", -1) - 4.92) < 1e-12
                             and paper.get("simulated") is True
                             and paper.get("paper") is True
                             and paper.get("broadcast") is False
@@ -1775,7 +1775,7 @@ def test_paper_trade_and_market_helpers():
     below = engine._paper_trade_result({
         "mode": "NO_EDGE",
         "quote": {"route": "a -> b", "loan_usd": 1000.0, "usdc_out_usd": 1000.0,
-                  "profit_usd": -0.5, "gas_usd": 0.03, "net_usd": -0.53,
+                  "profit_usd": -0.5, "gas_usd": 0.03, "net_usd": -0.08,
                   "clears_min_profit": False},
     })
     check(isinstance(below, dict) and below["status"] == "BELOW_FLOOR"
@@ -1784,7 +1784,7 @@ def test_paper_trade_and_market_helpers():
           and abs(below["aave_premium_usd"] - 0.5) < 1e-12
           and abs(below["usdc_out_usd"] - 1000.0) < 1e-12
           and abs(below["profit_usd"] - (-0.5)) < 1e-12
-          and abs(below["net_usd"] - (-0.53)) < 1e-12
+          and abs(below["net_usd"] - (-0.08)) < 1e-12
           and below["simulated"] is True and below["paper"] is True
           and below["broadcast"] is False and below["realized"] is False
           and below["requires_contract"] is False,
@@ -1817,7 +1817,7 @@ def test_paper_trade_and_market_helpers():
         "mode": "DRY",
         "edge": {"route": "edge-route", "loan_usd": 1000.0, "profit_usd": 4.5,
                  "gas_usd": 0.03, "net_usd": 4.47,
-                 "aave_premium_usd": 0.5, "usdc_out_usd": 1005.0},
+                 "aave_premium_usd": 0.5, "usdc_out_usd": 105.0},
         "quote": {"route": "quote-route", "loan_usd": 1.0},
     }
     allowed = engine._paper_trade_result(dict(edge_base, gate={"allowed": True}))
@@ -1883,23 +1883,23 @@ def test_paper_account_decision_across_runs():
             acct = res["paper_account"]
             check(isinstance(acct, dict) and acct["chain_id"] == 42161
                   and acct["starting_balance_usd"] == 100000.0
-                  and abs(acct["balance_usd"] - 100004.47) < 1e-9
-                  and abs(acct["simulated_pnl_usd"] - 4.47) < 1e-9
+                  and abs(acct["balance_usd"] - 100004.92) < 1e-9
+                  and abs(acct["simulated_pnl_usd"] - 4.92) < 1e-9
                   and acct["trades"] == 1 and acct["wins"] == 1 and acct["losses"] == 0
                   and acct["simulated"] is True and acct["paper"] is True
                   and acct["realized"] is False and acct["broadcast"] is False,
-                  "first approved DRY trade books +4.47 onto the 100,000 paper account",
+                  "first approved DRY trade books +4.92 onto the 100,000 paper account",
                   str(acct))
             decision = res["decision"]
             expected_p = conservative_p_fill(0, 0)
-            expected_ev = expected_p * 4.47 - (1.0 - expected_p) * 0.03
+            expected_ev = expected_p * 4.92 - (1.0 - expected_p) * 0.03
             check(isinstance(decision, dict) and decision["approved"] is True
                   and decision["code"] == "APPROVED"
                   and decision["route"] == res["paper_trade"]["route"]
                   and abs(decision["p_fill_lower"] - expected_p) < 1e-12
                   and abs(decision["expected_value_usd"] - expected_ev) < 1e-12
-                  and abs(decision["breakeven_p_fill"] - 0.03 / 4.5) < 1e-12
-                  and abs(decision["p_edge_positive"] - (1.0 - 0.03 / 4.5)) < 1e-9
+                  and abs(decision["breakeven_p_fill"] - 0.03 / 4.95) < 1e-12
+                  and abs(decision["p_edge_positive"] - (1.0 - 0.03 / 4.95)) < 1e-9
                   and decision["tail_basis"] == "worst_case_gas"
                   and abs(decision["tail_cvar_usd"] - 0.03) < 1e-12
                   and decision["tail_observations"] == 1
@@ -1923,13 +1923,13 @@ def test_paper_account_decision_across_runs():
             if trades:
                 row = trades[0]
                 check(row[0] == res["paper_trade"]["route"]
-                      and abs(row[1] - 1000.0) < 1e-9
-                      and abs(row[2] - 4.5) < 1e-9
+                      and abs(row[1] - 100.0) < 1e-9
+                      and abs(row[2] - 4.95) < 1e-9
                       and abs(row[3] - 0.03) < 1e-12
-                      and abs(row[4] - 4.47) < 1e-9
+                      and abs(row[4] - 4.92) < 1e-9
                       and row[5] == "QUOTE_ESTIMATE"
                       and abs(row[6] - 100000.0) < 1e-9
-                      and abs(row[7] - 100004.47) < 1e-9
+                      and abs(row[7] - 100004.92) < 1e-9
                       and row[8] == "APPROVED"
                       and row[10] == 1 and row[11] == 0 and row[12] == 0,
                       "ledger row records the trade, balances and honesty flags",
@@ -1957,17 +1957,17 @@ def test_paper_account_decision_across_runs():
                   header_footer[:600])
             check("PAPER TRADE (simulated from live Arbitrum One mainnet quotes — NOT realized)"
                   in header_footer
-                  and "simulated paper net if executed: $+4.4700" in header_footer
+                  and "simulated paper net if executed: $+4.9200" in header_footer
                   and "paper risk decisions: approved 1 / denied 0" in header_footer
                   and "decision codes: APPROVED×1" in header_footer
                   and "SIMULATED PAPER ACCOUNT" in header_footer
-                  and "balance: $100,004.47   started: $100,000.00   "
-                      "simulated P&L: $+4.4700 (+0.0045%)" in header_footer
+                  and "balance: $100,004.92   started: $100,000.00   "
+                      "simulated P&L: $+4.9200 (+0.0049%)" in header_footer
                   and "booked paper trades: 1   wins: 1   losses: 0" in header_footer,
                   "human footer reports paper trade, risk decision and account balance",
                   header_footer[-1200:])
             check("paper decision=APPROVED" in cycle_out.getvalue()
-                  and "simulated balance=$100,004.47" in cycle_out.getvalue()
+                  and "simulated balance=$100,004.92" in cycle_out.getvalue()
                   and "not broadcast, not realized" in cycle_out.getvalue(),
                   "verbose cycle line shows decision code and simulated balance",
                   cycle_out.getvalue()[-400:])
@@ -1980,19 +1980,19 @@ def test_paper_account_decision_across_runs():
                     cycles=1, daemon=d2, stream=stream2))
             res2 = results2[0]
             acct2 = res2["paper_account"]
-            check(abs(acct2["balance_usd"] - 100008.94) < 1e-9
+            check(abs(acct2["balance_usd"] - 100009.84) < 1e-9
                   and acct2["trades"] == 2 and acct2["wins"] == 2
-                  and abs(acct2["simulated_pnl_usd"] - 8.94) < 1e-9,
-                  "second run books onto the persisted balance (100,008.94, 2 trades)",
+                  and abs(acct2["simulated_pnl_usd"] - 9.84) < 1e-9,
+                  "second run books onto the persisted balance (100,009.84, 2 trades)",
                   str(acct2))
             rows2 = _rows(db, "SELECT balance_before_usd, balance_after_usd "
                               "FROM paper_trades ORDER BY id")
             check(len(rows2) == 2
                   and abs(rows2[0][0] - 100000.0) < 1e-9
-                  and abs(rows2[1][0] - 100004.47) < 1e-9
-                  and abs(rows2[1][1] - 100008.94) < 1e-9,
+                  and abs(rows2[1][0] - 100004.92) < 1e-9
+                  and abs(rows2[1][1] - 100009.84) < 1e-9,
                   "trade ledger chains balance before/after across runs", str(rows2))
-            check("balance: $100,008.94" in stream2.getvalue()
+            check("balance: $100,009.84" in stream2.getvalue()
                   and "booked paper trades: 2   wins: 2   losses: 0"
                   in stream2.getvalue(),
                   "second run footer shows the persisted account", stream2.getvalue()[-400:])
@@ -2009,7 +2009,7 @@ def test_paper_account_decision_across_runs():
             check(parsed["mode"] == "DRY"
                   and parsed["decision"]["approved"] is True
                   and parsed["decision"]["code"] == "APPROVED"
-                  and abs(parsed["paper_account"]["balance_usd"] - 100013.41) < 1e-9
+                  and abs(parsed["paper_account"]["balance_usd"] - 100014.76) < 1e-9
                   and parsed["paper_account"]["trades"] == 3
                   and parsed["paper_account"]["simulated"] is True
                   and parsed["paper_account"]["realized"] is False
@@ -2064,7 +2064,7 @@ def test_paper_risk_denial_and_balance_guards():
                   "decision reports historical-simulation CVaR tail denial",
                   str(decision))
             acct = res["paper_account"]
-            check(abs(acct["balance_usd"] - 100004.47) < 1e-9
+            check(abs(acct["balance_usd"] - 100004.92) < 1e-9
                   and acct["trades"] == 1 and acct["wins"] == 1,
                   "denied trade does not change the paper account", str(acct))
             check(_rows(db, "SELECT COUNT(*) FROM paper_trades")[0][0] == 1,
@@ -2150,8 +2150,8 @@ def test_paper_risk_denial_and_balance_guards():
             with contextlib.redirect_stdout(io.StringIO()):
                 asyncio.run(dryrun.run_cycles(
                     cycles=1, daemon=dc, stream=io.StringIO()))
-        check(seen == [("scan", 500.0)],
-              "REAL_LOAN_USD scan is capped at the $500 simulated balance", str(seen))
+        check(seen == [("scan_sized", 500.0)],
+              "dry-run scan is profit-seeking and capped at the $500 simulated balance", str(seen))
 
     db_cap2 = _fresh_db("paper_balance_cap_max")
     with _engine_config(DB_PATH=db_cap2, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,

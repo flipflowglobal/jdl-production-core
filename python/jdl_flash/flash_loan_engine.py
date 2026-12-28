@@ -2341,6 +2341,11 @@ def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]
     else:
         mainnet_pnl = net if exact else None
 
+    buy_pool = src.get('buy_pool') if isinstance(src.get('buy_pool'), str) else None
+    sell_pool = src.get('sell_pool') if isinstance(src.get('sell_pool'), str) else None
+    asset = src.get('asset') if isinstance(src.get('asset'), str) else None
+    token_inter = src.get('token_inter') if isinstance(src.get('token_inter'), str) else None
+    source = src.get('source') if isinstance(src.get('source'), str) else None
     return {
         'status': status,
         'would_execute': status == 'WOULD_EXECUTE',
@@ -2357,6 +2362,11 @@ def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]
         'gas_usd': gas,
         'net_usd': net,
         'usdc_out_usd': usdc_out,
+        'buy_pool': buy_pool,
+        'sell_pool': sell_pool,
+        'asset': asset,
+        'token_inter': token_inter,
+        'source': source,
         'simulated': True,
         'paper': True,
         'broadcast': False,
@@ -2503,8 +2513,12 @@ def _paper_trade_line(paper: Dict[str, object],
     def usd(key, digits=4):
         value = _finite_number(paper.get(key))
         return 'n/a' if value is None else f"{'-' if value < 0 else '+'}${abs(value):,.{digits}f}"
+    def raw(v, digits=6):
+        n = _finite_number(v)
+        return 'n/a' if n is None else f"{n:,.{digits}f}"
     head = (f"PAPER TRADE — Arbitrum One mainnet (42161), simulated: status={paper['status']}  "
-            f"route={paper.get('route') or '-'}  loan=${paper.get('loan_usd') or 0:,.2f}  ")
+            f"route={paper.get('route') or '-'}  loan=${paper.get('loan_usd') or 0:,.2f}  "
+            f"premium={usd('aave_premium_usd', 6)}  usdc_out={raw(paper.get('usdc_out_usd'), 6)}  ")
     ex = paper.get('execution') if isinstance(paper.get('execution'), dict) else {}
     if not paper.get('exact'):
         why = ex.get('reason') or 'no live mainnet connection'
@@ -2636,10 +2650,14 @@ class FlashDaemon:
         the QuoterV2 profit at that size, after the gas a loop of that many hops
         costs, is at least MIN_PROFIT_USD."""
         from jdl_flash.fx_engine import gas_units_for
-        cap_usd = MAX_LOAN_USD if MAXIMISE_REVENUE else REAL_LOAN_USD
         if max_notional_usd is not None:
+            # Dry-run paper mode: profit-seek up to the simulated balance (hard
+            # ceiling MAX_LOAN_USD still applies). The paper balance is the
+            # capital base; fixed REAL_LOAN_USD would hide profitable sizes.
             limit = _finite_number(max_notional_usd)
-            cap_usd = min(cap_usd, max(0.0, limit if limit is not None else 0.0))
+            cap_usd = min(MAX_LOAN_USD, max(0.0, limit if limit is not None else 0.0))
+        else:
+            cap_usd = MAX_LOAN_USD if MAXIMISE_REVENUE else REAL_LOAN_USD
         if cap_usd * 1e6 < 1.0:
             return None
         report = self.fx.scan(
@@ -2805,14 +2823,13 @@ class FlashDaemon:
                             print(f"  {C.CYAN}Scanning {line}{C.RESET}")
                     # Real on-chain quotes only. MAXIMISE_REVENUE sizes every fee
                     # pair from SIZE_PROBE_USD up to MAX_LOAN_USD; otherwise a fixed
-                    # REAL_LOAN_USD. Dry-run caps the notional at the simulated paper
-                    # balance, so the paper account is the capital base of every trade.
+                    # REAL_LOAN_USD. Dry-run always uses profit-seeking sizing capped
+                    # by the simulated paper balance so the paper account is the
+                    # capital base and the scanner picks the most profitable real
+                    # loan size it can fill (not a fixed notional that may miss an edge).
                     if dry_run:
                         balance = float(paper_balance) if paper_balance is not None else 0.0
-                        if MAXIMISE_REVENUE:
-                            opp = self.rqs.scan_sized(min(MAX_LOAN_USD, balance))
-                        else:
-                            opp = self.rqs.scan(min(REAL_LOAN_USD, balance))
+                        opp = self.rqs.scan_sized(min(MAX_LOAN_USD, balance))
                     else:
                         opp = (self.rqs.scan_sized(MAX_LOAN_USD) if MAXIMISE_REVENUE
                                else self.rqs.scan(REAL_LOAN_USD))

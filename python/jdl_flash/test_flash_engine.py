@@ -712,8 +712,8 @@ async def test_paper_engine_cycle_books_decision_and_account():
         check('dry-run cycle finds the edge and reports DRY',
               result['mode'] == 'DRY' and isinstance(result['edge'], dict)
               and result['tx_hash'] is None, str(result)[:300])
-        check('scan notional uses REAL_LOAN_USD within the paper balance',
-              scans == [('scan', 1000.0)], str(scans))
+        check('dry-run uses profit-seeking sized scan capped by paper balance and MAX_LOAN_USD',
+              scans == [('scan_sized', 100000.0)], str(scans))
         check('LIVE_EXEC and scanner force_dry_run are restored',
               _engine.LIVE_EXEC is True and rqs.force_dry_run is False
               and d.risk.events == [] and result['execution'] is None,
@@ -941,9 +941,9 @@ async def test_paper_engine_account_failures_and_caps():
         dc.cadence = None
         dc.rqs = rqs_cap
         cap_res = await dc.cycle_run(verbose=False, dry_run=True)
-        check('REAL_LOAN_USD scan is capped at the $500 paper balance',
+        check('dry-run scan is profit-seeking and capped at the $500 paper balance',
               cap_res['mode'] == 'NO_EDGE'
-              and calls_cap == [('scan', 500.0)]
+              and calls_cap == [('scan_sized', 500.0)]
               and abs(cap_res['paper_account']['balance_usd'] - 500.0) < 1e-9
               and cap_res['paper_account']['trades'] == 0,
               f"calls={calls_cap} acct={cap_res['paper_account']}")

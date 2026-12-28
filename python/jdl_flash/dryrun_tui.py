@@ -360,6 +360,37 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
         else:
             live_note = reason or "no live opportunity"
 
+    # Trade / flash-loan details for display (real values only; no secrets).
+    asset = ""
+    token_inter = ""
+    source = ""
+    buy_pool = ""
+    sell_pool = ""
+    chain_id = None
+    value_basis = ""
+    fees = None
+    for mapping in (paper, edge, quote, result):
+        if not isinstance(mapping, dict):
+            continue
+        if not asset and mapping.get("asset"):
+            asset = str(mapping.get("asset") or "")
+        if not token_inter and mapping.get("token_inter"):
+            token_inter = str(mapping.get("token_inter") or "")
+        if not source and mapping.get("source"):
+            source = str(mapping.get("source") or "")
+        if not buy_pool and mapping.get("buy_pool"):
+            buy_pool = str(mapping.get("buy_pool") or "")
+        if not sell_pool and mapping.get("sell_pool"):
+            sell_pool = str(mapping.get("sell_pool") or "")
+        if chain_id is None:
+            cid = mapping.get("chain_id")
+            if isinstance(cid, int) and not isinstance(cid, bool):
+                chain_id = cid
+        if not value_basis and mapping.get("value_basis"):
+            value_basis = str(mapping.get("value_basis") or "")
+        if fees is None and isinstance(mapping.get("fees"), list):
+            fees = list(mapping.get("fees"))
+    execution = paper.get("execution") if isinstance(paper, dict) and isinstance(paper.get("execution"), dict) else None
     cycle_raw = result.get("cycle")
     cycle = cycle_raw if isinstance(cycle_raw, int) and not isinstance(cycle_raw, bool) else 0
     return {
@@ -402,6 +433,16 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "decision_cvar_usd": (_finite_opt(decision.get("tail_cvar_usd"))
                               if decision is not None else None),
         "paper_account": paper_account,
+        "asset": asset or None,
+        "token_inter": token_inter or None,
+        "source": source or None,
+        "buy_pool": buy_pool or None,
+        "sell_pool": sell_pool or None,
+        "chain_id": chain_id,
+        "value_basis": value_basis or None,
+        "fees": fees,
+        "execution": execution,
+        "tx_hash": result.get("tx_hash"),
     }
 
 
@@ -649,6 +690,71 @@ _OUTCOMES_HEADER = (
 )
 
 
+
+def _fmt_usd(value: Any, digits: int = 4, signed: bool = False) -> str:
+    n = _finite_opt(value)
+    if n is None:
+        return "n/a"
+    if signed:
+        return _signed_usd(n)
+    return f"${n:,.{digits}f}"
+
+
+def render_outcome_detail(outcome: Dict[str, Any]) -> str:
+    """Full trade / flash-loan detail line for one outcome (real values only)."""
+    if not isinstance(outcome, dict):
+        return "      detail: n/a"
+    parts = []
+    chain = outcome.get("chain_id")
+    parts.append(f"chain={chain if chain is not None else 'n/a'}")
+    parts.append(f"route={outcome.get('route') or '-'}")
+    parts.append(f"loan={_fmt_usd(outcome.get('loan_usd'), 2)}")
+    if outcome.get("aave_premium_usd") is not None:
+        parts.append(f"aave_premium={_fmt_usd(outcome.get('aave_premium_usd'), 6)}")
+    if outcome.get("usdc_out_usd") is not None:
+        parts.append(f"usdc_out={_fmt_usd(outcome.get('usdc_out_usd'), 6)}")
+    parts.append(f"profit_after_premium={_fmt_usd(outcome.get('profit_usd'), 6)}")
+    parts.append(f"gas={_fmt_usd(outcome.get('gas_usd'), 6)}")
+    parts.append(f"net={_signed_usd(_finite_opt(outcome.get('net_if_filled_usd')))}")
+    if outcome.get("asset"):
+        parts.append(f"asset={outcome.get('asset')}")
+    if outcome.get("token_inter"):
+        parts.append(f"token_inter={outcome.get('token_inter')}")
+    if outcome.get("buy_pool"):
+        parts.append(f"buy_pool={outcome.get('buy_pool')}")
+    if outcome.get("sell_pool"):
+        parts.append(f"sell_pool={outcome.get('sell_pool')}")
+    if outcome.get("fees"):
+        parts.append(f"fees={outcome.get('fees')}")
+    if outcome.get("source"):
+        parts.append(f"source={outcome.get('source')}")
+    if outcome.get("value_basis"):
+        parts.append(f"basis={outcome.get('value_basis')}")
+    if outcome.get("paper_status"):
+        parts.append(f"paper={outcome.get('paper_status')}")
+    if outcome.get("decision_code"):
+        parts.append(f"decision={outcome.get('decision_code')}")
+    if outcome.get("decision_reason"):
+        parts.append(f"decision_reason={_clip(outcome.get('decision_reason'), 120)}")
+    dec = outcome.get("decision") if isinstance(outcome.get("decision"), dict) else None
+    if dec:
+        for k, label in (("p_fill_lower", "p_fill"), ("p_edge_positive", "p_edge"), ("expected_value_usd", "ev"), ("certainty_equivalent_usd", "ce"), ("kelly_fraction", "kelly"), ("recommended_risk_usd", "risk_budget"), ("tail_cvar_usd", "cvar")):
+            if dec.get(k) is not None:
+                parts.append(f"{label}={dec.get(k)}")
+        if dec.get("tail_basis"):
+            parts.append(f"tail_basis={dec.get('tail_basis')}")
+    ex = outcome.get("execution") if isinstance(outcome.get("execution"), dict) else None
+    if ex:
+        bits = []
+        for k in ("status","block","gas_used","gas_price_gwei","reason","shortfall_usd"):
+            if ex.get(k) is not None:
+                bits.append(f"{k}={ex.get(k)}")
+        if bits:
+            parts.append("sim=" + ",".join(bits))
+    if outcome.get("tx_hash"):
+        parts.append(f"tx={outcome.get('tx_hash')}")
+    return "      " + "  ".join(parts)
+
 def render_outcome_row(outcome: Dict[str, Any], index: int, *, color: bool = False) -> str:
     """One outcome line: quote value, gate, and what live would have done."""
     if not isinstance(outcome, dict):
@@ -738,6 +844,7 @@ def render_outcomes_table(outcomes: Sequence[Dict[str, Any]], *,
         lines.append(f"  (showing the last {len(shown)} of {len(items)} cycles)")
     for offset, outcome in enumerate(shown):
         lines.append(render_outcome_row(outcome, start + offset + 1, color=color))
+        lines.append(render_outcome_detail(outcome))
     return "\n".join(lines)
 
 
@@ -1220,6 +1327,7 @@ async def run_page_async(
                 streamed.append(outcome)
                 stream.write(
                     "  " + render_outcome_row(outcome, run_start + index, color=use_color) + "\n"
+                    + render_outcome_detail(outcome) + "\n"
                 )
                 stream.flush()
                 printed += 1
@@ -1271,6 +1379,7 @@ async def run_page_async(
                         "  " + render_outcome_row(
                             outcome, run_start + offset + 1, color=use_color
                         ) + "\n"
+                        + render_outcome_detail(outcome) + "\n"
                     )
                 stream.flush()
             outcomes.extend(run_outcomes)

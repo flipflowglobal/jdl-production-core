@@ -98,8 +98,11 @@ document no longer matches the index.
 │   │   ├── integrate.py
 │   │   ├── learning_loop.py
 │   │   ├── loan_optimizer.py
+│   │   ├── mainnet_sim.py
 │   │   ├── market_analysis.py
 │   │   ├── ops.py
+│   │   ├── paper_account.py
+│   │   ├── paper_decision.py
 │   │   ├── paths.py
 │   │   ├── pattern_recognition.py
 │   │   ├── platform_detect.py
@@ -110,6 +113,8 @@ document no longer matches the index.
 │   │   ├── revenue_reconciliation.py
 │   │   ├── risk_limits.py
 │   │   ├── rpc_endpoints.py
+│   │   ├── rpc_pool.py
+│   │   ├── sent_trades.py
 │   │   ├── sepolia.py
 │   │   ├── sepolia_collect.py
 │   │   ├── swarm_daemon.py
@@ -135,13 +140,18 @@ document no longer matches the index.
 │   │   ├── test_golive.py
 │   │   ├── test_integrate.py
 │   │   ├── test_learning_loop.py
+│   │   ├── test_mainnet_sim.py
 │   │   ├── test_ops.py
+│   │   ├── test_paper_account.py
+│   │   ├── test_paper_decision.py
 │   │   ├── test_platform_detect.py
 │   │   ├── test_quant_decision.py
 │   │   ├── test_readiness.py
 │   │   ├── test_revenue_reconciliation.py
 │   │   ├── test_risk_limits.py
 │   │   ├── test_rpc_endpoints.py
+│   │   ├── test_rpc_pool.py
+│   │   ├── test_sent_trades.py
 │   │   ├── test_sepolia.py
 │   │   ├── test_sepolia_collect.py
 │   │   ├── test_swarm_daemon.py
@@ -220,7 +230,7 @@ document no longer matches the index.
 └── TERMUX.md
 ```
 
-21 directories, 188 files
+21 directories, 198 files
 
 ## File List
 
@@ -313,8 +323,11 @@ python/jdl_flash/golive.py
 python/jdl_flash/integrate.py
 python/jdl_flash/learning_loop.py
 python/jdl_flash/loan_optimizer.py
+python/jdl_flash/mainnet_sim.py
 python/jdl_flash/market_analysis.py
 python/jdl_flash/ops.py
+python/jdl_flash/paper_account.py
+python/jdl_flash/paper_decision.py
 python/jdl_flash/paths.py
 python/jdl_flash/pattern_recognition.py
 python/jdl_flash/platform_detect.py
@@ -325,6 +338,8 @@ python/jdl_flash/realness_guard.py
 python/jdl_flash/revenue_reconciliation.py
 python/jdl_flash/risk_limits.py
 python/jdl_flash/rpc_endpoints.py
+python/jdl_flash/rpc_pool.py
+python/jdl_flash/sent_trades.py
 python/jdl_flash/sepolia.py
 python/jdl_flash/sepolia_collect.py
 python/jdl_flash/swarm_daemon.py
@@ -350,13 +365,18 @@ python/jdl_flash/test_gelato_relay.py
 python/jdl_flash/test_golive.py
 python/jdl_flash/test_integrate.py
 python/jdl_flash/test_learning_loop.py
+python/jdl_flash/test_mainnet_sim.py
 python/jdl_flash/test_ops.py
+python/jdl_flash/test_paper_account.py
+python/jdl_flash/test_paper_decision.py
 python/jdl_flash/test_platform_detect.py
 python/jdl_flash/test_quant_decision.py
 python/jdl_flash/test_readiness.py
 python/jdl_flash/test_revenue_reconciliation.py
 python/jdl_flash/test_risk_limits.py
 python/jdl_flash/test_rpc_endpoints.py
+python/jdl_flash/test_rpc_pool.py
+python/jdl_flash/test_sent_trades.py
 python/jdl_flash/test_sepolia.py
 python/jdl_flash/test_sepolia_collect.py
 python/jdl_flash/test_swarm_daemon.py

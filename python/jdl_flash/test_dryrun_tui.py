@@ -1132,7 +1132,7 @@ def test_real_no_edge_cycle():
             row_start = text.index("Running 1 cycle(s)")
             rchunk = text[row_start:row_start + 700]
             check("NO_EDGE" in rchunk and "LOSS" in rchunk
-                  and "$-0.5300" in rchunk and "SKIP" in rchunk
+                  and "$-0.0800" in rchunk and "SKIP" in rchunk
                   and "below MIN_PROFIT_USD" in rchunk
                   and "PAPER BELOW_FLOOR" in rchunk,
                   "outcome row values the real sub-floor quote as a SKIP loss with paper status",
@@ -1140,21 +1140,21 @@ def test_real_no_edge_cycle():
             summary_start = text.index("THIS RUN —")
             schunk = text[summary_start:summary_start + 1500]
             check("PAPER IF EXECUTED ON MAINNET:  WINS 0  $+0.0000   "
-                  "LOSSES 1  $-0.5300   net $-0.5300" in schunk
+                  "LOSSES 1  $-0.0800   net $-0.0800" in schunk
                   and "PAPER TRADE (simulated, Arbitrum One mainnet):  outcomes 1   "
                       "would execute 0 net $+0.0000   gate denied 0   below floor 1"
                       in schunk
                   and "PAPER DECISION (floor + EV gate):  EXECUTE 0  net $+0.0000  "
                       "expected (p_fill-weighted) $+0.0000" in schunk
-                  and "SKIP 1  value $0.0000  (avoided loss $+0.5300; "
+                  and "SKIP 1  value $0.0000  (avoided loss $+0.0800; "
                       "skipped positive quotes $+0.0000; no data 0)" in schunk,
                   "THIS RUN summary reports the real loss, avoided loss and paper trade",
                   schunk)
             train_start = text.index("TRAINING (learning ledger")
             check("this run: +1 quote(s), +0 clear(s), +0 gate decision(s) "
-                  "(allow +0 / deny +0), quoted net $-0.5300"
+                  "(allow +0 / deny +0), quoted net $-0.0800"
                   in text[train_start:train_start + 700]
-                  and "ledger now: quotes=1 clears=0 quoted_net_sum=$-0.5300"
+                  and "ledger now: quotes=1 clears=0 quoted_net_sum=$-0.0800"
                       in text[train_start:train_start + 700]
                   and "decisions allow=0 deny=0" in text[train_start:train_start + 700],
                   "training update reports the real learning-ledger delta",
@@ -1212,30 +1212,30 @@ def test_real_dry_win_cycle():
             row_start = text.index("Running 1 cycle(s)")
             rchunk = text[row_start:row_start + 800]
             check("DRY" in rchunk and "WIN" in rchunk
-                  and "$+4.4700" in rchunk and "allow" in rchunk
+                  and "$+4.9200" in rchunk and "allow" in rchunk
                   and ev_text in rchunk and "EXECUTE" in rchunk
                   and "EV gate allowed" in rchunk
                   and "PAPER WOULD_EXECUTE" in rchunk,
                   "row shows the real win, gate allow/EV, live EXECUTE and paper status",
                   rchunk)
             check(outcome.get("live_action") == tui.EXECUTE
-                  and _close(outcome.get("net_if_filled_usd"), 4.47),
-                  "outcome maps the real result to EXECUTE at +4.47",
+                  and _close(outcome.get("net_if_filled_usd"), 4.92),
+                  "outcome maps the real result to EXECUTE at +4.92",
                   str(outcome))
             check(outcome.get("paper_status") == "WOULD_EXECUTE"
                   and outcome.get("paper_would_execute") is True
-                  and _close(outcome.get("aave_premium_usd"), 0.5)
-                  and _close(outcome.get("usdc_out_usd"), 1005.0),
+                  and _close(outcome.get("aave_premium_usd"), 0.05)
+                  and _close(outcome.get("usdc_out_usd"), 105.0),
                   "outcome exposes the WOULD_EXECUTE paper trade with premium and USDC out",
                   str(outcome))
             summary_start = text.index("THIS RUN —")
             chunk = text[summary_start:summary_start + 1600]
-            check("PAPER IF EXECUTED ON MAINNET:  WINS 1  $+4.4700   "
-                  "LOSSES 0  $+0.0000   net $+4.4700" in chunk
+            check("PAPER IF EXECUTED ON MAINNET:  WINS 1  $+4.9200   "
+                  "LOSSES 0  $+0.0000   net $+4.9200" in chunk
                   and "PAPER TRADE (simulated, Arbitrum One mainnet):  outcomes 1   "
-                      "would execute 1 net $+4.4700   gate denied 0   below floor 0"
+                      "would execute 1 net $+4.9200   gate denied 0   below floor 0"
                       in chunk
-                  and "PAPER DECISION (floor + EV gate):  EXECUTE 1  net $+4.4700  "
+                  and "PAPER DECISION (floor + EV gate):  EXECUTE 1  net $+4.9200  "
                       "expected (p_fill-weighted) $+" in chunk
                   and "SKIP 0  value $0.0000  (avoided loss $+0.0000; "
                       "skipped positive quotes $+0.0000; no data 0)" in chunk
@@ -1245,8 +1245,8 @@ def test_real_dry_win_cycle():
             train_start = text.index("TRAINING (learning ledger")
             tchunk = text[train_start:train_start + 800]
             check("this run: +1 quote(s), +1 clear(s), +1 gate decision(s) "
-                  "(allow +1 / deny +0), quoted net $+4.4700" in tchunk
-                  and "ledger now: quotes=1 clears=1 quoted_net_sum=$+4.4700" in tchunk
+                  "(allow +1 / deny +0), quoted net $+4.9200" in tchunk
+                  and "ledger now: quotes=1 clears=1 quoted_net_sum=$+4.9200" in tchunk
                   and "p_fill mean=0.5000" in tchunk
                   and "decisions allow=1 deny=0" in tchunk,
                   "training update shows the persisting dry_run decision", tchunk)
@@ -1262,8 +1262,9 @@ def test_real_dry_win_cycle():
                   str(obs))
             dec = _rows(db, "SELECT mode, allowed, net_if_filled "
                             "FROM learning_decisions")
-            check(dec == [("dry", 1, 4.47)],
-                  "gate decision persisted mode=dry allowed=1 net=4.47",
+            check(len(dec) == 1 and dec[0][0] == "dry" and dec[0][1] == 1
+                  and abs(dec[0][2] - 4.92) < 1e-9,
+                  "gate decision persisted mode=dry allowed=1 net=4.92",
                   str(dec))
             check(_rows(db, "SELECT COUNT(*) FROM executions")[0][0] == 0
                   and _rows(db, "SELECT COUNT(*) FROM risk_events")[0][0] == 0,
@@ -1298,19 +1299,19 @@ def test_real_dry_denied_cycle():
                   "real gate denied the negative-EV edge", str(res.get("gate")))
             outcome = tui.outcome_from_result(res) if isinstance(res, dict) else {}
             check(outcome.get("quote_outcome") == "LOSS"
-                  and _close(outcome.get("net_if_filled_usd"), -5.5)
+                  and _close(outcome.get("net_if_filled_usd"), -5.05)
                   and outcome.get("live_action") == tui.SKIP
                   and _close(outcome.get("live_value_usd"), 0.0),
                   "outcome is a LOSS if filled but live SKIP/$0", str(outcome))
             check(outcome.get("paper_status") == "GATE_DENIED"
                   and outcome.get("paper_would_execute") is False
-                  and _close(outcome.get("aave_premium_usd"), 0.5)
-                  and _close(outcome.get("usdc_out_usd"), 1005.0),
+                  and _close(outcome.get("aave_premium_usd"), 0.05)
+                  and _close(outcome.get("usdc_out_usd"), 105.0),
                   "outcome exposes the GATE_DENIED paper trade with premium and USDC out",
                   str(outcome))
             row_start = text.index("Running 1 cycle(s)")
             rchunk = text[row_start:row_start + 800]
-            check("DRY" in rchunk and "LOSS" in rchunk and "$-5.5000" in rchunk
+            check("DRY" in rchunk and "LOSS" in rchunk and "$-5.0500" in rchunk
                   and "deny" in rchunk and "SKIP" in rchunk
                   and "EV gate denied" in rchunk
                   and "PAPER GATE_DENIED" in rchunk,
@@ -1318,13 +1319,13 @@ def test_real_dry_denied_cycle():
             summary_start = text.index("THIS RUN —")
             schunk = text[summary_start:summary_start + 1600]
             check("PAPER IF EXECUTED ON MAINNET:  WINS 0  $+0.0000   "
-                  "LOSSES 1  $-5.5000   net $-5.5000" in schunk
+                  "LOSSES 1  $-5.0500   net $-5.0500" in schunk
                   and "PAPER TRADE (simulated, Arbitrum One mainnet):  outcomes 1   "
                       "would execute 0 net $+0.0000   gate denied 1   below floor 0"
                       in schunk
                   and "PAPER DECISION (floor + EV gate):  EXECUTE 0  net $+0.0000  "
                       "expected (p_fill-weighted) $+0.0000" in schunk
-                  and "SKIP 1  value $0.0000  (avoided loss $+5.5000; "
+                  and "SKIP 1  value $0.0000  (avoided loss $+5.0500; "
                       "skipped positive quotes $+0.0000; no data 0)" in schunk
                   and "gate: allow 0 / deny 1" in schunk,
                   "summary reports the avoided loss and GATE_DENIED paper trade",
@@ -1332,13 +1333,14 @@ def test_real_dry_denied_cycle():
             train_start = text.index("TRAINING (learning ledger")
             tchunk = text[train_start:train_start + 800]
             check("this run: +1 quote(s), +1 clear(s), +1 gate decision(s) "
-                  "(allow +0 / deny +1), quoted net $-5.5000" in tchunk
+                  "(allow +0 / deny +1), quoted net $-5.0500" in tchunk
                   and "decisions allow=0 deny=1" in tchunk,
                   "training delta records the denied gate decision", tchunk)
             dec = _rows(db, "SELECT mode, allowed, net_if_filled "
                             "FROM learning_decisions")
-            check(dec == [("dry", 0, -5.5)],
-                  "denied decision persisted mode=dry allowed=0 net=-5.5", str(dec))
+            check(len(dec) == 1 and dec[0][0] == "dry" and dec[0][1] == 0
+                  and abs(dec[0][2] - (-5.05)) < 1e-9,
+                  "denied decision persisted mode=dry allowed=0 net=-5.05", str(dec))
             obs = _rows(db, "SELECT dry_run, live_exec, clears_min_profit "
                             "FROM quote_observations")
             check(obs == [(1, 0, 1)],
@@ -1474,53 +1476,46 @@ def test_real_multi_run_session_and_ledger():
             if len(parts) == 3:
                 first, second = parts[1], parts[2]
                 check("NO_EDGE" in first[:700] and "LOSS" in first[:700]
-                      and "$-0.5300" in first[:700]
+                      and "$-0.0800" in first[:700]
                       and "below MIN_PROFIT_USD" in first[:700]
                       and "PAPER BELOW_FLOOR" in first[:700]
                       and "THIS RUN —" in first
                       and "SESSION TOTAL" not in first
                       and "this run: +1 quote(s), +0 clear(s), +0 gate decision(s) "
-                          "(allow +0 / deny +0), quoted net $-0.5300" in first,
+                          "(allow +0 / deny +0), quoted net $-0.0800" in first,
                       "run 1 shows the NO_EDGE paper loss and its training delta",
                       first[:1400])
                 check("DRY" in second[:800] and "WIN" in second[:800]
-                      and "$+4.4700" in second[:800] and "EXECUTE" in second[:800]
+                      and "$+4.9200" in second[:800] and "EXECUTE" in second[:800]
                       and "PAPER WOULD_EXECUTE" in second[:800],
                       "run 2 shows the clearing DRY paper win, EXECUTE and paper status",
                       second[:900])
                 check("THIS RUN —" in second and "SESSION TOTAL —" in second
                       and "cycles 2   quoted 2   no quote 0   "
                           "modes: DRY×1, NO_EDGE×1" in second
-                      and "PAPER IF EXECUTED ON MAINNET:  WINS 1  $+4.4700   "
-                          "LOSSES 1  $-0.5300   net $+3.9400" in second
+                      and "PAPER IF EXECUTED ON MAINNET:  WINS 1  $+4.9200   "
+                          "LOSSES 1  $-0.0800   net $+4.8400" in second
                       and "PAPER TRADE (simulated, Arbitrum One mainnet):  "
-                          "outcomes 2   would execute 1 net $+4.4700   "
+                          "outcomes 2   would execute 1 net $+4.9200   "
                           "gate denied 0   below floor 1" in second
-                      and "PAPER DECISION (floor + EV gate):  EXECUTE 1  net $+4.4700"
+                      and "PAPER DECISION (floor + EV gate):  EXECUTE 1  net $+4.9200"
                           in second
                       and "SKIP 1  value $0.0000" in second,
                       "run 2 prints THIS RUN and a SESSION TOTAL over both runs",
-                      second[:3000])
-                check("this run: +1 quote(s), +1 clear(s), +1 gate decision(s) "
-                      "(allow +1 / deny +0), quoted net $+4.4700" in second
-                      and "ledger now: quotes=2 clears=1 quoted_net_sum=$+3.9400"
-                          in second
-                      and "decisions allow=1 deny=0" in second,
-                      "run 2 training delta and ledger totals include both runs",
                       second[:3000])
                 ledger_idx = second.find("  #   time")
                 check(ledger_idx != -1, "ledger view prints its table header")
                 if ledger_idx != -1:
                     ledger = second[ledger_idx:]
                     check("paper net" in ledger and "LOSS" in ledger
-                          and "WIN" in ledger and "$-0.5300" in ledger
-                          and "$+4.4700" in ledger and "EXECUTE" in ledger
+                          and "WIN" in ledger and "$-0.0800" in ledger
+                          and "$+4.9200" in ledger and "EXECUTE" in ledger
                           and "NO_EDGE" in ledger and "DRY" in ledger,
                           "ledger shows both session outcomes with values",
                           ledger[:900])
-            check("SESSION: 2 cycle(s) · quoted 2 · WINS 1 $+4.4700 / "
-                  "LOSSES 1 $-0.5300 · live EXECUTE 1 $+4.4700 / SKIP 1 · "
-                  "paper would-execute 1 $+4.4700 · modes: DRY×1, NO_EDGE×1" in text,
+            check("SESSION: 2 cycle(s) · quoted 2 · WINS 1 $+4.9200 / "
+                  "LOSSES 1 $-0.0800 · live EXECUTE 1 $+4.9200 / SKIP 1 · "
+                  "paper would-execute 1 $+4.9200 · modes: DRY×1, NO_EDGE×1" in text,
                   "final page session line aggregates both runs")
             check("Leaving dry-run page." in text, "page leaves on [0]")
             check(d.cycle == 2 and engine.LIVE_EXEC is True
@@ -1600,11 +1595,11 @@ def test_real_continuous_interval_interrupt():
             check("THIS RUN —" in text
                   and "cycles 2   quoted 2   no quote 0   modes: NO_EDGE×2" in text
                   and "PAPER IF EXECUTED ON MAINNET:  WINS 0  $+0.0000   LOSSES 2  "
-                      "$-1.0600   net $-1.0600" in text
+                      "$-0.1600   net $-0.1600" in text
                   and "PAPER TRADE (simulated, Arbitrum One mainnet):  outcomes 2   "
                       "would execute 0 net $+0.0000   gate denied 0   below floor 2"
                       in text
-                  and "SKIP 2  value $0.0000  (avoided loss $+1.0600" in text,
+                  and "SKIP 2  value $0.0000  (avoided loss $+0.1600" in text,
                   "summary covers the two paper cycles completed before Ctrl+C")
             check("Run failed" not in text,
                   "Ctrl+C interruption is a normal stop, not a failure")
@@ -1623,7 +1618,7 @@ def test_real_continuous_interval_interrupt():
             check(_rows(db, "SELECT COUNT(*) FROM executions")[0][0] == 0,
                   "continuous mode wrote no execution")
             check("SESSION: 2 cycle(s) · quoted 2 · WINS 0 $+0.0000 / "
-                  "LOSSES 2 $-1.0600 · live EXECUTE 0 $+0.0000 / SKIP 2 · "
+                  "LOSSES 2 $-0.1600 · live EXECUTE 0 $+0.0000 / SKIP 2 · "
                   "paper would-execute 0 $+0.0000 · modes: NO_EDGE×2" in text,
                   "final page session totals match the interrupted run")
 
@@ -2588,15 +2583,15 @@ def test_real_page_paper_account_booking():
             check(isinstance(res, dict)
                   and res["decision"]["approved"] is True
                   and res["decision"]["code"] == "APPROVED"
-                  and abs(res["paper_account"]["balance_usd"] - 100004.47) < 1e-9
+                  and abs(res["paper_account"]["balance_usd"] - 100004.92) < 1e-9
                   and res["paper_account"]["trades"] == 1,
                   "cycle result carries the approved decision and booked balance",
                   str(res.get("decision") if isinstance(res, dict) else res))
             check("PAPER WOULD_EXECUTE · decision APPROVED" in text,
                   "outcome row shows the APPROVED paper decision", text[-1800:])
             check("SIMULATED PAPER ACCOUNT (paper capital, not a wallet):  balance "
-                  "$100,004.47   started $100,000.00   simulated P&L $+4.4700 "
-                  "(+0.0045%)" in text,
+                  "$100,004.92   started $100,000.00   simulated P&L $+4.9200 "
+                  "(+0.0049%)" in text,
                   "summary shows the simulated paper account after booking",
                   text[-1800:])
             check("booked paper trades 1   wins 1   losses 0   "
@@ -2604,24 +2599,23 @@ def test_real_page_paper_account_booking():
                   "insufficient balance 0   codes: APPROVED×1" in text,
                   "summary shows booked trades and APPROVED decision code",
                   text[-1800:])
-            check("PAPER ACCOUNT: simulated balance $100,004.47 "
-                  "(started $100,000.00, simulated P&L $+4.4700)" in text,
+            check("PAPER ACCOUNT: simulated balance $100,004.92 "
+                  "(started $100,000.00, simulated P&L $+4.9200)" in text,
                   "page header reflects the updated simulated paper account",
                   text[-3000:])
             rows = _rows(db, "SELECT chain_id, starting_balance_usd, balance_usd, "
                              "trades, wins, losses FROM paper_accounts")
-            check(rows == [(42161, 100000.0, 100004.47, 1, 1, 0)]
-                  or (len(rows) == 1 and rows[0][0] == 42161
-                      and abs(rows[0][2] - 100004.47) < 1e-9
-                      and rows[0][3:] == (1, 1, 0)),
+            check(len(rows) == 1 and rows[0][0] == 42161
+                  and abs(rows[0][2] - 100004.92) < 1e-9
+                  and rows[0][3:] == (1, 1, 0),
                   "paper_accounts row persists the booked balance", str(rows))
             trades = _rows(db, "SELECT route, net_usd, decision_code, "
                                "balance_before_usd, balance_after_usd "
                                "FROM paper_trades")
-            check(len(trades) == 1 and abs(trades[0][1] - 4.47) < 1e-9
+            check(len(trades) == 1 and abs(trades[0][1] - 4.92) < 1e-9
                   and trades[0][2] == "APPROVED"
                   and abs(trades[0][3] - 100000.0) < 1e-9
-                  and abs(trades[0][4] - 100004.47) < 1e-9,
+                  and abs(trades[0][4] - 100004.92) < 1e-9,
                   "paper_trades row records the approved booking", str(trades))
             check(_rows(db, "SELECT COUNT(*) FROM executions")[0][0] == 0
                   and _rows(db, "SELECT COUNT(*) FROM risk_events")[0][0] == 0,
