@@ -329,8 +329,6 @@ EVM_CHAIN_CONFIGS = {
     137:    {"name": "Polygon",       "aave_v3_pool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD", "tier": "high_liquidity"},
     43114:  {"name": "Avalanche",     "aave_v3_pool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD", "tier": "high_liquidity"},
     56:     {"name": "BNB Chain",     "aave_v3_pool": "0x6807dc923806fE8Fd134338EABCA509979a7e0cB", "tier": "high_liquidity"},
-    100:    {"name": "Gnosis",        "aave_v3_pool": "0xb50201558B00496A145fE76f7424749556E326D8", "tier": "medium_liquidity"},
-    534352: {"name": "Scroll",        "aave_v3_pool": "0x11fCfe756c05AD438e312a7fd934381537D3cFfe", "tier": "emerging"},
 }
 
 def supported_evm_chains() -> dict:
