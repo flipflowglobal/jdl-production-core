@@ -301,6 +301,8 @@ REAL_LOAN_USD   = env_float('REAL_LOAN_USD', default=10_000.0, minimum=0.0)
 PAPER_STARTING_BALANCE_USD = env_float(
     'PAPER_BALANCE_USD', 'PAPER_STARTING_BALANCE_USD',
     default=100_000.0, minimum=0.0)
+MIN_LOAN_USD = env_float('MIN_LOAN_USD', 'PAPER_MIN_LOAN_USD',
+    default=10_000.0, minimum=0.0)
 
 # ── Real data only ──────────────────────────────────────────────────────────
 # Every opportunity comes from live on-chain quotes; there is no simulated
@@ -1395,12 +1397,16 @@ class RealQuoteScanner:
         opportunity when one exists. Then a loan size is sampled uniformly from the profitable
         range around that optimum (bounds discovered by real-quote bisection), so paper-trade
         values change on every simulation while the chosen loan amount still returns a profit.
-        Falls back to the optimum when the profitable range cannot be widened.
+        Loans are never below MIN_LOAN_USD (default $10,000). Falls back to the optimum when
+        the profitable range cannot be widened.
         """
         import random as _random
         self.last_quote = None
         hi = MAX_LOAN_USD if hi_usdc is None else hi_usdc
-        found = self.best_sized(self.SIZE_PROBE_USD, hi)
+        lo_floor = max(self.SIZE_PROBE_USD, float(MIN_LOAN_USD))
+        if hi < lo_floor:
+            return None
+        found = self.best_sized(lo_floor, hi)
         if not found:
             return None
         loan_usdc, best = found
@@ -1412,13 +1418,13 @@ class RealQuoteScanner:
         buy, sell = best[1], best[2]
         rng = rng or _random
         # Find profitable bounds around the optimum using real quotes.
-        lo = self.SIZE_PROBE_USD
+        lo = lo_floor
         if self._profit_clears_floor(lo, buy, sell) is None:
             lo = self._bisect_profitable_bound(buy, sell, loan_usdc, lo)
         hi_bound = hi
         if hi_bound > loan_usdc and self._profit_clears_floor(hi_bound, buy, sell) is None:
             hi_bound = self._bisect_profitable_bound(buy, sell, loan_usdc, hi_bound)
-        lo = max(self.SIZE_PROBE_USD, min(lo, loan_usdc))
+        lo = max(lo_floor, min(lo, loan_usdc))
         hi_bound = min(hi, max(hi_bound, loan_usdc))
         if hi_bound < lo:
             lo, hi_bound = hi_bound, lo
@@ -1427,7 +1433,7 @@ class RealQuoteScanner:
         for _ in range(8):
             pick = lo + rng.random() * (hi_bound - lo) if hi_bound > lo else loan_usdc
             pick = round(max(lo, min(hi_bound, pick)), 2)
-            if pick >= self.SIZE_PROBE_USD:
+            if pick >= lo_floor:
                 candidates.append(pick)
         if hi_bound >= lo + 1:
             candidates.append(float(rng.randint(int(math.ceil(lo)), int(math.floor(hi_bound)))))
@@ -3009,6 +3015,12 @@ class FlashDaemon:
                                       f"balance $0.00 — cannot fund a trade{C.RESET}")
                             return finish('NO_EDGE',
                                           'simulated paper balance $0.00 — cannot fund a trade')
+                        if balance < MIN_LOAN_USD:
+                            if verbose:
+                                print(f"  {C.YELLOW}[{ts}] #{self.cycle:04d} simulated paper "
+                                      f"balance ${balance:,.2f} is below MIN_LOAN_USD ${MIN_LOAN_USD:,.2f} — cannot fund a trade{C.RESET}")
+                            return finish('NO_EDGE',
+                                          f'simulated paper balance ${balance:,.2f} below MIN_LOAN_USD ${MIN_LOAN_USD:,.2f} — cannot fund a trade')
                     describe = getattr(self.rqs, 'describe', None)
                     if describe and not self._announced:
                         self._announced = True

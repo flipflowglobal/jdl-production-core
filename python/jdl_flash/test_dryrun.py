@@ -123,6 +123,7 @@ def _engine_config(**overrides):
     ``REAL_LOAN_USD``.
     """
     overrides.setdefault("REAL_LOAN_USD", 1000.0)
+    overrides.setdefault("MIN_LOAN_USD", 100.0)
     keys = set(_BASE_KEYS) | set(overrides)
     saved = {k: getattr(engine, k) for k in keys}
     try:
@@ -2207,6 +2208,7 @@ def test_paper_risk_denial_and_balance_guards():
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=True,
                         MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=True,
                         REAL_LOAN_USD=1000.0, MAX_LOAN_USD=500000.0,
+                        MIN_LOAN_USD=100.0,
                         PAPER_STARTING_BALANCE_USD=700.0):
         _prepare_db(db_cap2)
         seen2 = []
