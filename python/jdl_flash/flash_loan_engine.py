@@ -1406,6 +1406,8 @@ class RealQuoteScanner:
         loan_usdc, best = found
         # Confirm the optimum is actually profitable at the MIN_PROFIT_USD floor.
         if (best[0] / 1e6) < MIN_PROFIT_USD:
+            # Record the best-sized quote for observability, then reject (not profitable).
+            self._opportunity(loan_usdc, best)
             return None
         buy, sell = best[1], best[2]
         rng = rng or _random
