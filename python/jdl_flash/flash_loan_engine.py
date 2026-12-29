@@ -317,6 +317,25 @@ SEPOLIA_CHAIN_ID = 421614
 # deployed receiver required: the result is what the trade would have returned
 # if executed on mainnet. It is explicitly simulated and never broadcast.
 PAPER_MAINNET_CHAIN_ID = 42161
+
+# EVM chains compatible with this architecture (Aave V3 flash loan + EVM receiver + V3-style DEX quoting).
+# "Scan-ready" here means chain metadata is real/canonical; actual scanning also requires RPC, venue/pool
+# discovery, token map, and (for live execution) a deployed receiver. Profit is never guaranteed.
+EVM_CHAIN_CONFIGS = {
+    1:      {"name": "Ethereum",      "aave_v3_pool": "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", "tier": "high_liquidity"},
+    42161:  {"name": "Arbitrum One",  "aave_v3_pool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD", "tier": "high_liquidity"},
+    8453:   {"name": "Base",          "aave_v3_pool": "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5", "tier": "high_liquidity"},
+    10:     {"name": "Optimism",      "aave_v3_pool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD", "tier": "high_liquidity"},
+    137:    {"name": "Polygon",       "aave_v3_pool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD", "tier": "high_liquidity"},
+    43114:  {"name": "Avalanche",     "aave_v3_pool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD", "tier": "high_liquidity"},
+    56:     {"name": "BNB Chain",     "aave_v3_pool": "0x6807dc923806fE8Fd134338EABCA509979a7e0cB", "tier": "high_liquidity"},
+    100:    {"name": "Gnosis",        "aave_v3_pool": "0xb50201558B00496A145fE76f7424749556E326D8", "tier": "medium_liquidity"},
+    534352: {"name": "Scroll",        "aave_v3_pool": "0x11fCfe756c05AD438e312a7fd934381537D3cFfe", "tier": "emerging"},
+}
+
+def supported_evm_chains() -> dict:
+    """Return configured EVM chain metadata (canonical Aave V3 pool addresses)."""
+    return {cid: dict(cfg) for cid, cfg in EVM_CHAIN_CONFIGS.items()}
 IS_TESTNET  = CHAIN_ID == SEPOLIA_CHAIN_ID
 
 _SUPPORTED_CHAIN_IDS = (42161, SEPOLIA_CHAIN_ID)  # Arbitrum One, Arbitrum Sepolia
