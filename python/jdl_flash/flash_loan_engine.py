@@ -1139,7 +1139,8 @@ class RealQuoteScanner:
     MIN_POOL_USDC = 1_000.0
 
     def __init__(self, feed: 'PriceFeed', pools=None, contract: Optional[str] = None,
-                 chain_id: Optional[int] = None):
+                 chain_id: Optional[int] = None, base_token: Optional[str] = None,
+                 inter_token: Optional[str] = None, base_decimals: int = 6):
         self.feed   = feed
         self.quoter = UniV3Quoter(feed._w3)
         self._pools = list(pools) if pools is not None else None
@@ -1149,6 +1150,19 @@ class RealQuoteScanner:
         if not isinstance(chain_id, int) or isinstance(chain_id, bool) or chain_id <= 0:
             chain_id = CHAIN_ID
         self.chain_id: int = int(chain_id)
+        # Chain-configurable tokens (default Arbitrum USDC/WETH for backward compat).
+        cfg = EVM_CHAIN_CONFIGS.get(self.chain_id) or {}
+        cc = None
+        try:
+            from jdl_flash.chain_configs import get_chain_config as _get_cc
+            cc = _get_cc(self.chain_id)
+        except Exception:
+            cc = None
+        self.base_token = base_token or (getattr(cc, "usd_stable", None)) or cfg.get("usd_stable") or USDC_NATIVE
+        self.inter_token = inter_token or (getattr(cc, "wrapped_native", None)) or cfg.get("wrapped_native") or WETH_ARB_T
+        bd = (getattr(cc, "usd_stable_decimals", None)) or cfg.get("usd_stable_decimals", base_decimals)
+        self.base_decimals = int(bd) if isinstance(bd, (int, float)) and bd > 0 else 6
+        self._base_unit = 10 ** self.base_decimals
         self._direct: Optional[bool] = None
         # The last real round-trip quote this scanner priced (even when below
         # MIN_PROFIT_USD, when no Opportunity is returned). Cleared at the start
@@ -1159,7 +1173,7 @@ class RealQuoteScanner:
         self.force_dry_run: bool = False
 
     def ready(self) -> bool:
-        return self.chain_id == PAPER_MAINNET_CHAIN_ID and self.quoter.ready()
+        return self.chain_id in EVM_CHAIN_CONFIGS and self.quoter.ready()
 
     # ── pools ────────────────────────────────────────────────────────────────
     def trade_mode(self) -> Optional[str]:
@@ -1181,8 +1195,8 @@ class RealQuoteScanner:
             if not (w3 and WEB3_OK):
                 return []
             found = venues.discover_pools(
-                lambda tx: w3.eth.call(tx), USDC_NATIVE, WETH_ARB_T,
-                liquidity_token=USDC_NATIVE, min_liquidity_raw=int(self.MIN_POOL_USDC * 1e6))
+                lambda tx: w3.eth.call(tx), self.base_token, self.inter_token,
+                liquidity_token=self.base_token, min_liquidity_raw=int(self.MIN_POOL_USDC * self._base_unit))
             if not found:
                 return []                # RPC trouble: try again next cycle
             self._pools = found
@@ -1239,12 +1253,12 @@ class RealQuoteScanner:
         """One live USDC->WETH (on `buy`) ->USDC (on `sell`) quote: (profit_base,
         usdc_out, weth_out) in base units after Aave's 0.05% premium, or None if
         either pool gave no quote."""
-        amount_in = int(loan_usdc * 1e6)            # native USDC = 6 decimals
+        amount_in = int(loan_usdc * self._base_unit)            # base stable in native units
         aave_fee  = amount_in * 5 // 10000          # Aave V3 flash premium = 0.05%
-        weth_out = self.quote_pool(buy, USDC_NATIVE, WETH_ARB_T, amount_in)
+        weth_out = self.quote_pool(buy, self.base_token, self.inter_token, amount_in)
         if not weth_out:
             return None
-        usdc_out = self.quote_pool(sell, WETH_ARB_T, USDC_NATIVE, weth_out)
+        usdc_out = self.quote_pool(sell, self.inter_token, self.base_token, weth_out)
         if not usdc_out:
             return None
         return usdc_out - amount_in - aave_fee, usdc_out, weth_out
@@ -1257,11 +1271,11 @@ class RealQuoteScanner:
         Two quotes per pool, not one per pair: a sell pool's USDC output only
         grows with the WETH put in, so its best buy pool is simply the one (other
         than itself) that turns the loan into the most WETH."""
-        amount_in = int(loan_usdc * 1e6)
+        amount_in = int(loan_usdc * self._base_unit)
         aave_fee  = amount_in * 5 // 10000
         pools = self.pools()
         quotes, block = self.quote_pools(
-            [(p, USDC_NATIVE, WETH_ARB_T, amount_in) for p in pools])
+            [(p, self.base_token, self.inter_token, amount_in) for p in pools])
         buys = [(w, p) for w, p in zip(quotes, pools) if w]
         buys.sort(key=lambda x: x[0], reverse=True)
         picks = []
@@ -1272,7 +1286,7 @@ class RealQuoteScanner:
         if not picks:
             return [], buys
         quotes, _ = self.quote_pools(
-            [(s, WETH_ARB_T, USDC_NATIVE, w) for s, w, _b in picks], block)
+            [(s, self.inter_token, self.base_token, w) for s, w, _b in picks], block)
         cands = [(u - amount_in - aave_fee, b, s, u, w)
                  for u, (s, w, b) in zip(quotes, picks) if u]
         return cands, buys
@@ -1484,7 +1498,7 @@ class RealQuoteScanner:
     def _opportunity(self, loan_usdc: float, best) -> Optional[Opportunity]:
         """An Opportunity for a quoted round trip that clears MIN_PROFIT_USD, else None."""
         profit_base, buy, sell, usdc_out, weth_mid = best
-        profit_usd = profit_base / 1e6
+        profit_usd = profit_base / self._base_unit
         route = f'{buy.label} -> {sell.label}'
         clears = profit_usd >= MIN_PROFIT_USD
         # Persist every best quote the scanner prices — positive, negative and
@@ -1502,9 +1516,9 @@ class RealQuoteScanner:
         forced_dry = bool(getattr(self, 'force_dry_run', False))
         is_dry = (not LIVE_EXEC) or forced_dry
         is_live = bool(LIVE_EXEC) and not forced_dry
-        amount_in = int(loan_usdc * 1e6)
-        aave_premium_usd = (amount_in * 5 // 10000) / 1e6
-        usdc_out_usd = usdc_out / 1e6
+        amount_in = int(loan_usdc * self._base_unit)
+        aave_premium_usd = (amount_in * 5 // 10000) / self._base_unit
+        usdc_out_usd = usdc_out / self._base_unit
         self.last_quote = {
             'route': route, 'loan_usd': loan_usdc, 'profit_usd': profit_usd,
             'gas_usd': gas_usd, 'net_usd': profit_usd - gas_usd,
@@ -1538,7 +1552,7 @@ class RealQuoteScanner:
                          'loan_usd': loan_usdc, 'usdc_out': usdc_out}),
              datetime.now().isoformat()))
         return Opportunity(
-            type='CROSS_POOL_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
+            type='CROSS_POOL_ARB', asset=self.base_token, token_inter=self.inter_token,
             loan_usd=loan_usdc, profit_usd=profit_usd,
             buy_fee=buy.fee, sell_fee=sell.fee, dex_type=3 if direct else 0,
             spread=spread, source='POOL_QUOTERS',
@@ -2693,7 +2707,7 @@ def _opportunity_from_quote(quote: Dict[str, object]) -> Optional['Opportunity']
     if not (isinstance(quote, dict) and quote.get('buy_pool') and quote.get('sell_pool')):
         return None
     return Opportunity(
-        type='CROSS_POOL_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
+        type='CROSS_POOL_ARB', asset=self.base_token, token_inter=self.inter_token,
         loan_usd=float(quote['loan_usd']), profit_usd=float(quote['profit_usd']),
         buy_fee=0, sell_fee=0, dex_type=3, source='POOL_QUOTERS',      # fee unused on a direct pool swap
         buy_pool=str(quote['buy_pool']), sell_pool=str(quote['sell_pool']),
@@ -3540,7 +3554,7 @@ async def menu_scan_now():
     best = rqs.best_roundtrip(REAL_LOAN_USD)
     if best:
         profit_base, buy, sell, usdc_out, _ = best
-        profit_usd = profit_base / 1e6
+        profit_usd = profit_base / self._base_unit
         col = C.BGREEN if profit_usd >= MIN_PROFIT_USD else C.YELLOW
         print(f"  Best real round-trip: {col}${profit_usd:+.4f}{C.RESET} net  "
               f"(buy on {buy.label} → sell on {sell.label})")

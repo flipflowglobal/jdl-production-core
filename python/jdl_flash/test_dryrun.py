@@ -2239,7 +2239,8 @@ def test_paper_loan_amount_profitable_and_varies():
     with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=False,
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
                         MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=True,
-                        REAL_LOAN_USD=1000.0, MAX_LOAN_USD=500000.0,
+                        REAL_LOAN_USD=10000.0, MAX_LOAN_USD=500000.0,
+                        MIN_LOAN_USD=10000.0,
                         PAPER_STARTING_BALANCE_USD=100000.0):
         _prepare_db(db)
         buy = types.SimpleNamespace(address="0xbuy", fee=500, label="BUY")
@@ -2247,8 +2248,8 @@ def test_paper_loan_amount_profitable_and_varies():
 
         def fake_roundtrip(loan_usdc, buy_pool, sell_pool):
             x = float(loan_usdc)
-            # Concave profit curve: peaks near $5,000 loan, profitable over a wide range.
-            profit_usd = 50.0 - ((x - 5000.0) ** 2) / 500000.0
+            # Concave profit curve: peaks near $50,000 loan, profitable over a wide range.
+            profit_usd = 80.0 - ((x - 50000.0) ** 2) / 50000000.0
             profit_base = int(profit_usd * 1e6)
             usdc_out = int((x + profit_usd) * 1e6)
             weth_mid = int(x * 0.3 * 1e18)
@@ -2260,11 +2261,15 @@ def test_paper_loan_amount_profitable_and_varies():
         s._pools = []
         s._contract = ""
         s.chain_id = 42161
+        s.base_token = "0xusdc"
+        s.inter_token = "0xweth"
+        s.base_decimals = 6
+        s._base_unit = 10**6
         s._direct = True
         s.last_quote = None
         s.force_dry_run = True
         s.roundtrip = fake_roundtrip
-        s.best_sized = lambda lo, hi: (5000.0, (int(50e6), buy, sell, int(5050e6), int(1500e18)))
+        s.best_sized = lambda lo, hi: (50000.0, (int(80e6), buy, sell, int(50080e6), int(15000e18)))
         s.ready = lambda: True
         s.trade_mode = lambda: "direct"
 
@@ -2278,8 +2283,8 @@ def test_paper_loan_amount_profitable_and_varies():
             check(opp.profit_usd >= engine.MIN_PROFIT_USD,
                   f"paper loan amount {opp.loan_usd:.2f} returns a profit (>= MIN_PROFIT_USD)",
                   f"profit={opp.profit_usd} min={engine.MIN_PROFIT_USD}")
-            check(100.0 <= opp.loan_usd <= 100000.0,
-                  "paper loan amount is within the scanned balance range",
+            check(10000.0 <= opp.loan_usd <= 100000.0,
+                  "paper loan amount is within the scanned balance range (>= MIN_LOAN_USD $10,000)",
                   str(opp.loan_usd))
             loans.append(round(opp.loan_usd, 6))
             profits.append(round(opp.profit_usd, 6))
