@@ -164,6 +164,7 @@ from jdl_flash import config as _config
 from jdl_flash.env_autowire import is_valid_private_key
 from jdl_flash import sent_trades
 from jdl_flash import venues
+from jdl_flash.chain_configs import get_chain_config
 
 def _env(*names, default=''):
     """Return the first non-empty env var from the given aliases."""
@@ -1140,7 +1141,7 @@ class RealQuoteScanner:
 
     def __init__(self, feed: 'PriceFeed', pools=None, contract: Optional[str] = None,
                  chain_id: Optional[int] = None, base_token: Optional[str] = None,
-                 inter_token: Optional[str] = None, base_decimals: int = 6):
+                 inter_token: Optional[str] = None, base_decimals: Optional[int] = None):
         self.feed   = feed
         self.quoter = UniV3Quoter(feed._w3)
         self._pools = list(pools) if pools is not None else None
@@ -1150,17 +1151,12 @@ class RealQuoteScanner:
         if not isinstance(chain_id, int) or isinstance(chain_id, bool) or chain_id <= 0:
             chain_id = CHAIN_ID
         self.chain_id: int = int(chain_id)
-        # Chain-configurable tokens (default Arbitrum USDC/WETH for backward compat).
-        cfg = EVM_CHAIN_CONFIGS.get(self.chain_id) or {}
-        cc = None
-        try:
-            from jdl_flash.chain_configs import get_chain_config as _get_cc
-            cc = _get_cc(self.chain_id)
-        except Exception:
-            cc = None
-        self.base_token = base_token or (getattr(cc, "usd_stable", None)) or cfg.get("usd_stable") or USDC_NATIVE
-        self.inter_token = inter_token or (getattr(cc, "wrapped_native", None)) or cfg.get("wrapped_native") or WETH_ARB_T
-        bd = (getattr(cc, "usd_stable_decimals", None)) or cfg.get("usd_stable_decimals", base_decimals)
+        # Chain-configurable tokens/decimals (Arbitrum USDC/WETH defaults for
+        # unknown chains preserve the original behaviour).
+        cc = get_chain_config(self.chain_id)
+        self.base_token = base_token or (cc.usd_stable if cc else None) or USDC_NATIVE
+        self.inter_token = inter_token or (cc.wrapped_native if cc else None) or WETH_ARB_T
+        bd = cc.usd_stable_decimals if (base_decimals is None and cc) else base_decimals
         self.base_decimals = int(bd) if isinstance(bd, (int, float)) and bd > 0 else 6
         self._base_unit = 10 ** self.base_decimals
         self._direct: Optional[bool] = None
@@ -1395,7 +1391,7 @@ class RealQuoteScanner:
         if leg is None:
             return None
         profit_base, usdc_out, weth_mid = leg
-        if (profit_base / 1e6) < MIN_PROFIT_USD:
+        if (profit_base / self._base_unit) < MIN_PROFIT_USD:
             return None
         return (profit_base, buy, sell, usdc_out, weth_mid)
 
@@ -1442,7 +1438,7 @@ class RealQuoteScanner:
             return None
         loan_usdc, best = found
         # Confirm the optimum is actually profitable at the MIN_PROFIT_USD floor.
-        if (best[0] / 1e6) < MIN_PROFIT_USD:
+        if (best[0] / self._base_unit) < MIN_PROFIT_USD:
             # Record the best-sized quote for observability, then reject (not profitable).
             self._opportunity(loan_usdc, best)
             return None
@@ -1478,7 +1474,7 @@ class RealQuoteScanner:
             if leg is None:
                 continue
             profit_base, usdc_out, weth_mid = leg
-            if (profit_base / 1e6) >= MIN_PROFIT_USD:
+            if (profit_base / self._base_unit) >= MIN_PROFIT_USD:
                 chosen_loan = float(pick)
                 chosen_best = (profit_base, buy, sell, usdc_out, weth_mid)
                 break
@@ -2707,7 +2703,7 @@ def _opportunity_from_quote(quote: Dict[str, object]) -> Optional['Opportunity']
     if not (isinstance(quote, dict) and quote.get('buy_pool') and quote.get('sell_pool')):
         return None
     return Opportunity(
-        type='CROSS_POOL_ARB', asset=self.base_token, token_inter=self.inter_token,
+        type='CROSS_POOL_ARB', asset=USDC_NATIVE, token_inter=WETH_ARB_T,
         loan_usd=float(quote['loan_usd']), profit_usd=float(quote['profit_usd']),
         buy_fee=0, sell_fee=0, dex_type=3, source='POOL_QUOTERS',      # fee unused on a direct pool swap
         buy_pool=str(quote['buy_pool']), sell_pool=str(quote['sell_pool']),
@@ -3554,7 +3550,7 @@ async def menu_scan_now():
     best = rqs.best_roundtrip(REAL_LOAN_USD)
     if best:
         profit_base, buy, sell, usdc_out, _ = best
-        profit_usd = profit_base / self._base_unit
+        profit_usd = profit_base / rqs._base_unit
         col = C.BGREEN if profit_usd >= MIN_PROFIT_USD else C.YELLOW
         print(f"  Best real round-trip: {col}${profit_usd:+.4f}{C.RESET} net  "
               f"(buy on {buy.label} → sell on {sell.label})")

@@ -583,7 +583,8 @@ def test_dry_mode_calldata_gate_no_broadcast():
     db = _fresh_db("dry")
     with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,
                         CONTRACT="0x" + "ab" * 20, GELATO_ENABLED=True, WEB3_OK=True,
-                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False):
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
+                        MAX_LOAN_USD=100.0):
         _prepare_db(db)
         with _daemon(db, market=_market_profitable) as d:
             rqs = d.rqs
@@ -700,7 +701,8 @@ def test_dry_without_web3_and_gate_denied():
     db = _fresh_db("dry_no_web3")
     with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=False,
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
-                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False):
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
+                        MAX_LOAN_USD=100.0):
         _prepare_db(db)
         with _daemon(db, market=_market_profitable) as d:
             stream = io.StringIO()
@@ -726,7 +728,8 @@ def test_dry_without_web3_and_gate_denied():
     db2 = _fresh_db("dry_gate_denied")
     with _engine_config(DB_PATH=db2, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=True,
-                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False):
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
+                        MAX_LOAN_USD=100.0):
         _prepare_db(db2)
         with _daemon(db2, feed=_Feed(10.0), market=_market_profitable) as d:
             stream = io.StringIO()
@@ -1185,7 +1188,8 @@ def test_ndjson_output_is_clean_and_strict():
     db = _fresh_db("ndjson")
     with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
-                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False):
+                        MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
+                        MAX_LOAN_USD=100.0):
         _prepare_db(db)
         with _daemon(db, market=_market_profitable) as d:
             rqs = d.rqs
@@ -1868,6 +1872,7 @@ def test_paper_account_decision_across_runs():
     with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=True,
                         MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
+                        MAX_LOAN_USD=100.0,
                         PAPER_STARTING_BALANCE_USD=100000.0):
         _prepare_db(db)
         with _daemon(db, market=_market_profitable) as d:
@@ -2026,7 +2031,7 @@ def test_gap_is_booked_once_and_gas_is_never_free():
     with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=False,
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=False,
                         MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
-                        MAX_LOAN_USD=500000.0, PAPER_STARTING_BALANCE_USD=100000.0):
+                        MAX_LOAN_USD=100.0, PAPER_STARTING_BALANCE_USD=100000.0):
         _prepare_db(db)
 
         def codes(d, n):
@@ -2075,6 +2080,7 @@ def test_paper_risk_denial_and_balance_guards():
     with _engine_config(DB_PATH=db, CHAIN_ID=42161, IS_TESTNET=False, LIVE_EXEC=True,
                         CONTRACT="", GELATO_ENABLED=False, WEB3_OK=True,
                         MIN_PROFIT_USD=0.5, MAXIMISE_REVENUE=False,
+                        MAX_LOAN_USD=100.0,
                         PAPER_STARTING_BALANCE_USD=100000.0):
         _prepare_db(db)
         with _daemon(db, market=_market_profitable) as d:

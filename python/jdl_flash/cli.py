@@ -37,6 +37,9 @@ _PACKAGED_TESTS = [
     "test_swarm_daemon.py",
     "test_config_validation.py",
     "test_config.py",
+    # EVM chain registry used by the scanner/executor (chain ids, Aave V3 pools,
+    # Uniswap venues, token addresses/decimals) and chain-aware scanner wiring.
+    "test_chain_configs.py",
     "test_risk_limits.py",
     "test_gelato_relay.py",
     "test_revenue_reconciliation.py",
@@ -205,13 +208,43 @@ def cmd_ops(args: argparse.Namespace) -> int:
 # update tests can replace it wholesale: the real one rewrites ~/jdl/.env (from
 # values already on this machine) and opens the live ledger, which a test must
 # never do.
+def _verify_chain_configs() -> bool:
+    """Prove the installed package exposes the EVM chain-config surface.
+
+    `jdl update` must pick up every new module, not just the files it happens
+    to import elsewhere: if the chain registry is missing or out of sync with
+    the engine's supported-chain map, the update is considered failed.
+    """
+    try:
+        from jdl_flash.chain_configs import CHAIN_CONFIGS
+        from jdl_flash.flash_loan_engine import EVM_CHAIN_CONFIGS, supported_evm_chains
+    except Exception as exc:
+        print(f"  ✗ chain config import failed: {type(exc).__name__}: {exc}")
+        return False
+
+    registry = supported_evm_chains()
+    missing = sorted(cid for cid in CHAIN_CONFIGS if cid not in registry or cid not in EVM_CHAIN_CONFIGS)
+    if missing:
+        print(f"  ✗ chain registry out of sync — missing chain id(s): {missing}")
+        return False
+    for cid, cfg in CHAIN_CONFIGS.items():
+        entry = registry.get(cid) or {}
+        if entry.get("aave_v3_pool") != cfg.aave_v3_pool:
+            print(f"  ✗ chain {cid} Aave pool mismatch between chain_configs and engine registry")
+            return False
+    names = ", ".join(sorted(cfg.name for cfg in CHAIN_CONFIGS.values()))
+    print(f"  ✓ EVM chain configs ready: {len(CHAIN_CONFIGS)} chains ({names})")
+    return True
+
+
 def _post_update_steps() -> int:
     """Re-wire .env, migrate the learning/risk schema, prove the import path.
 
     Prints key names and states only, never a value: this file holds the
     private key. Returns 0 unless the installed package does not resolve to
-    this checkout (a broken install is an update failure; a locked database or
-    an unresolved optional key is a warning the operator can fix later).
+    this checkout or lacks the chain-config surface (a broken install is an
+    update failure; a locked database or an unresolved optional key is a
+    warning the operator can fix later).
     """
     rc = 0
     try:
@@ -251,6 +284,9 @@ def _post_update_steps() -> int:
             rc = 1
     except Exception as exc:
         print(f"  ✗ could not import jdl_flash: {type(exc).__name__}: {exc}")
+        rc = 1
+
+    if not _verify_chain_configs():
         rc = 1
     return rc
 
