@@ -73,7 +73,7 @@ passed = failed = 0
 _BASE_KEYS = (
     "DB_PATH", "CHAIN_ID", "IS_TESTNET", "LIVE_EXEC", "CONTRACT",
     "GELATO_ENABLED", "WEB3_OK", "MIN_PROFIT_USD", "MAXIMISE_REVENUE",
-    "REAL_LOAN_USD", "PAPER_STARTING_BALANCE_USD",
+    "REAL_LOAN_USD", "MIN_LOAN_USD", "MAX_LOAN_USD", "PAPER_STARTING_BALANCE_USD",
 )
 
 
@@ -112,6 +112,9 @@ def _rows(path: Path, sql: str, params: tuple = ()) -> list:
 def _engine_config(**overrides):
     """Apply engine module globals and restore every one of them afterwards."""
     overrides.setdefault("REAL_LOAN_USD", 1000.0)
+    # Deterministic sizing for the TUI assertions: a single allowed loan size.
+    overrides.setdefault("MIN_LOAN_USD", 100.0)
+    overrides.setdefault("MAX_LOAN_USD", 100.0)
     keys = set(_BASE_KEYS) | set(overrides)
     saved = {k: getattr(engine, k) for k in keys}
     try:
