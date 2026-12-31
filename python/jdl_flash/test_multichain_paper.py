@@ -108,9 +108,10 @@ def test_venues_and_price_math() -> None:
           "Arbitrum keeps all four verified venues")
     base_cfg = cc.get_chain_config(8453)
     base_venues = cm.chain_venues(8453, base_cfg)
-    check(len(base_venues) == 1 and base_venues[0].factory == base_cfg.uniswap_v3_factory
+    check(len(base_venues) == 1 + len(cm.EXTRA_VENUES.get(8453, ()))
+          and base_venues[0].factory == base_cfg.uniswap_v3_factory
           and base_venues[0].quoter == base_cfg.uniswap_v3_quoter_v2,
-          "Base uses its registered V3 factory/quoter")
+          "Base uses its registered V3 factory/quoter plus verified extra venues")
 
     # Build a sqrtPriceX96 for a known human price P of native in stable.
     def sqrt_for_price(price: float, native_is_token0: bool,
@@ -226,6 +227,41 @@ def test_alchemy_policy() -> None:
           "truthy flag parsing")
 
 
+def test_extra_venues_and_caps():
+    section("verified extra venues and capital caps")
+    import re
+    addr = re.compile(r"^0x[0-9a-fA-F]{40}$")
+    for cid, venues in cm.EXTRA_VENUES.items():
+        cfg = cc.get_chain_config(cid)
+        check(cfg is not None and len(venues) >= 1, f"chain {cid} has extra verified venues")
+        for v in venues:
+            check(bool(addr.match(v.factory)) and bool(addr.match(v.quoter)),
+                  f"chain {cid} {v.name} addresses are well-formed")
+            check(v.kind == cm.venues.KIND_V3,
+                  f"chain {cid} {v.name} is a V3-style venue")
+        all_v = cm.chain_venues(cid, cfg)
+        check(len(all_v) == 1 + len(venues) and all_v[0].factory == cfg.uniswap_v3_factory,
+              f"chain {cid} combines its registered venue with verified extras")
+
+    # Capital cap below the $10k floor must refuse honestly, never borrow over cap.
+    s = object.__new__(engine.RealQuoteScanner)
+    s._base_unit = 10 ** 6
+    s.SIZE_PROBE_USD = 100.0
+    s.depth_cap_usd = 200.0
+    s.reserve_cap_usd = 10_000_000.0
+    s.best_sized = lambda lo, hi: None
+    s.last_quote = None
+    s.last_cap_reason = None
+    saved = engine.MIN_LOAN_USD
+    engine.MIN_LOAN_USD = 10_000.0
+    try:
+        res = s.scan_sized_paper(100_000.0)
+    finally:
+        engine.MIN_LOAN_USD = saved
+    check(res is None and s.last_cap_reason and "below MIN_LOAN_USD" in s.last_cap_reason,
+          "sub-floor depth cap refuses with an explicit reason", str(s.last_cap_reason))
+
+
 def main() -> int:
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  Multi-Chain Paper Market Tests                           ║")
@@ -234,6 +270,7 @@ def main() -> int:
     test_registry_for_markets()
     test_venues_and_price_math()
     test_scanner_chain_wiring()
+    test_extra_venues_and_caps()
     test_run_cycles_rotation()
     test_alchemy_policy()
     print(f"\nResults: {passed}/{passed + failed} passed")

@@ -22,10 +22,60 @@ import logging
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from jdl_flash import chain_configs as cc
+from jdl_flash import liquidity
 from jdl_flash import venues
 from jdl_flash.flash_loan_engine import PriceFeed as _EnginePriceFeed
 
 logger = logging.getLogger(__name__)
+
+#: Additional canonical V3-style venues verified on-chain on 2026-12-31:
+#: contract code, ``QuoterV2.factory()`` coherence, pool discovery and live
+#: quotes. Sources: SushiSwap deployment config (sushi-labs/sushi) and
+#: PancakeSwap V3 deployment docs (pancakeswap/pancake-developer).
+_SUSHI_QUOTER = "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e"
+_PANCAKE_FACTORY = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+_PANCAKE_QUOTER = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
+_V3_FEES = (100, 500, 3000, 10000)
+_PANCAKE_FEES = (100, 500, 2500, 10000)
+
+EXTRA_VENUES: Dict[int, Tuple[venues.Venue, ...]] = {
+    1: (
+        venues.Venue("sushi", venues.KIND_V3,
+                     "0xbaceb8ec6b9355dfc0269c18bac9d6e2bdc29c4f",
+                     "0x64e8802fe490fa7cc61d3463958199161bb608a7", _V3_FEES, True),
+        venues.Venue("pancake", venues.KIND_V3,
+                     _PANCAKE_FACTORY, _PANCAKE_QUOTER, _PANCAKE_FEES, True),
+    ),
+    8453: (
+        venues.Venue("sushi", venues.KIND_V3,
+                     "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
+                     _SUSHI_QUOTER, _V3_FEES, True),
+        venues.Venue("pancake", venues.KIND_V3,
+                     _PANCAKE_FACTORY, _PANCAKE_QUOTER, _PANCAKE_FEES, True),
+    ),
+    10: (
+        venues.Venue("sushi", venues.KIND_V3,
+                     "0x9c6522117e2ed1fe5bdb72bb0ed5e3f2bde7dbe0",
+                     _SUSHI_QUOTER, _V3_FEES, True),
+    ),
+    137: (
+        venues.Venue("sushi", venues.KIND_V3,
+                     "0x917933899c6a5F8E37F31E19f92CdBFF7e8FF0e2",
+                     _SUSHI_QUOTER, _V3_FEES, True),
+    ),
+    43114: (
+        venues.Venue("sushi", venues.KIND_V3,
+                     "0x3e603C14aF37EBdaD31709C4f848Fc6aD5BEc715",
+                     _SUSHI_QUOTER, _V3_FEES, True),
+    ),
+    56: (
+        venues.Venue("sushi", venues.KIND_V3,
+                     "0x126555dd55a39328F69400d6aE4F782Bd4C34ABb",
+                     _SUSHI_QUOTER, _V3_FEES, True),
+        venues.Venue("pancake", venues.KIND_V3,
+                     _PANCAKE_FACTORY, _PANCAKE_QUOTER, _PANCAKE_FEES, True),
+    ),
+}
 
 #: Fee tiers probed for the native/stable price pool, deepest-first on the
 #: canonical Uniswap V3 deployments.
@@ -43,6 +93,16 @@ _SLOT0_ABI = (
 
 #: Cached live markets keyed by chain id.
 _MARKETS: Dict[int, Tuple[object, object]] = {}
+
+from jdl_flash.config import env_float
+
+#: Optional conservative cap as a fraction of the executable route's shallower
+#: idle stable reserve. Default 0 (disabled): V3 idle balances understate active
+#: concentrated depth. The primary guard is the real quote impact gate below.
+MAX_POOL_IMPACT_FRAC = env_float("MAX_POOL_IMPACT_FRAC", default=0.0, minimum=0.0)
+#: Maximum round-trip price impact (vs the infinitesimal quoted marginal rate)
+#: accepted by a real chain market. Catches thin/stale pools using real quotes.
+MAX_QUOTE_IMPACT_FRAC = env_float("MAX_QUOTE_IMPACT_FRAC", default=0.05, minimum=0.0)
 
 
 def chain_venue(cfg: cc.ChainConfig) -> venues.Venue:
@@ -67,7 +127,7 @@ def chain_venues(chain_id: int, cfg: cc.ChainConfig) -> List[venues.Venue]:
     """
     if chain_id == 42161:
         return list(venues.VENUES)
-    return [chain_venue(cfg)]
+    return [chain_venue(cfg), *EXTRA_VENUES.get(chain_id, ())]
 
 
 def native_usd_from_sqrt(
@@ -234,6 +294,14 @@ def build_chain_market(chain_id: int):
         inter_token=cfg.wrapped_native,
         base_decimals=cfg.usd_stable_decimals,
     )
+    # Real capital bounds from pool depth + Aave reserve liquidity.
+    caps = liquidity.chain_liquidity_caps(
+        w3, cfg, scanner.pools(), max_impact_frac=MAX_POOL_IMPACT_FRAC)
+    scanner.depth_cap_usd = caps.depth_cap_usd
+    scanner.reserve_cap_usd = caps.reserve_cap_usd
+    scanner.liquidity_caps = caps.as_dict()
+    scanner.max_quote_impact_frac = MAX_QUOTE_IMPACT_FRAC
+    scanner._enforce_quote_impact = MAX_QUOTE_IMPACT_FRAC > 0
     return feed, scanner
 
 

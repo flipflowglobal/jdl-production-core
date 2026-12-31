@@ -246,7 +246,7 @@ def _mask_rpc_url(url: str) -> str:
     return url
 
 MIN_PROFIT_USD   = env_float('MIN_PROFIT_USD', default=0.50, minimum=0.0)
-MAX_LOAN_USD     = env_float('MAX_LOAN_USD', default=500_000.0, minimum=0.0)
+MAX_LOAN_USD     = env_float('MAX_LOAN_USD', default=5_000_000.0, minimum=0.0)
 # Seconds between scan cycles while the market is quiet; FAST_CYCLE_SEC (below)
 # is the floor the cycle shortens to while dislocations are appearing.
 CYCLE_SEC        = env_int('CYCLE_SEC', default=15, minimum=1, maximum=600)
@@ -1431,6 +1431,22 @@ class RealQuoteScanner:
                     lo = mid
         return lo if good_is_lo else hi
 
+    def _roundtrip_impact(self, loan_usdc: float, buy, sell, gross_base: int) -> Optional[float]:
+        """Real-quoted price impact vs the infinitesimal marginal round-trip rate.
+
+        Returns ``max(0, 1 - gross / (m0 * loan))`` where ``m0`` is measured
+        from a small real quote at ``MIN(lo_floor, $100)``, or None if either
+        quote fails. Never uses synthetic depth.
+        """
+        probe_size = min(max(self.SIZE_PROBE_USD, 100.0), max(1.0, loan_usdc))
+        probe = self.roundtrip(probe_size, buy, sell)
+        if probe is None or probe[1] <= 0:
+            return None
+        m0 = (probe[1] / self._base_unit) / probe_size
+        gross = gross_base / self._base_unit
+        expected = m0 * loan_usdc
+        return max(0.0, 1.0 - gross / expected) if expected > 0 else 1.0
+
     def scan_sized_paper(self, hi_usdc: float = None, *, rng=None) -> Optional[Opportunity]:
         """Like scan_sized(), but picks a loan amount that is profitable and varies each simulation.
 
@@ -1442,15 +1458,48 @@ class RealQuoteScanner:
         the profitable range cannot be widened.
         """
         import random as _random
+        from jdl_flash import sizing_math as _sm
         self.last_quote = None
-        hi = MAX_LOAN_USD if hi_usdc is None else hi_usdc
+        self.last_cap_reason = None
         lo_floor = max(self.SIZE_PROBE_USD, float(MIN_LOAN_USD))
+        # Real capital bounds: max notional, paper balance, depth impact budget
+        # and available Aave reserve liquidity (never the business floor itself).
+        requested_hi = MAX_LOAN_USD if hi_usdc is None else float(hi_usdc)
+        hi = _sm.loan_cap(
+            max_loan_usd=MAX_LOAN_USD,
+            paper_balance_usd=requested_hi,
+            depth_cap_usd=getattr(self, 'depth_cap_usd', None),
+            reserve_cap_usd=getattr(self, 'reserve_cap_usd', None),
+        )
         if hi < lo_floor:
+            # Record the real quote at the business floor for observability,
+            # then refuse honestly: no real depth/reserve supports the floor.
+            floor_found = self.best_sized(lo_floor, lo_floor)
+            if floor_found:
+                self._opportunity(floor_found[0], floor_found[1])
+            self.last_cap_reason = (
+                f'real capital cap ${hi:,.2f} below MIN_LOAN_USD ${lo_floor:,.2f} '
+                f'(depth=${getattr(self, "depth_cap_usd", None)}, '
+                f'aave_reserve=${getattr(self, "reserve_cap_usd", None)})')
             return None
         found = self.best_sized(lo_floor, hi)
         if not found:
             return None
         loan_usdc, best = found
+        max_impact = float(getattr(self, 'max_quote_impact_frac', 0.0) or 0.0)
+        enforce_impact = bool(getattr(self, '_enforce_quote_impact', False)) and max_impact > 0
+        if enforce_impact:
+            impact = self._roundtrip_impact(loan_usdc, best[1], best[2], best[3])
+            if impact is not None:
+                # Record the real quote (with its impact) for observability.
+                self._opportunity(loan_usdc, best)
+                if isinstance(self.last_quote, dict):
+                    self.last_quote['quote_impact_frac'] = round(impact, 6)
+                if impact > max_impact:
+                    self.last_cap_reason = (
+                        f'round-trip price impact {impact * 100:.2f}% exceeds '
+                        f'MAX_QUOTE_IMPACT_FRAC {max_impact * 100:.2f}% at ${loan_usdc:,.2f}')
+                    return None
         # Confirm the optimum is actually profitable at the MIN_PROFIT_USD floor.
         if (best[0] / self._base_unit) < MIN_PROFIT_USD:
             # Record the best-sized quote for observability, then reject (not profitable).
@@ -1495,7 +1544,26 @@ class RealQuoteScanner:
         if chosen_loan is None or chosen_best is None:
             # Fallback: known-profitable optimum (profit confirmed above).
             chosen_loan, chosen_best = loan_usdc, best
-        return self._opportunity(chosen_loan, chosen_best)
+        chosen_buy, chosen_sell = chosen_best[1], chosen_best[2]
+        if enforce_impact and (chosen_buy != best[1] or chosen_sell != best[2]):
+            impact = self._roundtrip_impact(chosen_loan, chosen_buy, chosen_sell, chosen_best[3])
+            if impact is not None and impact > max_impact:
+                self._opportunity(chosen_loan, chosen_best)
+                self.last_cap_reason = (
+                    f'round-trip price impact {impact * 100:.2f}% exceeds '
+                    f'MAX_QUOTE_IMPACT_FRAC {max_impact * 100:.2f}% at ${chosen_loan:,.2f}')
+                return None
+        opp = self._opportunity(chosen_loan, chosen_best)
+        if opp is not None and isinstance(self.last_quote, dict):
+            # Real-quote marginal optimum check: m(L) = R'(L)/(1+phi); 1 is optimal.
+            def _gross_usd(size, b=chosen_buy, s=chosen_sell):
+                leg = self.roundtrip(size, b, s)
+                return None if leg is None else leg[1] / self._base_unit
+            mr = _sm.marginal_ratio(_gross_usd, chosen_loan, self._premium_bps,
+                                    delta_usd=max(5.0, 0.001 * chosen_loan))
+            if mr is not None:
+                self.last_quote['marginal_ratio'] = round(mr, 6)
+        return opp
 
     def scan(self, loan_usdc: float = None) -> Optional[Opportunity]:
         self.last_quote = None
@@ -3252,6 +3320,9 @@ class FlashDaemon:
                                       f"MIN_PROFIT_USD=${MIN_PROFIT_USD:g}")
                     else:
                         reason = 'no pool answered with a round-trip quote'
+                    cap_reason = getattr(self.rqs, 'last_cap_reason', None)
+                    if cap_reason:
+                        reason = f'{reason}; {cap_reason}' if reason else cap_reason
                     return finish('NO_EDGE', reason)
                 print(f"  {C.BGREEN}[{ts}]{C.RESET} {C.BOLD}EDGE FOUND{C.RESET}"
                       f"  profit={C.BYELLOW}${opp.profit_usd:.3f}{C.RESET}"

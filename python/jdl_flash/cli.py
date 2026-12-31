@@ -43,6 +43,9 @@ _PACKAGED_TESTS = [
     # Multi-chain dry-run rotation, per-chain price feeds/venues/premium and the
     # Alchemy RPC kill switch.
     "test_multichain_paper.py",
+    # Optimal loan-size math (concave optimum, marginal condition, capital caps,
+    # water-filling split routing).
+    "test_sizing_math.py",
     "test_risk_limits.py",
     "test_gelato_relay.py",
     "test_revenue_reconciliation.py",
