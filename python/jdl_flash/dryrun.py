@@ -142,6 +142,44 @@ __all__ = [
 _CHAIN_NAMES = {42161: "Arbitrum One", 421614: "Arbitrum Sepolia"}
 
 
+def resolve_chains(chains) -> Optional[List[int]]:
+    """Normalize the ``--chains`` option to an ordered chain-id list.
+
+    ``None`` preserves the legacy Arbitrum-only paper market. ``"all"`` /
+    empty use the verified default order. A comma string or sequence of ids
+    (or chain names) is validated against :mod:`chain_configs`; unknown chains
+    raise ``ValueError`` so the CLI exits 2 instead of silently skipping them.
+    """
+    if chains is None:
+        return None
+    from jdl_flash import chain_configs as cc
+
+    if isinstance(chains, str):
+        raw = chains.strip()
+        if raw.lower() in ("", "all", "*"):
+            return cc.default_chain_ids()
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        items = [str(part).strip() for part in chains if str(part).strip()]
+    if not items:
+        return cc.default_chain_ids()
+    by_name = {cfg.name.lower(): cid for cid, cfg in cc.CHAIN_CONFIGS.items()}
+    out: List[int] = []
+    for item in items:
+        cid: Optional[int]
+        try:
+            cid = int(item)
+        except (TypeError, ValueError):
+            cid = by_name.get(item.lower())
+        if cid is None or cc.get_chain_config(cid) is None:
+            raise ValueError(
+                f"unknown or unsupported chain {item!r}; "
+                f"choose from {cc.default_chain_ids()} (or 'all')")
+        if cid not in out:
+            out.append(cid)
+    return out
+
+
 def _validate_cycles(cycles: Any) -> int:
     """Return a valid cycle count, or raise ValueError.
 
@@ -217,28 +255,46 @@ def _relay_note() -> str:
             f"  {why}.\n")
 
 
-def _write_header(out: TextIO, cycles: int, fixed_interval: Optional[float]) -> None:
-    """Human-mode banner: paper mainnet market, configured chain, and no send."""
+def _write_header(out: TextIO, cycles: int, fixed_interval: Optional[float],
+                  chain_ids: Optional[List[int]] = None) -> None:
+    """Human-mode banner: paper market(s), configured chain, and no send."""
     chain = _CHAIN_NAMES.get(engine.CHAIN_ID, f"chain {engine.CHAIN_ID}")
     plan = "continuous until Ctrl+C" if cycles == 0 else f"{cycles} cycle(s)"
     cadence = (f"{fixed_interval:g}s (--interval)" if fixed_interval is not None
                else f"live cadence (base {engine.CYCLE_SEC:g}s, re-read each cycle)")
     contract = engine.CONTRACT or "not required for paper trade (not set)"
+    if chain_ids:
+        from jdl_flash import chain_configs as _cc
+        labels = ", ".join(
+            f"{_cc.get_chain_config(c).name} ({c})" for c in chain_ids
+            if _cc.get_chain_config(c) is not None)
+        market_line = f"paper markets: {labels} — one chain per cycle"
+        bank_line = ("(persistent paper account per chain — not a wallet balance)")
+        sim_line = ("  Each trade quotes the real Aave V3 flash loan (premium read on-chain), both\n"
+                    "  swap legs and live gas; Arbitrum One additionally runs exact mainnet-state\n"
+                    "  execution simulation. Nothing is sent — not broadcast, not realized.\n")
+    else:
+        market_line = "paper market: Arbitrum One (42161)"
+        bank_line = "(persistent paper account on chain 42161 — not a wallet balance)"
+        sim_line = ("  Each trade is executed on live mainnet state (real receiver code, Aave pool, DEX pools and\n"
+                    "  gas) without being sent — not broadcast, not realized, no receiver address needed.\n")
+    title = ("JDL DRY-RUN — live EVM mainnet quotes · paper flash loans + trades · never broadcasts"
+             if chain_ids else
+             "JDL DRY-RUN — live Arbitrum One mainnet quotes · paper trade · never broadcasts")
     out.write(
         "\n"
         "════════════════════════════════════════════════════════════════\n"
-        "  JDL DRY-RUN — live Arbitrum One mainnet quotes · paper trade · never broadcasts\n"
-        f"  configured chain: {chain} ({engine.CHAIN_ID})   paper market: Arbitrum One (42161)\n"
+        f"  {title}\n"
+        f"  configured chain: {chain} ({engine.CHAIN_ID})   {market_line}\n"
         f"  LIVE_EXECUTION: forced OFF for this run   contract: {contract}   route: {engine.execution_route()}\n"
         f"  db: {engine.DB_PATH}\n"
         f"  cycles: {plan}   interval: {cadence}\n"
         f"  simulated paper bankroll: ${engine.PAPER_STARTING_BALANCE_USD:,.2f} starting balance "
-        "(persistent paper account on chain 42161 — not a wallet balance)\n"
-        "  Each trade is executed on live mainnet state (real receiver code, Aave pool, DEX pools and\n"
-        "  gas) without being sent — not broadcast, not realized, no receiver address needed.\n"
+        f"{bank_line}\n"
+        f"{sim_line}"
         "  Paper trades are risk-checked (Beta posterior edge confidence, exponential-utility certainty\n"
         "  equivalent, fractional Kelly with ruin cap, historical-simulation CVaR) and sized against\n"
-        "  the simulated balance; an approved paper decision books its net P&L to that account.\n"
+        "  the simulated balance; an approved paper decision books its net P&L to that chain's account.\n"
         f"{_relay_note()}"
         "  Quotes are observed with dry_run=1 for the learning loop; no tx is sent.\n"
         "════════════════════════════════════════════════════════════════\n"
@@ -469,7 +525,11 @@ def _write_footer(out: TextIO, results: List[Dict[str, Any]], interrupted: bool)
         )
     else:
         out.write("    no real quote was returned, so there is nothing to project.\n")
-    out.write("  PAPER TRADE (simulated from live Arbitrum One mainnet quotes — NOT realized):\n")
+    _footer_chains = {r.get("chain_id") for r in results if isinstance(r, dict) and r.get("chain_id") is not None}
+    _paper_subtitle = ("PAPER TRADE (simulated from live EVM mainnet flash-loan quotes — NOT realized):"
+                       if len(_footer_chains) > 1 else
+                       "PAPER TRADE (simulated from live Arbitrum One mainnet quotes — NOT realized):")
+    out.write(f"  {_paper_subtitle}\n")
     if s["paper_trades"]:
         best_paper = s["paper_best_net_usd"]
         best_text = "n/a" if best_paper is None else f"${best_paper:+,.4f}"
@@ -511,6 +571,26 @@ def _write_footer(out: TextIO, results: List[Dict[str, Any]], interrupted: bool)
         )
     else:
         out.write("    not opened in this run (no cycle completed with a paper balance)\n")
+    # Multi-chain runs keep one persistent paper account per chain; show each
+    # chain's latest snapshot instead of implying a single global balance.
+    chain_accounts: Dict[Any, Dict[str, Any]] = {}
+    for r in results:
+        acct = r.get("paper_account") if isinstance(r, dict) else None
+        cid = r.get("chain_id") if isinstance(r, dict) else None
+        if isinstance(acct, dict) and cid is not None:
+            chain_accounts[cid] = acct
+    if len(chain_accounts) > 1:
+        from jdl_flash import chain_configs as _cc
+        out.write("    per-chain paper balances:\n")
+        for cid in sorted(chain_accounts):
+            acct = chain_accounts[cid]
+            name = (_cc.get_chain_config(int(cid)).name
+                    if _cc.get_chain_config(int(cid)) else f"chain {cid}")
+            out.write(
+                f"      {name:12s} ({cid}): ${float(acct.get('balance_usd', 0.0)):,.2f}"
+                f"   trades={acct.get('trades', 0)}"
+                f"   P&L=${float(acct.get('simulated_pnl_usd', 0.0)):+,.2f}\n"
+            )
     out.write(
         f"  TRAINING: this run's {s['quoted_cycles']} two-leg quote(s), {s['edges']} edge(s) and "
         f"{s['gate_allowed'] + s['gate_denied']} gate decision(s) were recorded with dry_run=1\n"
@@ -552,8 +632,13 @@ async def run_cycles(
     train_report: bool = False,
     training_db: Optional[Any] = None,
     on_result: Optional[Callable[[Dict[str, Any], int], None]] = None,
+    chains: Any = None,
 ) -> List[Dict[str, Any]]:
     """Run real-data mainnet paper-trade cycles and return each structured result.
+
+    ``chains`` selects the EVM paper markets. ``None`` keeps the legacy
+    Arbitrum One-only market; ``"all"`` or a chain-id list rotates one chain
+    per cycle in verified order, each with its own persistent paper account.
 
     Guarantees, for the duration of the whole loop (and restored in
     ``finally`` even on exception/cancellation):
@@ -591,6 +676,7 @@ async def run_cycles(
     """
     cycles_n = _validate_cycles(cycles)
     fixed = _validate_interval(interval)
+    chain_ids = resolve_chains(chains)
     out: TextIO = stream if stream is not None else sys.stdout
 
     prev_live = engine.LIVE_EXEC
@@ -608,13 +694,42 @@ async def run_cycles(
         else:
             d = daemon
 
-        restore_paper = engine.prepare_paper_market(d)
+        saved_market = None
+        if chain_ids is None:
+            restore_paper = engine.prepare_paper_market(d)
+        else:
+            # Capture the market the caller installed (production daemon or an
+            # injected test market) so an in-cycle OFFLINE rebuild that swaps
+            # feed/scanner is still undone in finally.
+            if all(hasattr(d, a) for a in ("feed", "rqs")):
+                saved_market = (
+                    d.feed, d.rqs,
+                    bool(getattr(d, "_announced", False)),
+                    int(getattr(d, "paper_chain_id", 42161) or 42161),
+                )
+
+            def restore_paper() -> None:
+                engine.restore_paper_chains(d)
+                if saved_market is not None:
+                    feed, rqs, announced, paper_cid = saved_market
+                    d.feed = feed
+                    d.rqs = rqs
+                    try:
+                        d._announced = announced
+                        d.paper_chain_id = paper_cid
+                    except Exception:
+                        pass
 
         if not json_mode:
-            _write_header(out, cycles_n, fixed)
+            _write_header(out, cycles_n, fixed, chain_ids=chain_ids)
             header_written = True
 
         while cycles_n == 0 or len(results) < cycles_n:
+            if chain_ids is not None:
+                cid = chain_ids[len(results) % len(chain_ids)]
+                # Returns False for injected single-market test feeds; those
+                # keep their own chain id and scanner untouched.
+                engine.select_paper_chain(d, cid)
             rqs = d.rqs
             if hasattr(rqs, "force_dry_run"):
                 if not any(obj is rqs for obj, _ in touched):
@@ -669,6 +784,7 @@ def run(
     train_report: bool = False,
     training_db: Optional[Any] = None,
     on_result: Optional[Callable[[Dict[str, Any], int], None]] = None,
+    chains: Any = None,
 ) -> List[Dict[str, Any]]:
     """Synchronous entry point: ``asyncio.run(run_cycles(...))``.
 
@@ -679,7 +795,7 @@ def run(
     return asyncio.run(
         run_cycles(cycles=cycles, interval=interval, json_mode=json_mode,
                    daemon=daemon, stream=stream, train_report=train_report,
-                   training_db=training_db, on_result=on_result)
+                   training_db=training_db, on_result=on_result, chains=chains)
     )
 
 
@@ -703,6 +819,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="after the run, print the read-only learning snapshot (what was learned); "
              "in --json mode it goes to stderr so stdout stays NDJSON",
     )
+    parser.add_argument(
+        "--chains", default="all", metavar="IDS",
+        help="comma-separated EVM chain ids/names to paper-trade, or 'all' "
+             "(default: all verified chains, one per cycle; '42161' = Arbitrum only)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -723,7 +844,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_cli(cycles: int, interval: Optional[float], json_mode: bool,
-            train_report: bool = False) -> int:
+            train_report: bool = False, chains: Any = None) -> int:
     """CLI behaviour shared by ``jdl dryrun`` and ``python -m jdl_flash.dryrun``.
 
     Exit codes: 0 done or interrupted with Ctrl+C; 2 invalid arguments.
@@ -731,8 +852,9 @@ def run_cli(cycles: int, interval: Optional[float], json_mode: bool,
     try:
         _validate_cycles(cycles)
         _validate_interval(interval)
+        chain_ids = resolve_chains(chains)
         run(cycles=cycles, interval=interval, json_mode=json_mode,
-            train_report=train_report)
+            train_report=train_report, chains=chain_ids)
     except ValueError as exc:
         print(f"jdl dryrun: error: {exc}", file=sys.stderr)
         return 2
@@ -746,7 +868,8 @@ def run_cli(cycles: int, interval: Optional[float], json_mode: bool,
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return run_cli(args.cycles, args.interval, args.json_mode, args.train_report)
+    return run_cli(args.cycles, args.interval, args.json_mode,
+                   args.train_report, getattr(args, "chains", "all"))
 
 
 if __name__ == "__main__":

@@ -40,6 +40,9 @@ _PACKAGED_TESTS = [
     # EVM chain registry used by the scanner/executor (chain ids, Aave V3 pools,
     # Uniswap venues, token addresses/decimals) and chain-aware scanner wiring.
     "test_chain_configs.py",
+    # Multi-chain dry-run rotation, per-chain price feeds/venues/premium and the
+    # Alchemy RPC kill switch.
+    "test_multichain_paper.py",
     "test_risk_limits.py",
     "test_gelato_relay.py",
     "test_revenue_reconciliation.py",
@@ -177,10 +180,12 @@ def cmd_swarm(_args: argparse.Namespace) -> int:
 
 
 def cmd_dryrun(args: argparse.Namespace) -> int:
-    """`jdl dryrun` — mainnet paper-trade cycles with execution forced off; never broadcasts."""
+    """`jdl dryrun` — multi-chain mainnet paper-trade cycles; never broadcasts."""
     from jdl_flash import dryrun
 
-    return dryrun.run_cli(args.cycles, args.interval, args.json_mode, args.train_report)
+    return dryrun.run_cli(
+        args.cycles, args.interval, args.json_mode, args.train_report,
+        getattr(args, "chains", "all"))
 
 
 def cmd_training(args: argparse.Namespace) -> int:

@@ -3,33 +3,55 @@ chain_configs.py — canonical EVM chain configs for JDL flash-loan arbitrage.
 
 Scope
 -----
-This module provides real, canonical on-chain addresses/config for EVM chains
-that fit the engine architecture: Aave V3 flash loans + Uniswap V3-style
-quoting/swaps + EVM receiver execution.
+Real, canonical on-chain addresses/config for EVM chains that fit the engine
+architecture: Aave V3 flash loans + Uniswap V3-style quoting/swaps + an EVM
+receiver.
 
-What "wired" means here
------------------------
-- Chain metadata and canonical addresses are provided for scanner/executor
-  configuration.
-- Actual scanning requires a working RPC for that chain and pool discovery on
-  that chain's venues.
-- Actual live execution requires a deployed NexusFlashReceiver on that chain.
+Every address in this registry was verified on-chain from this device against
+a public RPC on 2026-12-31:
+
+* ``eth_chainId`` matches the registry id;
+* ``eth_getCode`` returns contract bytecode for the Aave Pool, V3 factory,
+  QuoterV2, wrapped native token and USD stable;
+* the QuoterV2 ``factory()`` return equals the registered factory;
+* ``factory.getPool(stable, wrapped, fee)`` returns a non-zero pool for the
+  listed fee tiers (where the venue has liquidity);
+* the stable/wrapped token decimals were read with ``decimals()``;
+* the Aave V3 Pool ``FLASHLOAN_PREMIUM_TOTAL()`` returned 5 bps on every chain.
+
+What "wired" means
+------------------
+- Chain metadata, public RPC endpoints and canonical addresses are consumed by
+  ``chain_markets.py`` to build a real per-chain quote scanner.
+- Dry-run paper cycles therefore quote and loan-simulate on EVERY chain in
+  :data:`DEFAULT_CHAIN_ORDER` using live public RPC data.
+- Exact EVM bytecode execution simulation (``mainnet_sim``) is implemented for
+  Arbitrum One only; other chains return real quote/loan/gas estimates marked
+  ``QUOTE_ESTIMATE`` until a chain-specific receiver + state simulation is
+  deployed. Live broadcasting additionally requires a deployed receiver.
 - Profit is never guaranteed; quotes are real only when fetched from live RPC.
 
 Notes
 -----
-- Addresses are canonical protocol/token addresses (Aave V3 Pool, Uniswap V3
-  factory/quoter, wrapped native token, native USDC where applicable).
-- Token decimals/symbols are included for clarity; callers must still validate
-  decimals from chain when executing.
-- Solana/Bitcoin are intentionally not included (non-EVM / different stack).
+- On Polygon the gas token is POL and on Avalanche it is AVAX, so the
+  "wrapped native" intermediate/gas token is WPOL / WAVAX (not bridged WETH).
+- BNB Chain's dominant V3 venue is PancakeSwap; the registered Uniswap V3
+  deployment is real but thin. Additional venues live in ``chain_venues.py``.
+- Solana/Bitcoin are intentionally absent (non-EVM / different stack).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, Optional
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
 
-__all__ = ["ChainConfig", "CHAIN_CONFIGS", "get_chain_config", "list_chain_ids"]
+__all__ = [
+    "ChainConfig",
+    "CHAIN_CONFIGS",
+    "DEFAULT_CHAIN_ORDER",
+    "get_chain_config",
+    "list_chain_ids",
+    "default_chain_ids",
+]
 
 
 @dataclass(frozen=True)
@@ -46,6 +68,12 @@ class ChainConfig:
     usd_stable_decimals: int
     native_symbol: str
     tier: str  # high_liquidity | medium_liquidity | emerging
+    #: Verified public JSON-RPC endpoints (no Alchemy/keyed provider).
+    rpc_urls: Tuple[str, ...] = field(default_factory=tuple)
+    #: Aave V3 flash-loan premium paid by the borrower, in basis points.
+    flash_premium_bps: int = 5
+    #: Human-readable venue label for the registered V3 deployment.
+    venue_name: str = "uniswap"
 
 
 CHAIN_CONFIGS: Dict[int, ChainConfig] = {
@@ -62,6 +90,11 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
         usd_stable_decimals=6,
         native_symbol="ETH",
         tier="high_liquidity",
+        rpc_urls=(
+            "https://ethereum-rpc.publicnode.com",
+            "https://eth.llamarpc.com",
+            "https://rpc.ankr.com/eth",
+        ),
     ),
     42161: ChainConfig(
         chain_id=42161,
@@ -76,6 +109,11 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
         usd_stable_decimals=6,
         native_symbol="ETH",
         tier="high_liquidity",
+        rpc_urls=(
+            "https://arbitrum-one-rpc.publicnode.com",
+            "https://arbitrum.drpc.org",
+            "https://arb1.arbitrum.io/rpc",
+        ),
     ),
     8453: ChainConfig(
         chain_id=8453,
@@ -90,6 +128,11 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
         usd_stable_decimals=6,
         native_symbol="ETH",
         tier="high_liquidity",
+        rpc_urls=(
+            "https://base-rpc.publicnode.com",
+            "https://mainnet.base.org",
+            "https://base.drpc.org",
+        ),
     ),
     10: ChainConfig(
         chain_id=10,
@@ -104,6 +147,11 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
         usd_stable_decimals=6,
         native_symbol="ETH",
         tier="high_liquidity",
+        rpc_urls=(
+            "https://optimism-rpc.publicnode.com",
+            "https://mainnet.optimism.io",
+            "https://optimism.drpc.org",
+        ),
     ),
     137: ChainConfig(
         chain_id=137,
@@ -111,13 +159,19 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
         aave_v3_pool="0x794a61358D6845594F94dc1DB02A252b5b4814aD",
         uniswap_v3_factory="0x1F98431c8aD98523631AE4a59f267346ea31F984",
         uniswap_v3_quoter_v2="0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
-        wrapped_native="0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619",
-        wrapped_native_symbol="WETH",
+        # WPOL is the wrapped gas token; bridged WETH is not the gas asset.
+        wrapped_native="0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270",
+        wrapped_native_symbol="WPOL",
         usd_stable="0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
         usd_stable_symbol="USDC",
         usd_stable_decimals=6,
         native_symbol="POL",
         tier="high_liquidity",
+        rpc_urls=(
+            "https://polygon-bor-rpc.publicnode.com",
+            "https://polygon-rpc.com",
+            "https://polygon.drpc.org",
+        ),
     ),
     43114: ChainConfig(
         chain_id=43114,
@@ -125,13 +179,19 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
         aave_v3_pool="0x794a61358D6845594F94dc1DB02A252b5b4814aD",
         uniswap_v3_factory="0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD",
         uniswap_v3_quoter_v2="0xbe0F5544EC67e9B3b2D979aaA43f18Fd87E6257F",
-        wrapped_native="0x49D5c2BdFfac6CE2BFdB6640F4F80f226bc10bAB",
-        wrapped_native_symbol="WETH.e",
+        # WAVAX is the wrapped gas token; WETH.e is not the gas asset.
+        wrapped_native="0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7",
+        wrapped_native_symbol="WAVAX",
         usd_stable="0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
         usd_stable_symbol="USDC",
         usd_stable_decimals=6,
         native_symbol="AVAX",
         tier="medium_liquidity",
+        rpc_urls=(
+            "https://avalanche-c-chain-rpc.publicnode.com",
+            "https://api.avax.network/ext/bc/C/rpc",
+            "https://avalanche.drpc.org",
+        ),
     ),
     56: ChainConfig(
         chain_id=56,
@@ -141,20 +201,37 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
         uniswap_v3_quoter_v2="0x78D78E420Da98ad378D7799bE8f4AF69033EB077",
         wrapped_native="0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",
         wrapped_native_symbol="WBNB",
+        # Binance-Peg USDC on BNB Chain uses 18 decimals (verified on-chain).
         usd_stable="0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d",
         usd_stable_symbol="USDC",
         usd_stable_decimals=18,
         native_symbol="BNB",
         tier="high_liquidity",
+        rpc_urls=(
+            "https://bsc-rpc.publicnode.com",
+            "https://bsc-dataseed.binance.org",
+            "https://bsc.drpc.org",
+        ),
     ),
 }
 
+#: Scan order for multi-chain dry-runs: the deepest, most battle-tested market
+#: first, then the remaining verified chains.
+DEFAULT_CHAIN_ORDER: Tuple[int, ...] = (42161, 1, 8453, 10, 137, 43114, 56)
+
 
 def get_chain_config(chain_id: int) -> Optional[ChainConfig]:
+    """Return the immutable config for ``chain_id``, or None when unsupported."""
     if isinstance(chain_id, bool) or not isinstance(chain_id, int):
         return None
     return CHAIN_CONFIGS.get(chain_id)
 
 
-def list_chain_ids() -> list[int]:
+def list_chain_ids() -> List[int]:
+    """Every configured chain id, sorted ascending."""
     return sorted(CHAIN_CONFIGS)
+
+
+def default_chain_ids() -> List[int]:
+    """The canonical dry-run scan order (see :data:`DEFAULT_CHAIN_ORDER`)."""
+    return list(DEFAULT_CHAIN_ORDER)

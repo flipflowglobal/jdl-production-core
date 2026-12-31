@@ -1434,8 +1434,9 @@ def test_real_sepolia_config_offline_paper_cycle():
                   "cycle result is OFFLINE on paper chain 42161 with no paper trade",
                   str(res))
             check(d.errors == 1, "OFFLINE increments the daemon error counter")
-            check(len(paper_w3_calls) == 2,
-                  "prepare and the OFFLINE rebuild both retry the mainnet paper RPC",
+            check(len(paper_w3_calls) == 1,
+                  "the all-chain runner's OFFLINE rebuild retries the mainnet paper RPC "
+                  "(the separate legacy prepare pass is skipped under chain rotation)",
                   str(paper_w3_calls))
             check(d.feed is old_feed and d.rqs is old_rqs
                   and old_rqs.force_dry_run is False

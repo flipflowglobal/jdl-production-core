@@ -174,6 +174,22 @@ def configured_rpc_endpoints(env: Mapping[str, str]) -> List[str]:
     return eps
 
 
+def alchemy_disabled(env: Mapping[str, str]) -> bool:
+    """True when the operator forbids Alchemy endpoints (RPC_DISABLE_ALCHEMY=1).
+
+    Any truthy value (1/true/yes/on) disables them. This filters BOTH the
+    key-derived ``*.alchemy.com`` URLs and an explicit Alchemy URL placed in
+    ``RPC_URL``/``RPC_URLn``, so a stale key or URL can never be selected.
+    """
+    raw = (env.get("RPC_DISABLE_ALCHEMY", "") or env.get("RPC_NO_ALCHEMY", "")).strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _is_alchemy_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "alchemy.com" in low or "alchemyapi.io" in low or "g.alchemy.com" in low
+
+
 def build_rpc_endpoints(env: Mapping[str, str]) -> List[str]:
     """The de-duplicated RPC URL list for the configured chain, in the order the
     engine tries them. Pass os.environ (engine) or a parsed .env dict (integrate).
@@ -183,6 +199,8 @@ def build_rpc_endpoints(env: Mapping[str, str]) -> List[str]:
     publics = public_rpc_endpoints(chain_id)
     public_set = set(publics)
     eps = configured_rpc_endpoints(env)
+    if alchemy_disabled(env):
+        eps = [url for url in eps if not _is_alchemy_url(url)]
 
     # De-duplicate the user's endpoints, DROPPING any that equal a built-in
     # public endpoint, then append the full public pool in canonical order.

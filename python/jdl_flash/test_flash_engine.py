@@ -841,7 +841,7 @@ async def test_paper_engine_account_failures_and_caps():
     saved = {k: getattr(_engine, k) for k in (
         'DB_PATH', 'LIVE_EXEC', 'WEB3_OK', 'CONTRACT', 'GELATO_ENABLED',
         'MAXIMISE_REVENUE', 'MIN_PROFIT_USD', 'REAL_LOAN_USD',
-        'MAX_LOAN_USD', 'PAPER_STARTING_BALANCE_USD')}
+        'MAX_LOAN_USD', 'MIN_LOAN_USD', 'PAPER_STARTING_BALANCE_USD')}
     try:
         _engine.LIVE_EXEC = True
         _engine.WEB3_OK = False
@@ -850,6 +850,10 @@ async def test_paper_engine_account_failures_and_caps():
         _engine.MIN_PROFIT_USD = 0.5
         _engine.REAL_LOAN_USD = 1000.0
         _engine.MAX_LOAN_USD = 500000.0
+        # This suite pins sub-$1k paper balances to test the notional cap; the
+        # production $10,000 loan floor is covered in test_dryrun.py and must not
+        # block these cap-mechanics fixtures.
+        _engine.MIN_LOAN_USD = 0.0
 
         # 1. Account-open failure returns ERROR and never touches the market.
         _engine.DB_PATH = db_err

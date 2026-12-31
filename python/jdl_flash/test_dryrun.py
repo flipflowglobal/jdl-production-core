@@ -1394,7 +1394,7 @@ def test_run_sync_and_cli():
         dryrun.run = fake_run
         check(dryrun.run_cli(2, 0.5, True) == 0
               and calls == [{"cycles": 2, "interval": 0.5, "json_mode": True,
-                             "train_report": False}],
+                             "train_report": False, "chains": None}],
               "run_cli forwards validated args to run() and returns 0", str(calls))
 
         def _interrupt(**kwargs):
@@ -2271,6 +2271,8 @@ def test_paper_loan_amount_profitable_and_varies():
         s.inter_token = "0xweth"
         s.base_decimals = 6
         s._base_unit = 10**6
+        s._premium_bps = 5
+        s._venues = None
         s._direct = True
         s.last_quote = None
         s.force_dry_run = True

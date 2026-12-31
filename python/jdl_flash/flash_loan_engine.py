@@ -1141,10 +1141,16 @@ class RealQuoteScanner:
 
     def __init__(self, feed: 'PriceFeed', pools=None, contract: Optional[str] = None,
                  chain_id: Optional[int] = None, base_token: Optional[str] = None,
-                 inter_token: Optional[str] = None, base_decimals: Optional[int] = None):
+                 inter_token: Optional[str] = None, base_decimals: Optional[int] = None,
+                 venues=None, premium_bps: int = 5):
         self.feed   = feed
         self.quoter = UniV3Quoter(feed._w3)
         self._pools = list(pools) if pools is not None else None
+        # Chain-specific V3 venues (None = the Arbitrum default VENUES list).
+        self._venues = list(venues) if venues is not None else None
+        # Aave V3 flash premium actually charged by this chain's Pool (verified
+        # on-chain; 5 bps on every currently configured chain).
+        self._premium_bps = int(premium_bps) if isinstance(premium_bps, (int, float)) and premium_bps >= 0 else 5
         self._contract = CONTRACT if contract is None else contract
         if chain_id is None:
             chain_id = getattr(feed, 'chain_id', None)
@@ -1192,7 +1198,8 @@ class RealQuoteScanner:
                 return []
             found = venues.discover_pools(
                 lambda tx: w3.eth.call(tx), self.base_token, self.inter_token,
-                liquidity_token=self.base_token, min_liquidity_raw=int(self.MIN_POOL_USDC * self._base_unit))
+                liquidity_token=self.base_token, min_liquidity_raw=int(self.MIN_POOL_USDC * self._base_unit),
+                venues=self._venues if self._venues is not None else venues.VENUES)
             if not found:
                 return []                # RPC trouble: try again next cycle
             self._pools = found
@@ -1229,17 +1236,24 @@ class RealQuoteScanner:
         outs, w3 = [None] * len(asks), self.quoter._w3
         try:
             from jdl_flash.fx_engine import multicall
-            calls = [self._ARB_BLOCK]
+            # ArbSys.arbBlockNumber() (0x...64) only exists on Arbitrum; on other
+            # chains the batch is quoted against latest without a pinned block.
+            arb_block = self.chain_id == PAPER_MAINNET_CHAIN_ID
+            calls = [self._ARB_BLOCK] if arb_block else []
             for pool, token_in, token_out, amount in asks:
                 tx = pool.quote_tx(token_in, token_out, int(amount))
                 calls.append((tx['to'], bytes.fromhex(tx['data'][2:])))
-            (ok, head), *replies = multicall(
+            replies = multicall(
                 lambda to, data: bytes(w3.eth.call(
                     {'to': _w3_cs(to), 'data': '0x' + data.hex()},
                     block_identifier='latest' if block is None else block)), calls)
-            if block is None and ok and len(head) >= 32:
-                block = int.from_bytes(head[:32], 'big')
-            outs = [venues.parse_quote(raw) if good else None for good, raw in replies]
+            if arb_block:
+                (ok, head), *quote_replies = replies
+                if block is None and ok and len(head) >= 32:
+                    block = int.from_bytes(head[:32], 'big')
+            else:
+                quote_replies = replies
+            outs = [venues.parse_quote(raw) if good else None for good, raw in quote_replies]
         except Exception as ex:
             logging.info(f'batched quotes unavailable, asking one by one: {type(ex).__name__}')
         return [out if out else self.quote_pool(*ask) for out, ask in zip(outs, asks)], block
@@ -1250,7 +1264,7 @@ class RealQuoteScanner:
         usdc_out, weth_out) in base units after Aave's 0.05% premium, or None if
         either pool gave no quote."""
         amount_in = int(loan_usdc * self._base_unit)            # base stable in native units
-        aave_fee  = amount_in * 5 // 10000          # Aave V3 flash premium = 0.05%
+        aave_fee  = amount_in * self._premium_bps // 10000       # Aave V3 flash premium (chain bps)
         weth_out = self.quote_pool(buy, self.base_token, self.inter_token, amount_in)
         if not weth_out:
             return None
@@ -1268,7 +1282,7 @@ class RealQuoteScanner:
         grows with the WETH put in, so its best buy pool is simply the one (other
         than itself) that turns the loan into the most WETH."""
         amount_in = int(loan_usdc * self._base_unit)
-        aave_fee  = amount_in * 5 // 10000
+        aave_fee  = amount_in * self._premium_bps // 10000
         pools = self.pools()
         quotes, block = self.quote_pools(
             [(p, self.base_token, self.inter_token, amount_in) for p in pools])
@@ -1513,7 +1527,7 @@ class RealQuoteScanner:
         is_dry = (not LIVE_EXEC) or forced_dry
         is_live = bool(LIVE_EXEC) and not forced_dry
         amount_in = int(loan_usdc * self._base_unit)
-        aave_premium_usd = (amount_in * 5 // 10000) / self._base_unit
+        aave_premium_usd = (amount_in * self._premium_bps // 10000) / self._base_unit
         usdc_out_usd = usdc_out / self._base_unit
         self.last_quote = {
             'route': route, 'loan_usd': loan_usdc, 'profit_usd': profit_usd,
@@ -1645,6 +1659,58 @@ def prepare_paper_market(daemon):
         daemon._announced = orig_announced
 
     return restore
+
+
+def select_paper_chain(daemon, chain_id: int) -> bool:
+    """Rotate a real daemon's dry-run paper market to ``chain_id``.
+
+    The original feed/scanner/announcement/chain are captured once so
+    :func:`restore_paper_chains` can put the daemon back exactly. Custom/test
+    daemons without a real :class:`RealQuoteScanner` are left untouched and
+    ``False`` is returned (the caller still records the intended chain id).
+    """
+    if not isinstance(chain_id, int) or isinstance(chain_id, bool) or chain_id <= 0:
+        return False
+    if not isinstance(daemon, FlashDaemon):
+        return False
+    if not isinstance(getattr(daemon, "rqs", None), RealQuoteScanner):
+        return False
+    if getattr(daemon, "_chain_orig", None) is None:
+        # Only rotate a real PriceFeed-backed production daemon. Tests and
+        # embedders inject deterministic offline feed doubles (not PriceFeed
+        # subclasses) with a scanner already pointed at their market; swapping
+        # those for a live chain market would destroy the injected scenario.
+        if not isinstance(getattr(daemon, "feed", None), PriceFeed):
+            try:
+                daemon.paper_chain_id = PAPER_MAINNET_CHAIN_ID
+            except Exception:
+                pass
+            return False
+        daemon._chain_orig = (
+            daemon.feed, daemon.rqs, bool(getattr(daemon, "_announced", False)),
+            int(getattr(daemon, "paper_chain_id", PAPER_MAINNET_CHAIN_ID)),
+        )
+    from jdl_flash import chain_markets
+
+    feed, scanner = chain_markets.get_market(chain_id)
+    daemon.feed = feed
+    daemon.rqs = scanner
+    daemon.paper_chain_id = chain_id
+    daemon._announced = False
+    return True
+
+
+def restore_paper_chains(daemon) -> None:
+    """Undo every :func:`select_paper_chain` rotation on ``daemon``."""
+    orig = getattr(daemon, "_chain_orig", None)
+    if orig is None:
+        return
+    feed, rqs, announced, chain_id = orig
+    daemon.feed = feed
+    daemon.rqs = rqs
+    daemon._announced = announced
+    daemon.paper_chain_id = chain_id
+    daemon._chain_orig = None
 
 
 # ─────────────────────────────────────────────
@@ -2538,7 +2604,7 @@ def _paper_trade_result(result: Dict[str, object]) -> Optional[Dict[str, object]
         'live_loan_usd': live_loan,
         'execution': execution,
         **quote_values,
-        'chain_id': PAPER_MAINNET_CHAIN_ID,
+        'chain_id': int(result.get('chain_id') or PAPER_MAINNET_CHAIN_ID),
         'route': str(route or ''),
         'loan_usd': loan,
         'aave_premium_usd': premium,
@@ -2566,7 +2632,8 @@ def _paper_gap(edge: Dict[str, object]) -> set:
 
 
 def _apply_paper_decision(result: Dict[str, object], paper: Dict[str, object],
-                          taken: Optional[set] = None) -> Optional[Dict[str, object]]:
+                          taken: Optional[set] = None,
+                          chain_id: int = PAPER_MAINNET_CHAIN_ID) -> Optional[Dict[str, object]]:
     """Run the risk-adjusted paper decision and book an approved trade.
 
     Reads the simulated balance from ``result['paper_account']`` and the real
@@ -2618,7 +2685,7 @@ def _apply_paper_decision(result: Dict[str, object], paper: Dict[str, object],
         try:
             from jdl_flash import learning_loop as _ll
             history = _ll.recent_quote_nets(
-                route=route, chain_id=PAPER_MAINNET_CHAIN_ID, limit=200,
+                route=route, chain_id=chain_id, limit=200,
                 db_path=DB_PATH)
         except Exception as ex:
             logging.warning(f'paper decision history: {ex}')
@@ -2725,7 +2792,9 @@ def _paper_trade_line(paper: Dict[str, object],
     def raw(v, digits=6):
         n = _finite_number(v)
         return 'n/a' if n is None else f"{n:,.{digits}f}"
-    head = (f"PAPER TRADE — Arbitrum One mainnet (42161), simulated: status={paper['status']}  "
+    paper_cid = int(paper.get('chain_id') or PAPER_MAINNET_CHAIN_ID)
+    paper_name = (EVM_CHAIN_CONFIGS.get(paper_cid, {}) or {}).get('name') or f'chain {paper_cid}'
+    head = (f"PAPER TRADE — {paper_name} mainnet ({paper_cid}), simulated: status={paper['status']}  "
             f"route={paper.get('route') or '-'}  loan=${paper.get('loan_usd') or 0:,.2f}  "
             f"premium={usd('aave_premium_usd', 6)}  usdc_out={raw(paper.get('usdc_out_usd'), 6)}  ")
     ex = paper.get('execution') if isinstance(paper.get('execution'), dict) else {}
@@ -2786,6 +2855,10 @@ class FlashDaemon:
         self.rqs     = RealQuoteScanner(self.feed)
         self.mainnet_sim = None    # MainnetSimulator, built by the first dry-run trade
         self.paper_taken: set = set()   # pools whose price gap a paper trade already used
+        # Chain the current dry-run paper market prices (Arbitrum One default;
+        # the multi-chain rotator swaps this per cycle).
+        self.paper_chain_id: int = PAPER_MAINNET_CHAIN_ID
+        self._chain_orig = None
         self.risk    = build_risk_governor()
         self.running = False
         self.cycle   = 0
@@ -2926,6 +2999,13 @@ class FlashDaemon:
         a simulator fault is reported as UNAVAILABLE and the cycle carries on."""
         if opp is None:
             return None
+        # Exact receiver-bytecode state simulation is implemented for Arbitrum
+        # One only. Other chains keep real quote/loan/gas estimates (honest
+        # QUOTE_ESTIMATE) until a chain-specific receiver + simulator exists.
+        sim_chain = int(getattr(self, 'paper_chain_id', PAPER_MAINNET_CHAIN_ID)
+                       or PAPER_MAINNET_CHAIN_ID)
+        if sim_chain != PAPER_MAINNET_CHAIN_ID:
+            return None
         try:
             from jdl_flash import mainnet_sim
             if self.mainnet_sim is None:
@@ -2982,7 +3062,9 @@ class FlashDaemon:
             self.cycle += 1
             ts      = datetime.now().strftime('%H:%M:%S')
             market_chain = self._market_chain_id()
-            result_chain = PAPER_MAINNET_CHAIN_ID if dry_run else market_chain
+            paper_cid = int(getattr(self, 'paper_chain_id', PAPER_MAINNET_CHAIN_ID)
+                            or PAPER_MAINNET_CHAIN_ID)
+            result_chain = paper_cid if dry_run else market_chain
             result: Dict[str, object] = {
                 'cycle': self.cycle, 'ts': time.time(), 'time': ts,
                 'chain_id': result_chain, 'dry_run': bool(dry_run),
@@ -3000,7 +3082,7 @@ class FlashDaemon:
                     result['paper_trade'] = paper
                     decision = None
                     if isinstance(paper, dict):
-                        decision = _apply_paper_decision(result, paper, self.paper_taken)
+                        decision = _apply_paper_decision(result, paper, self.paper_taken, chain_id=paper_cid)
                     if verbose and isinstance(paper, dict) and mode in ('NO_EDGE', 'DRY'):
                         account = (result.get('paper_account')
                                    if isinstance(result.get('paper_account'), dict) else None)
@@ -3016,7 +3098,7 @@ class FlashDaemon:
                     try:
                         from jdl_flash import paper_account as _pa
                         acct = _pa.get_account(
-                            chain_id=PAPER_MAINNET_CHAIN_ID,
+                            chain_id=paper_cid,
                             starting_balance_usd=PAPER_STARTING_BALANCE_USD,
                             db_path=DB_PATH)
                     except Exception as ex:
@@ -3128,13 +3210,20 @@ class FlashDaemon:
                         # fall back to an explicitly offline 42161 pair so the next
                         # cycle still reports OFFLINE instead of TESTNET.
                         reset_paper_w3()
-                        new_feed = build_paper_market()
-                        if new_feed is not None:
-                            self.feed = new_feed
-                            self.rqs = RealQuoteScanner(
-                                new_feed, contract='', chain_id=PAPER_MAINNET_CHAIN_ID)
+                        if paper_cid == PAPER_MAINNET_CHAIN_ID:
+                            new_feed = build_paper_market()
+                            if new_feed is not None:
+                                self.feed = new_feed
+                                self.rqs = RealQuoteScanner(
+                                    new_feed, contract='', chain_id=PAPER_MAINNET_CHAIN_ID)
+                            else:
+                                self.feed, self.rqs = offline_paper_market()
                         else:
-                            self.feed, self.rqs = offline_paper_market()
+                            from jdl_flash import chain_markets
+                            chain_markets.reset_market(paper_cid)
+                            self.feed, self.rqs = chain_markets.build_chain_market(paper_cid)
+                        self.paper_chain_id = paper_cid
+                        self._announced = False
                     else:
                         reset_w3()                 # drop dead connection → next cycle re-runs failover
                         self.feed = PriceFeed()    # rebuild feed against the next endpoint
@@ -3323,8 +3412,16 @@ class FlashDaemon:
                 elif dry_run:
                     # Never broadcast: build calldata to prove the execution path
                     # when web3 is available (even without a deployed contract).
-                    calldata_hex = build_initiate_calldata(opp) if WEB3_OK else None
-                    cal = _calldata_result(calldata_hex)
+                    # The packaged calldata/receiver ABI is Arbitrum-addressed; on
+                    # other chains report the missing chain deployment honestly
+                    # instead of emitting calldata that targets the wrong chain.
+                    if paper_cid != PAPER_MAINNET_CHAIN_ID:
+                        cal = _calldata_result(None)
+                        cal['error'] = (f'receiver/calldata not deployed for chain {paper_cid}; '
+                                        f'real quote + Aave loan simulation only (QUOTE_ESTIMATE)')
+                    else:
+                        calldata_hex = build_initiate_calldata(opp) if WEB3_OK else None
+                        cal = _calldata_result(calldata_hex)
                     result['calldata'] = cal
                     mode = 'DRY'
                     gate_ok = gate is not None and gate.allowed

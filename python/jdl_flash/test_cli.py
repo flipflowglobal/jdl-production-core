@@ -196,13 +196,13 @@ def main():
     real_run_cli = dryrun_mod.run_cli
     dryrun_calls = []
     try:
-        dryrun_mod.run_cli = lambda cycles, interval, json_mode, train_report=False: (
-            dryrun_calls.append((cycles, interval, json_mode, train_report)) or 7
+        dryrun_mod.run_cli = lambda cycles, interval, json_mode, train_report=False, chains="all": (
+            dryrun_calls.append((cycles, interval, json_mode, train_report, chains)) or 7
         )
         rc = cli.cmd_dryrun(SimpleNamespace(cycles=3, interval=1.5, json_mode=True,
-                                           train_report=True))
-        check(rc == 7 and dryrun_calls == [(3, 1.5, True, True)],
-              "cmd_dryrun forwards cycles/interval/json/train_report to dryrun.run_cli: "
+                                           train_report=True, chains="42161"))
+        check(rc == 7 and dryrun_calls == [(3, 1.5, True, True, "42161")],
+              "cmd_dryrun forwards cycles/interval/json/train_report/chains to dryrun.run_cli: "
               + str((rc, dryrun_calls)))
     finally:
         dryrun_mod.run_cli = real_run_cli

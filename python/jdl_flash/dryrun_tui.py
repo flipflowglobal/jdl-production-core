@@ -1152,13 +1152,18 @@ def _default_daemon() -> Any:
 async def _default_runner(*, cycles: int, interval: Optional[float], daemon: Any,
                           on_result: Callable[[Dict[str, Any], int], None]
                           ) -> List[Dict[str, Any]]:
-    """Run the real dry-run loop, discarding its own human banner/footer."""
+    """Run the real dry-run loop, discarding its own human banner/footer.
+
+    Rotates every verified EVM chain (one chain per cycle) so the page's
+    rows cover Arbitrum, Ethereum, Base, Optimism, Polygon, Avalanche and BNB.
+    """
     return await dryrun.run_cycles(
         cycles=cycles,
         interval=interval,
         daemon=daemon,
         stream=_DiscardStream(),
         on_result=on_result,
+        chains="all",
     )
 
 
