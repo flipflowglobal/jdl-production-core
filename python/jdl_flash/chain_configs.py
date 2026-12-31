@@ -88,6 +88,13 @@ class ChainConfig:
     #: loops) scanned alongside stable/native; addresses, code, decimals and
     #: real V3 pools were verified on-chain 2026-12-31 / 2027-01-01.
     extra_pairs: Tuple[PairConfig, ...] = field(default_factory=tuple)
+    #: Non-zero, code-verified constructor slots for NexusFlashReceiver when
+    #: deployed inside mainnet_sim. Protocol-3 direct pool routes NEVER call
+    #: the router or vault, so these satisfy the constructor's non-zero guard;
+    #: on Avalanche no canonical V3 router deployment was found on-chain, so
+    #: this chain's own Aave V3 Pool fills the unused router slot.
+    sim_router: str = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+    sim_vault: str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8"
 
 
 CHAIN_CONFIGS: Dict[int, ChainConfig] = {
@@ -245,8 +252,13 @@ _EXTRA_PAIRS: Dict[int, Tuple[PairConfig, ...]] = {
     56: (PairConfig("USDT", "0x55d398326f99059fF775485246999027B3197955", 18),
         PairConfig("DAI",  "0x1AF3F329e8BE154074D8769D1FFa4eE058B1DBc3", 18)),
 }
+_SIM_ROUTER_OVERRIDES: Dict[int, str] = {
+    56: "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4",  # PancakeSwap V3 SmartRouter
+    43114: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",  # unused slot: chain Aave Pool
+}
 CHAIN_CONFIGS = {
-    cid: _dc_replace(cfg, extra_pairs=_EXTRA_PAIRS.get(cid, ()))
+    cid: _dc_replace(cfg, extra_pairs=_EXTRA_PAIRS.get(cid, ()),
+                     sim_router=_SIM_ROUTER_OVERRIDES.get(cid, cfg.sim_router))
     for cid, cfg in CHAIN_CONFIGS.items()
 }
 

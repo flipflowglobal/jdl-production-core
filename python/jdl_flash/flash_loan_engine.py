@@ -2154,9 +2154,13 @@ def build_swap_steps(opp: 'Opportunity') -> list:
         return [leg(pools[i], fees[i], path[i], path[i + 1], floor_out if i == last else 0)
                 for i in range(len(fees))]
 
-    amount     = int(opp.loan_usd * 1e6)            # USDC has 6 decimals
-    premium    = amount * 5 // 10000                # Aave V3 flash fee = 0.05%
-    min_profit = int(max(MIN_PROFIT_USD, 0.0) * 1e6)
+    # Use the opportunity's real base units when set (18-decimal BNB USDC,
+    # 6-decimal USDC elsewhere); legacy 1e6 fallback when constructing by hand.
+    amount     = _loan_base(opp)
+    premium    = int(getattr(opp, 'premium_base', 0) or 0) or amount * 5 // 10000
+    min_profit = (int(getattr(opp, 'min_profit_base', 0) or 0)
+                  if getattr(opp, 'min_profit_base', 0)
+                  else int(max(MIN_PROFIT_USD, 0.0) * 1e6))
     floor_out  = amount + premium + min_profit      # final leg must clear loan+premium+profit
     return [
         leg(opp.buy_pool,  opp.buy_fee,  opp.asset,       opp.token_inter, 0),
@@ -2406,6 +2410,16 @@ _TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df52
 # lane borrowing another stable is still valued. Anything else is not realised
 # (no USD price is assumed for it) and falls back to the projection.
 _USD_STABLES = {ADV_TOKENS[s][0].lower(): ADV_TOKENS[s][1] for s in ('USDC', 'USDT', 'DAI')}
+# All on-chain-verified stable tokens across configured EVM chains (including
+# 18-decimal BNB USDC), so cross-chain realized_outcome decodes amounts right.
+try:
+    from jdl_flash import chain_configs as _chain_configs
+    for _cfg in _chain_configs.CHAIN_CONFIGS.values():
+        _USD_STABLES[_cfg.usd_stable.lower()] = _cfg.usd_stable_decimals
+        for _pair in _cfg.extra_pairs:
+            _USD_STABLES[_pair.address.lower()] = _pair.decimals
+except Exception as _ex:
+    logging.warning('could not load chain_configs token decimals: %s', _ex)
 
 
 def _rget(obj, key):
@@ -3256,22 +3270,21 @@ class FlashDaemon:
         a simulator fault is reported as UNAVAILABLE and the cycle carries on."""
         if opp is None:
             return None
-        # Exact receiver-bytecode state simulation is implemented for Arbitrum
-        # One only. Other chains keep real quote/loan/gas estimates (honest
-        # QUOTE_ESTIMATE) until a chain-specific receiver + simulator exists.
+        # Exact receiver-bytecode state simulation on the active paper chain
+        # (eth_simulateV1, unsent). Chain-specific Aave pool, V3 price pool,
+        # native-USD scaling and base units come from chain_configs.
         sim_chain = int(getattr(self, 'paper_chain_id', PAPER_MAINNET_CHAIN_ID)
                        or PAPER_MAINNET_CHAIN_ID)
-        if sim_chain != PAPER_MAINNET_CHAIN_ID:
-            return None
         try:
             from jdl_flash import mainnet_sim
-            if self.mainnet_sim is None:
+            if (self.mainnet_sim is None
+                    or int(getattr(self.mainnet_sim, 'chain_id', PAPER_MAINNET_CHAIN_ID)) != sim_chain):
                 if not (isinstance(self.feed, PriceFeed) and self.feed._w3 is not None):
                     return None
-                self.mainnet_sim = mainnet_sim.MainnetSimulator()
-            # The operator's own receiver, when it is on mainnet and can take
+                self.mainnet_sim = mainnet_sim.MainnetSimulator(chain_id=sim_chain)
+            # The operator's own receiver, when it is on this chain and can take
             # direct pool swaps; otherwise the packaged one is deployed in the sim.
-            mine = (CONTRACT if CONTRACT and CHAIN_ID == PAPER_MAINNET_CHAIN_ID
+            mine = (CONTRACT if CONTRACT and CHAIN_ID == sim_chain
                     and contract_supports_pool_swaps(getattr(self.feed, '_w3', None), CONTRACT) else '')
             return self.mainnet_sim.simulate(opp, owner=WALLET, receiver=mine)
         except Exception as ex:

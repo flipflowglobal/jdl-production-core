@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -150,27 +150,66 @@ class MainnetSimulator:
     """Runs opportunities on live mainnet state. `rpc(endpoint, method, params)`
     is injectable, so tests need no network."""
 
-    def __init__(self, endpoints: Optional[Sequence[str]] = None, rpc: RpcFn = _http_rpc):
+    def __init__(self, endpoints: Optional[Sequence[str]] = None,
+                 rpc: RpcFn = _http_rpc, chain_id: int = 42161):
+        self.chain_id = int(chain_id)
+        self._explicit_endpoints = endpoints is not None
         self._endpoints: Optional[List[str]] = list(endpoints) if endpoints is not None else None
         self._rpc = rpc
         self._bytecode: Optional[str] = None
 
     def _endpoint_list(self) -> List[str]:
         if self._endpoints is None:
+            from jdl_flash import chain_configs as cc
             from jdl_flash import flash_loan_engine as engine
-            self._endpoints = engine.paper_mainnet_rpc_endpoints()
+            if self.chain_id == 42161:
+                self._endpoints = engine.paper_mainnet_rpc_endpoints()
+            else:
+                cfg = cc.get_chain_config(self.chain_id)
+                self._endpoints = list(cfg.rpc_urls) if cfg else []
         return self._endpoints
 
     def _deploy_data(self, owner: str) -> str:
+        from jdl_flash import chain_configs as cc
         from jdl_flash import deploy_receiver as dr
         from jdl_flash import flash_loan_engine as engine
 
         if self._bytecode is None:
             with open(dr.ARTIFACT) as fh:
                 self._bytecode = json.load(fh)["bytecode"].removeprefix("0x")
-        args = b"".join(engine._abi_w_addr(a) for a in (
-            owner, dr.AAVE_V3_POOL, dr.UNI_V3_ROUTER, dr.BALANCER_VAULT))
+        cfg = cc.get_chain_config(self.chain_id)
+        # Protocol-3 direct-pool routes never call the router or vault; these
+        # verified non-zero addresses satisfy the receiver constructor's guard.
+        aave = cfg.aave_v3_pool if cfg else dr.AAVE_V3_POOL
+        router = cfg.sim_router if cfg else dr.UNI_V3_ROUTER
+        vault = cfg.sim_vault if cfg else dr.BALANCER_VAULT
+        args = b"".join(engine._abi_w_addr(a) for a in (owner, aave, router, vault))
         return "0x" + self._bytecode + args.hex()
+
+    def _price_source(self) -> Tuple[str, bool, int]:
+        """(stable/native V3 price pool, native_is_token0, stable decimals)."""
+        from jdl_flash import chain_markets as cm
+        from jdl_flash import chain_configs as cc
+        from jdl_flash import flash_loan_engine as engine
+        if self.chain_id == 42161:
+            return engine.PriceFeed.WETH_USDC_POOL, True, 6
+        cfg = cc.get_chain_config(self.chain_id)
+        if cfg is None:
+            raise SimulationError(f"unsupported chain {self.chain_id}")
+        for fee in (500, 3000, 100, 10000):
+            data = ("0x1698ee82" + cfg.usd_stable.lower()[2:].rjust(64, "0")
+                    + cfg.wrapped_native.lower()[2:].rjust(64, "0")
+                    + format(fee, "064x"))
+            for endpoint in self._endpoint_list():
+                try:
+                    raw = self._rpc(endpoint, "eth_call", [{"to": cfg.uniswap_v3_factory, "data": data}, "latest"])
+                    if isinstance(raw, str) and len(raw) >= 66 and int(raw[2:66], 16) != 0:
+                        return ("0x" + raw[26:66],
+                                cfg.wrapped_native.lower() < cfg.usd_stable.lower(),
+                                cfg.usd_stable_decimals)
+                except Exception:
+                    continue
+        raise SimulationError("no stable/native V3 price pool found on chain")
 
     @staticmethod
     def _calldata(opp: Any) -> List[str]:
@@ -201,10 +240,17 @@ class MainnetSimulator:
             deploy = None if receiver else self._deploy_data(owner)
         except Exception as ex:
             return unavailable(f"{type(ex).__name__}: {ex}")
-        reason = "no Arbitrum One RPC endpoint configured"
+        reason = f"no RPC endpoint configured for chain {self.chain_id}"
         endpoints = self._endpoint_list()
         for endpoint in list(endpoints):
             try:
+                # Configured chain endpoints are chain-verified at config time;
+                # only verify explicitly injected endpoints, saving one RPC
+                # against public-endpoint rate limits on every simulation.
+                if self.chain_id != 42161 and self._explicit_endpoints:
+                    got = self._rpc(endpoint, "eth_chainId", [])
+                    if int(str(got), 16) != self.chain_id:
+                        raise SimulationError(f"endpoint chain {got} != {self.chain_id}")
                 out = self._run(endpoint, opp, owner, receiver, deploy, datas)
             except Exception as ex:
                 reason = str(ex) if isinstance(ex, SimulationError) else f"{type(ex).__name__}: {ex}"
@@ -220,8 +266,10 @@ class MainnetSimulator:
              deploy: Optional[str], datas: List[str]) -> Dict[str, Any]:
         from jdl_flash import flash_loan_engine as engine
 
+        from jdl_flash import chain_markets as cm
         block = self._rpc(endpoint, "eth_getBlockByNumber", ["latest", False])
-        base_fee = block["baseFeePerGas"]
+        base_fee = block.get("baseFeePerGas") or self._rpc(endpoint, "eth_gasPrice", [])
+        price_pool, native_is_token0, stable_decimals = self._price_source()
         target = receiver.lower() or create_address(_DEPLOYER)
 
         def tx(sender: str, data: str, to: Optional[str] = None) -> Dict[str, str]:
@@ -231,7 +279,7 @@ class MainnetSimulator:
             return call
 
         calls = [tx(_DEPLOYER, deploy)] if deploy else []
-        calls.append(tx(_DEPLOYER, _SLOT0, engine.PriceFeed.WETH_USDC_POOL))
+        calls.append(tx(_DEPLOYER, _SLOT0, price_pool))
         calls += [tx(owner, data, target) for data in datas]
         balance = hex(_SIM_BALANCE_WEI)
         reply = self._rpc(endpoint, "eth_simulateV1", [{"blockStateCalls": [{
@@ -249,9 +297,9 @@ class MainnetSimulator:
         if int(price["status"], 16) != 1:
             raise SimulationError("ETH price read failed")
         sqrt_price = int(price["returnData"][2:66], 16)
-        eth_usd = (sqrt_price / 2 ** 96) ** 2 * 1e12
-        if eth_usd <= 0:
-            raise SimulationError("ETH price read returned zero")
+        native_usd = cm.native_usd_from_sqrt(sqrt_price, native_is_token0, 18, stable_decimals)
+        if native_usd <= 0:
+            raise SimulationError("native token price read returned zero")
 
         live_ok = int(live["status"], 16) == 1
         # Without the floor the loan can still settle; otherwise the live
@@ -259,7 +307,7 @@ class MainnetSimulator:
         used = unfloored if not live_ok and int(unfloored["status"], 16) == 1 else live
         settled = int(used["status"], 16) == 1
         gas_used, gas_price = int(used["gasUsed"], 16), int(base_fee, 16)
-        gas_usd = gas_used * gas_price / 1e18 * eth_usd
+        gas_usd = gas_used * gas_price / 1e18 * native_usd
         out: Dict[str, Any] = {
             "status": SETTLED if settled else REVERTED,
             "live_tx_succeeds": live_ok,
@@ -272,7 +320,7 @@ class MainnetSimulator:
             "profit_usd": 0.0, "shortfall_usd": None,
             "gas_used": gas_used, "gas_price_wei": gas_price,
             "gas_cost_wei": gas_used * gas_price,
-            "eth_usd": eth_usd, "gas_usd": gas_usd, "net_usd": -gas_usd,
+            "eth_usd": native_usd, "gas_usd": gas_usd, "net_usd": -gas_usd,
         }
         if not settled:
             # live: SlippageExceeded(what the swaps returned, floor)
@@ -288,7 +336,7 @@ class MainnetSimulator:
             return out
         receipt = {"status": 1, "logs": used["logs"], "gasUsed": gas_used,
                    "effectiveGasPrice": gas_price}
-        booked = engine.realized_outcome(receipt, opp.asset, target, owner, "DIRECT", eth_usd)
+        booked = engine.realized_outcome(receipt, opp.asset, target, owner, "DIRECT", native_usd)
         event = _arbitrage_event(used["logs"], target)
         if booked is None or booked[1] is None or event is None:
             raise SimulationError("the simulated receipt could not be read")

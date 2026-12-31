@@ -267,3 +267,20 @@ Do not force cross-chain into the atomic single-chain receiver; it needs bridge 
 - On-chain verification this session: `eth_chainId`, `eth_getCode`, QuoterV2 `factory()`, `factory.getPool`, ERC-20 `decimals()`, Aave `FLASHLOAN_PREMIUM_TOTAL()` via public RPCs listed in `chain_configs.py`; full dry-run logs in the session workspace (`multichain_dryrun.log`, `mc2.log`, `mc3.log`).
 
 *This is research and engineering analysis, not financial advice. Flash-loan arbitrage and liquidation bots can lose gas on reverted transactions and carry smart-contract, oracle, MEV and liquidation risk. The JDL dry-run never broadcasts and never presents simulated results as realized revenue.*
+
+---
+
+## 10. Implementation status (updated 2027-01-01)
+
+The following roadmap items have been implemented and verified in the codebase:
+
+| Research item | Status | Verification |
+|---|---|---|
+| §3 concave sizing math (optimum, marginal ratio, bounds, water-fill) | **Implemented** — `sizing_math.py` | 16/16 analytic tests |
+| Capital bounds (reserve liquidity, balance, impact gate) | **Implemented** — `liquidity.py`, `MAX_LOAN_USD=5M`, `MAX_QUOTE_IMPACT_FRAC=0.05` | live reserve reads on 7 chains; 71.47% / 59.20% thin-pool impact refusals |
+| P0 venue breadth (Sushi V3 ×6, Pancake V3 ×3) | **Implemented** — `chain_markets.EXTRA_VENUES` | on-chain `factory()` coherence; BNB $10k −$8,434 → −$415 |
+| P1 split routing across pools | **Implemented** — `split_roundtrip`, `Opportunity.swap_steps` | 8/8 tests; calldata encodes protocol-3 multi-leg routes |
+| P1 deep pairs (stable-stable / low impact) | **Implemented** — `chain_configs.PairConfig`, `MultiPairScanner` | verified USDT×7 + DAI×6; BNB −$415 → −$7.23, Arbitrum −$48 → −$8.19, Ethereum −$20 → −$6.77 |
+| P1 chain-generalized exact simulation | **Implemented** — `MainnetSimulator(chain_id=...)` | `test_mainnet_sim` 42/42; live `MAINNET_EXECUTION` on Arbitrum and Base; `UNAVAILABLE` + `QUOTE_ESTIMATE` fallback on rate-limited public RPCs |
+
+**Still open:** P2 flash-loan-funded Aave liquidations (separate receiver entry point + health-factor monitor), P2 private order flow / reliable relay (the configured Gelato relay host is unreachable), and learning-loop-driven route allocation. Live quotes at $10,000 remain below the ~6–10 bps all-in cost on all configured routes, so 0 paper trades are booked — no profit is fabricated.
