@@ -1679,7 +1679,7 @@ class RealQuoteScanner:
             lo, hi_bound = hi_bound, lo
         # Sample varied profitable candidates. Avoid repeating the exact optimum when possible.
         candidates = []
-        for _ in range(8):
+        for _ in range(5):
             pick = lo + rng.random() * (hi_bound - lo) if hi_bound > lo else loan_usdc
             pick = round(max(lo, min(hi_bound, pick)), 2)
             if pick >= lo_floor:
@@ -1687,8 +1687,11 @@ class RealQuoteScanner:
         if hi_bound >= lo + 1:
             candidates.append(float(rng.randint(int(math.ceil(lo)), int(math.floor(hi_bound)))))
         rng.shuffle(candidates)
-        chosen_loan = None
-        chosen_best = None
+        # Pick the highest-profit real quote among the sampled sizes (still
+        # varying across simulations) rather than the first above the floor:
+        # the concave curve in §3 says near-optimal sizes pay more, and every
+        # candidate is re-quoted so no size is accepted on an estimate.
+        best_pick = None
         for pick in candidates:
             if abs(pick - loan_usdc) < 0.01 and len(candidates) > 1:
                 continue
@@ -1697,12 +1700,14 @@ class RealQuoteScanner:
                 continue
             profit_base, usdc_out, weth_mid = leg
             if (profit_base / self._base_unit) >= MIN_PROFIT_USD:
-                chosen_loan = float(pick)
-                chosen_best = (profit_base, buy, sell, usdc_out, weth_mid)
-                break
-        if chosen_loan is None or chosen_best is None:
+                if best_pick is None or profit_base > best_pick[0]:
+                    best_pick = (profit_base, float(pick),
+                                 (profit_base, buy, sell, usdc_out, weth_mid))
+        if best_pick is None:
             # Fallback: known-profitable optimum (profit confirmed above).
             chosen_loan, chosen_best = loan_usdc, best
+        else:
+            chosen_loan, chosen_best = best_pick[1], best_pick[2]
         chosen_buy, chosen_sell = chosen_best[1], chosen_best[2]
         if enforce_impact and (chosen_buy != best[1] or chosen_sell != best[2]):
             impact = self._roundtrip_impact(chosen_loan, chosen_buy, chosen_sell, chosen_best[3])
