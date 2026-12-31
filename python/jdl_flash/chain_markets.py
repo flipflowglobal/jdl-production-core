@@ -103,6 +103,8 @@ MAX_POOL_IMPACT_FRAC = env_float("MAX_POOL_IMPACT_FRAC", default=0.0, minimum=0.
 #: Maximum round-trip price impact (vs the infinitesimal quoted marginal rate)
 #: accepted by a real chain market. Catches thin/stale pools using real quotes.
 MAX_QUOTE_IMPACT_FRAC = env_float("MAX_QUOTE_IMPACT_FRAC", default=0.05, minimum=0.0)
+#: Enable water-filled split routing across pools (real QuoterV2 quotes only).
+SPLIT_ROUTING = env_float("SPLIT_ROUTING", default=1.0, minimum=0.0) > 0
 
 
 def chain_venue(cfg: cc.ChainConfig) -> venues.Venue:
@@ -302,6 +304,7 @@ def build_chain_market(chain_id: int):
     scanner.liquidity_caps = caps.as_dict()
     scanner.max_quote_impact_frac = MAX_QUOTE_IMPACT_FRAC
     scanner._enforce_quote_impact = MAX_QUOTE_IMPACT_FRAC > 0
+    scanner.split_routing = SPLIT_ROUTING
     return feed, scanner
 
 

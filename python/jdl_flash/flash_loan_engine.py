@@ -1047,6 +1047,10 @@ class Opportunity:
     amount_base:     int = 0    # loan in base units of `asset`; 0 = loan_usd x 1e6 (USDC)
     premium_base:    int = 0    # Aave premium at quote time (live bps), base units
     min_profit_base: int = 0    # MIN_PROFIT_USD in base units of `asset`
+    # Explicit SwapStep tuples for split-routed multi-pool fills (water-filling).
+    # When set, build_swap_steps uses these verbatim instead of the two-leg or
+    # path-derived steps; the last step still carries the repayment floor.
+    swap_steps:      Tuple[tuple, ...] = ()
 
     @property
     def route_label(self) -> str:
@@ -1447,6 +1451,158 @@ class RealQuoteScanner:
         expected = m0 * loan_usdc
         return max(0.0, 1.0 - gross / expected) if expected > 0 else 1.0
 
+    def split_roundtrip(self, loan_usdc: float, *, top_n: int = 3, chunks: int = 3):
+        """Water-filled split of ``loan_usdc`` across the deepest real V3 pools.
+
+        Uses :func:`jdl_flash.sizing_math.waterfill` on both legs: buy stable→
+        intermediate across the top ``top_n`` buy pools, then sell intermediate→
+        stable across the top ``top_n`` sell pools, equalizing marginal output
+        per tranche. Every quote is a real QuoterV2 call; no synthetic depth.
+
+        Returns ``(profit_base, swap_steps, out_base)`` or None when quotes fail.
+        """
+        from jdl_flash import sizing_math as _sm
+        if not self.quoter.ready() or loan_usdc <= 0:
+            return None
+        pools = self.pools()
+        if len(pools) < 2:
+            return None
+        amount_in = int(loan_usdc * self._base_unit)
+        premium = amount_in * self._premium_bps // 10000
+        k = max(2, min(top_n, len(pools)))
+
+        # Rank candidate buy pools by their real quote at an even slice.
+        slice_amt = max(1, amount_in // k)
+        qs, _ = self.quote_pools(
+            [(p, self.base_token, self.inter_token, slice_amt) for p in pools[:8]])
+        ranked = [p for p, q in zip(pools[:8], qs) if q]
+        ranked.sort(key=lambda p: self.quote_pool(p, self.base_token, self.inter_token, slice_amt) or 0,
+                    reverse=True)
+        buys = ranked[:k]
+        if len(buys) < 2:
+            return None
+
+        def buy_out(idx: int, x: float) -> float:
+            amt = int(x)
+            if amt <= 0:
+                return 0.0
+            q = self.quote_pool(buys[idx], self.base_token, self.inter_token, amt)
+            return 0.0 if q is None else float(q)
+
+        buy_alloc, _ = _sm.waterfill(buy_out, float(amount_in), n_chunks=chunks,
+                                     venues=tuple(b.address for b in buys))
+        if not buy_alloc:
+            return None
+        buy_ints = [max(0, int(buy_alloc.get(b.address, 0))) for b in buys]
+        remainder = amount_in - sum(buy_ints)
+        if remainder:
+            buy_ints[buy_ints.index(max(buy_ints))] += remainder
+        buy_legs = []
+        for b, amt in zip(buys, buy_ints):
+            if amt <= 0:
+                continue
+            q = self.quote_pool(b, self.base_token, self.inter_token, amt)
+            if q is None or q <= 0:
+                return None
+            buy_legs.append((b, amt, q))
+        total_inter = sum(q for _, _, q in buy_legs)
+
+        # Rank sell pools by their real quote at the full intermediate amount.
+        sells_q, _ = self.quote_pools(
+            [(p, self.inter_token, self.base_token, total_inter) for p in pools[:8]])
+        sell_ranked = [p for p, q in zip(pools[:8], sells_q) if q]
+        sell_ranked.sort(key=lambda p: self.quote_pool(p, self.inter_token, self.base_token, total_inter) or 0,
+                         reverse=True)
+        sells = sell_ranked[:k]
+        if len(sells) < 2:
+            return None
+
+        def sell_out(idx: int, y: float) -> float:
+            amt = int(y)
+            if amt <= 0:
+                return 0.0
+            q = self.quote_pool(sells[idx], self.inter_token, self.base_token, amt)
+            return 0.0 if q is None else float(q)
+
+        sell_alloc, _ = _sm.waterfill(sell_out, float(total_inter), n_chunks=chunks,
+                                      venues=tuple(s.address for s in sells))
+        if not sell_alloc:
+            return None
+        sell_ints = [max(0, int(sell_alloc.get(s.address, 0))) for s in sells]
+        remainder = total_inter - sum(sell_ints)
+        if remainder:
+            sell_ints[sell_ints.index(max(sell_ints))] += remainder
+        sell_legs = []
+        for s, amt in zip(sells, sell_ints):
+            if amt <= 0:
+                continue
+            q = self.quote_pool(s, self.inter_token, self.base_token, amt)
+            if q is None or q <= 0:
+                return None
+            sell_legs.append((s, amt, q))
+        out_base = sum(q for _, _, q in sell_legs)
+        profit = out_base - amount_in - premium
+        if out_base <= 0:
+            return None
+        z = b'\x00' * 32
+        floor_out = amount_in + premium + int(max(MIN_PROFIT_USD, 0.0) * self._base_unit)
+        steps = [(3, _w3_cs(b.address), _w3_cs(self.base_token), _w3_cs(self.inter_token),
+                  b.fee, 0, 0, 0, z) for b, _a, _q in buy_legs]
+        last = len(sell_legs) - 1
+        steps += [(3, _w3_cs(s.address), _w3_cs(self.inter_token), _w3_cs(self.base_token),
+                   s.fee, floor_out if i == last else 0, 0, 0, z)
+                  for i, (s, _a, _q) in enumerate(sell_legs)]
+        return profit, tuple(steps), out_base
+
+    def _split_opportunity(self, loan_usdc: float, profit_base: int,
+                           steps: tuple, out_base: int) -> Optional[Opportunity]:
+        """Record the real quote and return a split-routed Opportunity."""
+        profit_usd = profit_base / self._base_unit
+        gas_usd = 0.0
+        feed_gas = getattr(self.feed, 'gas_usd', None)
+        if callable(feed_gas):
+            try:
+                gas_usd = max(0.0, float(feed_gas() or 0.0))
+            except Exception as ex:
+                logging.warning(f'split quote observation: gas_usd read failed: {ex}')
+        forced_dry = bool(getattr(self, 'force_dry_run', False))
+        is_dry = (not LIVE_EXEC) or forced_dry
+        is_live = bool(LIVE_EXEC) and not forced_dry
+        amount_in = int(loan_usdc * self._base_unit)
+        premium = amount_in * self._premium_bps // 10000
+        route = f'split({len(steps)} pools)'
+        clears = profit_usd >= MIN_PROFIT_USD
+        self.last_quote = {
+            'route': route, 'loan_usd': loan_usdc, 'profit_usd': profit_usd,
+            'gas_usd': gas_usd, 'net_usd': profit_usd - gas_usd,
+            'aave_premium_usd': premium / self._base_unit,
+            'usdc_out_usd': out_base / self._base_unit,
+            'clears_min_profit': clears, 'dry_run': is_dry, 'live_exec': is_live,
+            'chain_id': self.chain_id, 'buy_pool': steps[0][1], 'sell_pool': steps[-1][1],
+            'source': 'POOL_SPLIT_QUOTERS',
+        }
+        try:
+            from jdl_flash import learning_loop as _ll
+            _ll.record_quote_observation(
+                route=route, loan_usd=loan_usdc, profit_usd=profit_usd,
+                gas_usd=gas_usd, clears_min_profit=clears,
+                dry_run=is_dry, live_exec=is_live,
+                chain_id=self.chain_id, buy_pool=steps[0][1], sell_pool=steps[-1][1],
+                source='POOL_SPLIT_QUOTERS', db_path=DB_PATH)
+        except Exception as ex:
+            logging.warning(f'split quote observation not recorded: {ex}')
+        if not clears:
+            return None
+        return Opportunity(
+            type='CROSS_POOL_ARB', asset=self.base_token, token_inter=self.inter_token,
+            loan_usd=loan_usdc, profit_usd=profit_usd,
+            buy_fee=0, sell_fee=0, dex_type=3, source='POOL_SPLIT_QUOTERS',
+            spread=profit_usd / max(loan_usdc, 1e-9),
+            buy_pool=steps[0][1], sell_pool=steps[-1][1], route=route,
+            amount_base=amount_in, premium_base=premium,
+            min_profit_base=int(max(MIN_PROFIT_USD, 0.0) * self._base_unit),
+            swap_steps=steps)
+
     def scan_sized_paper(self, hi_usdc: float = None, *, rng=None) -> Optional[Opportunity]:
         """Like scan_sized(), but picks a loan amount that is profitable and varies each simulation.
 
@@ -1563,6 +1719,31 @@ class RealQuoteScanner:
                                     delta_usd=max(5.0, 0.001 * chosen_loan))
             if mr is not None:
                 self.last_quote['marginal_ratio'] = round(mr, 6)
+        if getattr(self, 'split_routing', False):
+            # Water-filling across multiple pools can beat the best single pair
+            # by reducing aggregate price impact. Only replace the two-leg route
+            # when the real quoted split profit is strictly better and clears
+            # the profit floor; otherwise keep the cheaper two-leg quote.
+            try:
+                # Compare at the SAME capital as the chosen single-pair route;
+                # evaluating split at the full paper balance would not be a
+                # like-for-like improvement and would overstate price impact.
+                split = self.split_roundtrip(chosen_loan)
+            except Exception as ex:
+                logging.info('split routing skipped: %s', ex)
+                split = None
+            if split is not None:
+                split_profit, steps, out_base = split
+                if (split_profit > chosen_best[0]
+                        and (split_profit / self._base_unit) >= MIN_PROFIT_USD):
+                    if enforce_impact:
+                        imp = self._roundtrip_impact(chosen_loan, steps[0][1], steps[-1][1], out_base)
+                        if imp is not None and imp > max_impact:
+                            self.last_cap_reason = (
+                                f'split round-trip impact {imp * 100:.2f}% exceeds '
+                                f'MAX_QUOTE_IMPACT_FRAC {max_impact * 100:.2f}%')
+                            return None
+                    return self._split_opportunity(chosen_loan, split_profit, steps, out_base)
         return opp
 
     def scan(self, loan_usdc: float = None) -> Optional[Opportunity]:
@@ -1945,6 +2126,11 @@ def build_swap_steps(opp: 'Opportunity') -> list:
     and the receiver reverts the whole transaction below it, so the legs before
     it need none."""
     z = b'\x00' * 32
+    explicit = tuple(getattr(opp, 'swap_steps', ()) or ())
+    if explicit:
+        if len(explicit) > _MAX_STEPS or any(len(s) != 9 for s in explicit):
+            raise ValueError('explicit split steps exceed the receiver limit or are malformed')
+        return [tuple(s) for s in explicit]
     def leg(pool, fee, token_in, token_out, min_out):
         if pool:
             return (3, _w3_cs(pool), _w3_cs(token_in), _w3_cs(token_out), int(fee), min_out, 0, 0, z)

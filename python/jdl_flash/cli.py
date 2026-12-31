@@ -44,8 +44,9 @@ _PACKAGED_TESTS = [
     # Alchemy RPC kill switch.
     "test_multichain_paper.py",
     # Optimal loan-size math (concave optimum, marginal condition, capital caps,
-    # water-filling split routing).
+    # water-filling split routing) and split-step calldata encoding.
     "test_sizing_math.py",
+    "test_split_routing.py",
     "test_risk_limits.py",
     "test_gelato_relay.py",
     "test_revenue_reconciliation.py",
