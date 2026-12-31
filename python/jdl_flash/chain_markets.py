@@ -21,10 +21,13 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import math
+
 from jdl_flash import chain_configs as cc
 from jdl_flash import liquidity
 from jdl_flash import venues
 from jdl_flash.flash_loan_engine import PriceFeed as _EnginePriceFeed
+from jdl_flash.flash_loan_engine import RealQuoteScanner as _RealQuoteScanner
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +270,84 @@ def _engine():
     return engine
 
 
+class MultiPairScanner(_RealQuoteScanner):
+    """One scanner interface over several USDC→intermediate→USDC pair scanners.
+
+    Subclasses :class:`~jdl_flash.flash_loan_engine.RealQuoteScanner` so every
+    existing ``isinstance`` gate (paper market, chain rotation, cycle_run)
+    accepts it unchanged. ``scan_sized_paper`` runs each pair's real quote
+    search and returns the best opportunity, while ``last_quote`` holds the
+    winning (or best real below-floor) quote for observability.
+    """
+
+    def __init__(self, feed, scanners: Sequence[_RealQuoteScanner]):
+        if not scanners:
+            raise ValueError("MultiPairScanner needs at least one pair scanner")
+        self.feed = feed
+        self.scanners = tuple(scanners)
+        self._force_dry_run = False
+        primary = scanners[0]
+        for attr in (
+            "quoter", "_pools", "_venues", "_premium_bps", "pair_tag", "_contract",
+            "chain_id", "base_token", "inter_token", "base_decimals", "_base_unit",
+            "_direct", "last_quote", "last_cap_reason", "depth_cap_usd",
+            "reserve_cap_usd", "max_quote_impact_frac", "_enforce_quote_impact",
+            "split_routing", "liquidity_caps",
+        ):
+            setattr(self, attr, getattr(primary, attr, None))
+
+    @property
+    def force_dry_run(self) -> bool:
+        return self._force_dry_run
+
+    @force_dry_run.setter
+    def force_dry_run(self, value: bool) -> None:
+        self._force_dry_run = bool(value)
+        for scanner in self.scanners:
+            scanner.force_dry_run = bool(value)
+
+    def ready(self) -> bool:
+        return any(s.ready() for s in self.scanners)
+
+    def pools(self) -> List:
+        out, seen = [], set()
+        for s in self.scanners:
+            for p in s.pools():
+                key = (getattr(s, "pair_tag", ""), p.address.lower())
+                if key not in seen:
+                    seen.add(key)
+                    out.append(p)
+        return out
+
+    def describe(self) -> str:
+        return f"{len(self.pools())} pools across {len(self.scanners)} USDC pairs"
+
+    def scan_sized_paper(self, hi_usdc: float = None, *, rng=None):
+        best_opp, best_opp_quote, best_opp_reason = None, None, None
+        best_quote, best_net, best_reason = None, -math.inf, None
+        for s in self.scanners:
+            try:
+                opp = s.scan_sized_paper(hi_usdc, rng=rng)
+            except Exception as exc:
+                logger.info("pair %s scan failed: %s", getattr(s, "pair_tag", ""), exc)
+                continue
+            q = getattr(s, "last_quote", None)
+            reason = getattr(s, "last_cap_reason", None)
+            if isinstance(q, dict):
+                net = q.get("net_usd")
+                if isinstance(net, (int, float)) and math.isfinite(net) and net > best_net:
+                    best_net, best_quote, best_reason = net, dict(q), reason
+            if opp is not None and (best_opp is None or opp.profit_usd > best_opp.profit_usd):
+                best_opp = opp
+                best_opp_quote = dict(q) if isinstance(q, dict) else None
+                best_opp_reason = reason
+        self.last_quote = best_opp_quote if best_opp is not None else best_quote
+        # Report only the winning pair's cap reason; a rejected pair's impact
+        # must not be attributed to the quote shown to the operator.
+        self.last_cap_reason = best_opp_reason if best_opp is not None else best_reason
+        return best_opp
+
+
 def build_chain_market(chain_id: int):
     """Build a real ``(ChainPriceFeed, RealQuoteScanner)`` for ``chain_id``.
 
@@ -285,26 +366,38 @@ def build_chain_market(chain_id: int):
 
     price_pool = resolve_price_pool(w3, cfg) if w3 is not None else None
     feed = ChainPriceFeed(w3, cfg, price_pool)
-    scanner = engine.RealQuoteScanner(
-        feed,
-        pools=None,
-        contract="",
-        chain_id=chain_id,
-        venues=chain_venues(chain_id, cfg),
-        premium_bps=cfg.flash_premium_bps,
-        base_token=cfg.usd_stable,
-        inter_token=cfg.wrapped_native,
-        base_decimals=cfg.usd_stable_decimals,
-    )
-    # Real capital bounds from pool depth + Aave reserve liquidity.
-    caps = liquidity.chain_liquidity_caps(
-        w3, cfg, scanner.pools(), max_impact_frac=MAX_POOL_IMPACT_FRAC)
-    scanner.depth_cap_usd = caps.depth_cap_usd
-    scanner.reserve_cap_usd = caps.reserve_cap_usd
-    scanner.liquidity_caps = caps.as_dict()
-    scanner.max_quote_impact_frac = MAX_QUOTE_IMPACT_FRAC
-    scanner._enforce_quote_impact = MAX_QUOTE_IMPACT_FRAC > 0
-    scanner.split_routing = SPLIT_ROUTING
+    vlist = chain_venues(chain_id, cfg)
+
+    def _build_pair(inter_token: str, tag: str) -> _RealQuoteScanner:
+        sc = engine.RealQuoteScanner(
+            feed,
+            pools=None,
+            contract="",
+            chain_id=chain_id,
+            venues=vlist,
+            premium_bps=cfg.flash_premium_bps,
+            base_token=cfg.usd_stable,
+            inter_token=inter_token,
+            base_decimals=cfg.usd_stable_decimals,
+            pair_tag=tag,
+        )
+        caps = liquidity.chain_liquidity_caps(
+            w3, cfg, sc.pools(), max_impact_frac=MAX_POOL_IMPACT_FRAC)
+        sc.depth_cap_usd = caps.depth_cap_usd
+        sc.reserve_cap_usd = caps.reserve_cap_usd
+        sc.liquidity_caps = caps.as_dict()
+        sc.max_quote_impact_frac = MAX_QUOTE_IMPACT_FRAC
+        sc._enforce_quote_impact = MAX_QUOTE_IMPACT_FRAC > 0
+        sc.split_routing = SPLIT_ROUTING
+        return sc
+
+    # Primary pair: stable/native (the gas-token price reference).
+    scanners = [_build_pair(cfg.wrapped_native, "")]
+    # Deep stable-stable / low-impact pairs that support much larger loans.
+    for pair in cfg.extra_pairs:
+        scanners.append(_build_pair(
+            pair.address, f"{cfg.usd_stable_symbol}/{pair.symbol}"))
+    scanner = (MultiPairScanner(feed, scanners) if len(scanners) > 1 else scanners[0])
     return feed, scanner
 
 

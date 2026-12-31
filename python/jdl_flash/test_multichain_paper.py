@@ -23,6 +23,7 @@ import asyncio
 import io
 import math
 import os
+import re
 import sys
 import types
 
@@ -33,6 +34,8 @@ from jdl_flash import chain_markets as cm
 from jdl_flash import dryrun
 from jdl_flash import flash_loan_engine as engine
 from jdl_flash import rpc_endpoints
+
+_ADDR_RE = re.compile(r'^0x[0-9a-fA-F]{40}$')
 
 passed = failed = 0
 
@@ -262,6 +265,40 @@ def test_extra_venues_and_caps():
           "sub-floor depth cap refuses with an explicit reason", str(s.last_cap_reason))
 
 
+def test_multi_pair_scanner():
+    section("MultiPairScanner")
+    class _Sub:
+        def __init__(self, tag, opp, quote):
+            self.pair_tag = tag
+            self._opp = opp
+            self.last_quote = quote
+            self.last_cap_reason = None
+            self.force_dry_run = False
+        def ready(self): return True
+        def pools(self): return []
+        def scan_sized_paper(self, hi_usdc=None, *, rng=None): return self._opp
+    o1 = types.SimpleNamespace(profit_usd=1.0)
+    o2 = types.SimpleNamespace(profit_usd=3.5)
+    feed = types.SimpleNamespace(_w3=None, chain_id=42161)
+    sub1 = _Sub("", o1, {"route": "weth", "net_usd": 1.0})
+    sub2 = _Sub("USDC/USDT", o2, {"route": "usdt", "net_usd": 3.5})
+    mps = cm.MultiPairScanner(feed, [sub1, sub2])
+    check(isinstance(mps, engine.RealQuoteScanner) and mps.ready(),
+          "MultiPairScanner satisfies the scanner interface")
+    mps.force_dry_run = True
+    check(sub1.force_dry_run and sub2.force_dry_run,
+          "force_dry_run propagates to every pair scanner")
+    opp = mps.scan_sized_paper(100000)
+    check(opp is o2 and mps.last_quote["route"] == "usdt",
+          "picks the highest-profit pair's opportunity and quote")
+    for cid in cc.default_chain_ids():
+        cfg = cc.get_chain_config(cid)
+        check(len(cfg.extra_pairs) >= 1
+              and all(bool(_ADDR_RE.match(p.address)) and p.decimals in (6, 18)
+                      for p in cfg.extra_pairs),
+              f"chain {cid} has verified deep-pair tokens")
+
+
 def main() -> int:
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  Multi-Chain Paper Market Tests                           ║")
@@ -271,6 +308,7 @@ def main() -> int:
     test_venues_and_price_math()
     test_scanner_chain_wiring()
     test_extra_venues_and_caps()
+    test_multi_pair_scanner()
     test_run_cycles_rotation()
     test_alchemy_policy()
     print(f"\nResults: {passed}/{passed + failed} passed")

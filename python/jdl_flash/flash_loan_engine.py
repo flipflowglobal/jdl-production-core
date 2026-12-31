@@ -1146,7 +1146,7 @@ class RealQuoteScanner:
     def __init__(self, feed: 'PriceFeed', pools=None, contract: Optional[str] = None,
                  chain_id: Optional[int] = None, base_token: Optional[str] = None,
                  inter_token: Optional[str] = None, base_decimals: Optional[int] = None,
-                 venues=None, premium_bps: int = 5):
+                 venues=None, premium_bps: int = 5, pair_tag: str = ''):
         self.feed   = feed
         self.quoter = UniV3Quoter(feed._w3)
         self._pools = list(pools) if pools is not None else None
@@ -1155,6 +1155,9 @@ class RealQuoteScanner:
         # Aave V3 flash premium actually charged by this chain's Pool (verified
         # on-chain; 5 bps on every currently configured chain).
         self._premium_bps = int(premium_bps) if isinstance(premium_bps, (int, float)) and premium_bps >= 0 else 5
+        # Optional pair label (e.g. 'USDC/USDT') keeps learning/gap history
+        # distinct when several intermediate assets share venue/fee labels.
+        self.pair_tag = str(pair_tag or '')
         self._contract = CONTRACT if contract is None else contract
         if chain_id is None:
             chain_id = getattr(feed, 'chain_id', None)
@@ -1758,7 +1761,7 @@ class RealQuoteScanner:
         """An Opportunity for a quoted round trip that clears MIN_PROFIT_USD, else None."""
         profit_base, buy, sell, usdc_out, weth_mid = best
         profit_usd = profit_base / self._base_unit
-        route = f'{buy.label} -> {sell.label}'
+        route = (f'{self.pair_tag}: ' if getattr(self, 'pair_tag', '') else '') + f'{buy.label} -> {sell.label}'
         clears = profit_usd >= MIN_PROFIT_USD
         # Persist every best quote the scanner prices — positive, negative and
         # sub-floor alike — so route edge density is measured from the full

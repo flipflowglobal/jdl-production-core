@@ -41,17 +41,27 @@ Notes
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from typing import Dict, List, Optional, Tuple
 
 __all__ = [
     "ChainConfig",
+    "PairConfig",
     "CHAIN_CONFIGS",
     "DEFAULT_CHAIN_ORDER",
     "get_chain_config",
     "list_chain_ids",
     "default_chain_ids",
 ]
+
+
+@dataclass(frozen=True)
+class PairConfig:
+    """A deep, on-chain-verified alternative intermediate for USDC round trips."""
+
+    symbol: str
+    address: str
+    decimals: int
 
 
 @dataclass(frozen=True)
@@ -74,6 +84,10 @@ class ChainConfig:
     flash_premium_bps: int = 5
     #: Human-readable venue label for the registered V3 deployment.
     venue_name: str = "uniswap"
+    #: Additional verified intermediate tokens (stable-stable / low-impact
+    #: loops) scanned alongside stable/native; addresses, code, decimals and
+    #: real V3 pools were verified on-chain 2026-12-31 / 2027-01-01.
+    extra_pairs: Tuple[PairConfig, ...] = field(default_factory=tuple)
 
 
 CHAIN_CONFIGS: Dict[int, ChainConfig] = {
@@ -213,6 +227,27 @@ CHAIN_CONFIGS: Dict[int, ChainConfig] = {
             "https://bsc.drpc.org",
         ),
     ),
+}
+
+# Verified stablecoin intermediates with real V3 pools on each chain.
+_EXTRA_PAIRS: Dict[int, Tuple[PairConfig, ...]] = {
+    1: (PairConfig("USDT", "0xdAC17F958D2ee523a2206206994597C13D831ec7", 6),
+        PairConfig("DAI",  "0x6B175474E89094C44Da98b954EedeAC495271d0F", 18)),
+    42161: (PairConfig("USDT", "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", 6),
+            PairConfig("DAI",  "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1", 18)),
+    8453: (PairConfig("USDT", "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2", 6),
+           PairConfig("DAI",  "0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb", 18)),
+    10: (PairConfig("USDT", "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", 6),
+        PairConfig("DAI",  "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1", 18)),
+    137: (PairConfig("USDT", "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", 6),
+          PairConfig("DAI",  "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063", 18)),
+    43114: (PairConfig("USDT", "0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7", 6),),
+    56: (PairConfig("USDT", "0x55d398326f99059fF775485246999027B3197955", 18),
+        PairConfig("DAI",  "0x1AF3F329e8BE154074D8769D1FFa4eE058B1DBc3", 18)),
+}
+CHAIN_CONFIGS = {
+    cid: _dc_replace(cfg, extra_pairs=_EXTRA_PAIRS.get(cid, ()))
+    for cid, cfg in CHAIN_CONFIGS.items()
 }
 
 #: Scan order for multi-chain dry-runs: the deepest, most battle-tested market
