@@ -468,6 +468,8 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
     sell_fee = None
     split_steps = None
     pair_tag = ""
+    route_m0 = None
+    dual_no_arb = None
     for mapping in (paper, edge, quote, result):
         if not isinstance(mapping, dict):
             continue
@@ -509,6 +511,10 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
                 split_steps = st
         if not pair_tag and mapping.get("pair_tag"):
             pair_tag = str(mapping.get("pair_tag") or "")
+        if route_m0 is None and mapping.get("route_m0") is not None:
+            route_m0 = _finite_opt(mapping.get("route_m0"))
+        if dual_no_arb is None and isinstance(mapping.get("dual_no_arb"), bool):
+            dual_no_arb = mapping.get("dual_no_arb")
         if inter_out is None and mapping.get("inter_out_raw") is not None:
             raw = _finite_opt(mapping.get("inter_out_raw"))
             tok = token_inter or str(mapping.get("token_inter") or "")
@@ -583,6 +589,8 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "sell_fee": sell_fee,
         "split_steps": split_steps,
         "pair_tag": pair_tag or None,
+        "route_m0": route_m0,
+        "dual_no_arb": dual_no_arb,
         "execution": execution,
         "tx_hash": result.get("tx_hash"),
     }
@@ -941,6 +949,11 @@ def render_outcome_detail(outcome: Dict[str, Any]) -> str:
         swap_bits.append(f"leg2={inter_out:.6f}->{usdc_out:,.2f} ({usdc_out / inter_out:.6g}/tok)")
     if swap_bits:
         parts.append("swaps=" + ",".join(swap_bits))
+    if outcome.get("route_m0") is not None:
+        cert = f" m0={outcome.get('route_m0'):.6f}"
+        if outcome.get("dual_no_arb") is True:
+            cert += " (<=1+premium: no arb at any size)"
+        parts.append("dual_certificate=" + cert.strip())
     if outcome.get("tx_hash"):
         parts.append(f"tx={outcome.get('tx_hash')}")
     return "      " + "  ".join(parts)

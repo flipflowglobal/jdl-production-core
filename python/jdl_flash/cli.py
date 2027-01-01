@@ -46,6 +46,7 @@ _PACKAGED_TESTS = [
     # Optimal loan-size math (concave optimum, marginal condition, capital caps,
     # water-filling split routing) and split-step calldata encoding.
     "test_sizing_math.py",
+    "test_convex_route.py",
     "test_split_routing.py",
     # Flash-loan / swap / HIGH-LOW visibility in multi-cycle autocycle display.
     "test_autocycle_display.py",

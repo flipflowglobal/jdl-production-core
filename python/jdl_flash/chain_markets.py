@@ -290,7 +290,7 @@ class MultiPairScanner(_RealQuoteScanner):
         for attr in (
             "quoter", "_pools", "_venues", "_premium_bps", "pair_tag", "_contract",
             "chain_id", "base_token", "inter_token", "base_decimals", "_base_unit",
-            "_direct", "last_quote", "last_cap_reason", "depth_cap_usd",
+            "_direct", "last_quote", "last_route_dual", "last_cap_reason", "depth_cap_usd",
             "reserve_cap_usd", "max_quote_impact_frac", "_enforce_quote_impact",
             "split_routing", "liquidity_caps",
         ):
@@ -323,8 +323,8 @@ class MultiPairScanner(_RealQuoteScanner):
         return f"{len(self.pools())} pools across {len(self.scanners)} USDC pairs"
 
     def scan_sized_paper(self, hi_usdc: float = None, *, rng=None):
-        best_opp, best_opp_quote, best_opp_reason = None, None, None
-        best_quote, best_net, best_reason = None, -math.inf, None
+        best_opp, best_opp_quote, best_opp_reason, best_opp_dual = None, None, None, None
+        best_quote, best_net, best_reason, best_quote_dual = None, -math.inf, None, None
         for s in self.scanners:
             try:
                 opp = s.scan_sized_paper(hi_usdc, rng=rng)
@@ -337,11 +337,20 @@ class MultiPairScanner(_RealQuoteScanner):
                 net = q.get("net_usd")
                 if isinstance(net, (int, float)) and math.isfinite(net) and net > best_net:
                     best_net, best_quote, best_reason = net, dict(q), reason
+                    best_quote_dual = getattr(s, "last_route_dual", None)
             if opp is not None and (best_opp is None or opp.profit_usd > best_opp.profit_usd):
                 best_opp = opp
                 best_opp_quote = dict(q) if isinstance(q, dict) else None
                 best_opp_reason = reason
+                best_opp_dual = getattr(s, "last_route_dual", None)
         self.last_quote = best_opp_quote if best_opp is not None else best_quote
+        self.last_route_dual = best_opp_dual if best_opp is not None else best_quote_dual
+        if isinstance(self.last_quote, dict) and self.last_route_dual:
+            dual = self.last_route_dual
+            self.last_quote["route_m0"] = round(dual["m0"], 6)
+            self.last_quote["dual_no_arb"] = bool(dual["certified_no_arb"])
+            self.last_quote["split_buy_legs"] = dual["buy_legs"]
+            self.last_quote["split_sell_legs"] = dual["sell_legs"]
         # Report only the winning pair's cap reason; a rejected pair's impact
         # must not be attributed to the quote shown to the operator.
         self.last_cap_reason = best_opp_reason if best_opp is not None else best_reason

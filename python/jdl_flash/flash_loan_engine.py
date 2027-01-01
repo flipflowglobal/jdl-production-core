@@ -1177,6 +1177,7 @@ class RealQuoteScanner:
         # MIN_PROFIT_USD, when no Opportunity is returned). Cleared at the start
         # of every scan so a dry-run cycle never reports a stale quote.
         self.last_quote: Optional[dict] = None
+        self.last_route_dual: Optional[dict] = None
         # Forced by a dry-run cycle: observations are then recorded as
         # dry_run=1/live_exec=0 even if the process LIVE_EXEC flag was true.
         self.force_dry_run: bool = False
@@ -1455,16 +1456,17 @@ class RealQuoteScanner:
         return max(0.0, 1.0 - gross / expected) if expected > 0 else 1.0
 
     def split_roundtrip(self, loan_usdc: float, *, top_n: int = 3, chunks: int = 3):
-        """Water-filled split of ``loan_usdc`` across the deepest real V3 pools.
+        """Convex optimal split of ``loan_usdc`` across real V3 pools.
 
-        Uses :func:`jdl_flash.sizing_math.waterfill` on both legs: buy stable→
-        intermediate across the top ``top_n`` buy pools, then sell intermediate→
-        stable across the top ``top_n`` sell pools, equalizing marginal output
-        per tranche. Every quote is a real QuoterV2 call; no synthetic depth.
+        Uses :mod:`jdl_flash.convex_route`: conservative concave envelopes of
+        real QuoterV2 curves + exact event-driven KKT equal-marginal allocation
+        on both legs, then re-quotes the integer allocation on-chain so every
+        reported amount and profit is a real quote. Also computes the dual
+        no-arbitrage certificate ``m0 = mu_buy * mu_sell``.
 
         Returns ``(profit_base, swap_steps, out_base)`` or None when quotes fail.
         """
-        from jdl_flash import sizing_math as _sm
+        from jdl_flash import convex_route as _cr
         if not self.quoter.ready() or loan_usdc <= 0:
             return None
         pools = self.pools()
@@ -1473,80 +1475,68 @@ class RealQuoteScanner:
         amount_in = int(loan_usdc * self._base_unit)
         premium = amount_in * self._premium_bps // 10000
         k = max(2, min(top_n, len(pools)))
+        points = max(4, min(10, int(chunks) + 2))
 
-        # Rank candidate buy pools by their real quote at an even slice.
-        slice_amt = max(1, amount_in // k)
-        qs, _ = self.quote_pools(
-            [(p, self.base_token, self.inter_token, slice_amt) for p in pools[:8]])
-        ranked = [p for p, q in zip(pools[:8], qs) if q]
-        ranked.sort(key=lambda p: self.quote_pool(p, self.base_token, self.inter_token, slice_amt) or 0,
-                    reverse=True)
-        buys = ranked[:k]
-        if len(buys) < 2:
+        def _probe_curves(pool_list, token_in, token_out, budget: float):
+            curves = []
+            for p in pool_list[:8]:
+                c = _cr.probe_curve(
+                    lambda x, p=p: (float(self.quote_pool(p, token_in, token_out, int(x)) or 0.0)
+                                    if x > 0 else 0.0),
+                    budget, points=points)
+                if c is not None and c[1][-1] > 0:
+                    curves.append((p, c[0], c[1], c[1][-1] / max(c[0][-1], 1e-9)))
+            curves.sort(key=lambda item: item[3], reverse=True)
+            return curves[:k]
+
+        buy_curves = _probe_curves(pools, self.base_token, self.inter_token, float(amount_in))
+        if len(buy_curves) < 2:
             return None
-
-        def buy_out(idx: int, x: float) -> float:
-            amt = int(x)
-            if amt <= 0:
-                return 0.0
-            q = self.quote_pool(buys[idx], self.base_token, self.inter_token, amt)
-            return 0.0 if q is None else float(q)
-
-        buy_alloc, _ = _sm.waterfill(buy_out, float(amount_in), n_chunks=chunks,
-                                     venues=tuple(b.address for b in buys))
+        buy_alloc, _, mu_buy = _cr.optimal_split(
+            [(p.address, xs, ys) for p, xs, ys, _m in buy_curves], float(amount_in))
         if not buy_alloc:
             return None
-        buy_ints = [max(0, int(buy_alloc.get(b.address, 0))) for b in buys]
-        remainder = amount_in - sum(buy_ints)
-        if remainder:
-            buy_ints[buy_ints.index(max(buy_ints))] += remainder
+        buy_ints = [max(0, int(buy_alloc.get(p.address, 0.0))) for p, _xs, _ys, _m in buy_curves]
+        rem = amount_in - sum(buy_ints)
+        if rem:
+            buy_ints[buy_ints.index(max(buy_ints))] += rem
         buy_legs = []
-        for b, amt in zip(buys, buy_ints):
+        for p, amt in zip((c[0] for c in buy_curves), buy_ints):
             if amt <= 0:
                 continue
-            q = self.quote_pool(b, self.base_token, self.inter_token, amt)
+            q = self.quote_pool(p, self.base_token, self.inter_token, amt)
             if q is None or q <= 0:
                 return None
-            buy_legs.append((b, amt, q))
+            buy_legs.append((p, amt, q))
         total_inter = sum(q for _, _, q in buy_legs)
 
-        # Rank sell pools by their real quote at the full intermediate amount.
-        sells_q, _ = self.quote_pools(
-            [(p, self.inter_token, self.base_token, total_inter) for p in pools[:8]])
-        sell_ranked = [p for p, q in zip(pools[:8], sells_q) if q]
-        sell_ranked.sort(key=lambda p: self.quote_pool(p, self.inter_token, self.base_token, total_inter) or 0,
-                         reverse=True)
-        sells = sell_ranked[:k]
-        if len(sells) < 2:
+        sell_curves = _probe_curves(pools, self.inter_token, self.base_token, float(total_inter))
+        if len(sell_curves) < 2:
             return None
-
-        def sell_out(idx: int, y: float) -> float:
-            amt = int(y)
-            if amt <= 0:
-                return 0.0
-            q = self.quote_pool(sells[idx], self.inter_token, self.base_token, amt)
-            return 0.0 if q is None else float(q)
-
-        sell_alloc, _ = _sm.waterfill(sell_out, float(total_inter), n_chunks=chunks,
-                                      venues=tuple(s.address for s in sells))
+        sell_alloc, _, mu_sell = _cr.optimal_split(
+            [(p.address, xs, ys) for p, xs, ys, _m in sell_curves], float(total_inter))
         if not sell_alloc:
             return None
-        sell_ints = [max(0, int(sell_alloc.get(s.address, 0))) for s in sells]
-        remainder = total_inter - sum(sell_ints)
-        if remainder:
-            sell_ints[sell_ints.index(max(sell_ints))] += remainder
+        sell_ints = [max(0, int(sell_alloc.get(p.address, 0.0))) for p, _xs, _ys, _m in sell_curves]
+        rem = total_inter - sum(sell_ints)
+        if rem:
+            sell_ints[sell_ints.index(max(sell_ints))] += rem
         sell_legs = []
-        for s, amt in zip(sells, sell_ints):
+        for p, amt in zip((c[0] for c in sell_curves), sell_ints):
             if amt <= 0:
                 continue
-            q = self.quote_pool(s, self.inter_token, self.base_token, amt)
+            q = self.quote_pool(p, self.inter_token, self.base_token, amt)
             if q is None or q <= 0:
                 return None
-            sell_legs.append((s, amt, q))
+            sell_legs.append((p, amt, q))
         out_base = sum(q for _, _, q in sell_legs)
-        profit = out_base - amount_in - premium
         if out_base <= 0:
             return None
+        m0, dead = _cr.no_arbitrage_certificate(mu_buy, mu_sell, self._premium_bps)
+        self.last_route_dual = {
+            'mu_buy': mu_buy, 'mu_sell': mu_sell, 'm0': m0,
+            'certified_no_arb': dead, 'buy_legs': len(buy_legs), 'sell_legs': len(sell_legs),
+        }
         z = b'\x00' * 32
         floor_out = amount_in + premium + int(max(MIN_PROFIT_USD, 0.0) * self._base_unit)
         steps = [(3, _w3_cs(b.address), _w3_cs(self.base_token), _w3_cs(self.inter_token),
@@ -1555,7 +1545,7 @@ class RealQuoteScanner:
         steps += [(3, _w3_cs(s.address), _w3_cs(self.inter_token), _w3_cs(self.base_token),
                    s.fee, floor_out if i == last else 0, 0, 0, z)
                   for i, (s, _a, _q) in enumerate(sell_legs)]
-        return profit, tuple(steps), out_base
+        return out_base - amount_in - premium, tuple(steps), out_base
 
     def _split_opportunity(self, loan_usdc: float, profit_base: int,
                            steps: tuple, out_base: int) -> Optional[Opportunity]:
@@ -1675,6 +1665,13 @@ class RealQuoteScanner:
         if (best[0] / self._base_unit) < MIN_PROFIT_USD:
             # Record the best-sized quote for observability, then reject (not profitable).
             self._opportunity(loan_usdc, best)
+            # Still compute the convex dual no-arbitrage certificate so below-floor
+            # cycles report WHY no size can pay (m0 <= 1 + Aave premium).
+            if getattr(self, 'split_routing', False):
+                try:
+                    self.split_roundtrip(loan_usdc)
+                except Exception as ex:
+                    logging.info('dual certificate skipped: %s', ex)
             return None
         buy, sell = best[1], best[2]
         rng = rng or _random
