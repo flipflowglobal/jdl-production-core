@@ -526,6 +526,50 @@ def _write_footer(out: TextIO, results: List[Dict[str, Any]], interrupted: bool)
     else:
         out.write("    no real quote was returned, so there is nothing to project.\n")
     _footer_chains = {r.get("chain_id") for r in results if isinstance(r, dict) and r.get("chain_id") is not None}
+    if len(_footer_chains) > 1:
+        # Multi-chain autocycle: surface flash loans, swaps and HIGH/LOW
+        # alongside the aggregate P&L, all from real cycle results.
+        _loans, _prems, _routes, _pools, _nets, _profs = [], [], set(), set(), [], []
+        for _r in results:
+            if not isinstance(_r, dict):
+                continue
+            _q = _r.get("quote") if isinstance(_r.get("quote"), dict) else {}
+            _e = _r.get("edge") if isinstance(_r.get("edge"), dict) else {}
+            _p = _r.get("paper_trade") if isinstance(_r.get("paper_trade"), dict) else {}
+            _l = _number_opt(_q.get("loan_usd")) or _number_opt(_p.get("loan_usd"))
+            if _l is not None and _l > 0:
+                _loans.append(_l)
+            _pr = (_number_opt(_q.get("aave_premium_usd"))
+                   or _number_opt(_p.get("aave_premium_usd")))
+            if _pr is not None:
+                _prems.append(_pr)
+            for _k in ("buy_pool", "sell_pool"):
+                _v = _q.get(_k) or _e.get(_k) or _p.get(_k)
+                if isinstance(_v, str) and _v:
+                    _pools.add(_v.lower())
+            _rt = _q.get("route") or _e.get("route") or _p.get("route")
+            if isinstance(_rt, str) and _rt:
+                _routes.add(_rt)
+            _n = _number_opt(_q.get("net_usd"))
+            if _n is not None:
+                _nets.append(_n)
+            _pf = _number_opt(_q.get("profit_usd"))
+            if _pf is not None:
+                _profs.append(_pf)
+        _bits = []
+        if _loans:
+            _bits.append(
+                f"FLASH LOANS: {len(_loans)}  loan ${min(_loans):,.2f}"
+                + (f"–${max(_loans):,.2f}" if max(_loans) > min(_loans) else "")
+                + (f"  Aave premium ${sum(_prems):,.2f}" if _prems else ""))
+        if _routes or _pools:
+            _bits.append(f"SWAPS: {len(_routes)} route(s) · {len(_pools)} pool(s)")
+        if _nets:
+            _bits.append(f"HIGH/LOW net: ${max(_nets):+,.4f} / ${min(_nets):+,.4f}")
+        if _profs:
+            _bits.append(f"HIGH/LOW profit: ${max(_profs):+,.4f} / ${min(_profs):+,.4f}")
+        if _bits:
+            out.write("  " + "  ·  ".join(_bits) + "\n")
     _paper_subtitle = ("PAPER TRADE (simulated from live EVM mainnet flash-loan quotes — NOT realized):"
                        if len(_footer_chains) > 1 else
                        "PAPER TRADE (simulated from live Arbitrum One mainnet quotes — NOT realized):")

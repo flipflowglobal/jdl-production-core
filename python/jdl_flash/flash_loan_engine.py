@@ -1575,6 +1575,11 @@ class RealQuoteScanner:
         premium = amount_in * self._premium_bps // 10000
         route = f'split({len(steps)} pools)'
         clears = profit_usd >= MIN_PROFIT_USD
+        try:
+            from jdl_flash import chain_configs as _cc
+            _ccfg = _cc.get_chain_config(self.chain_id)
+        except Exception:
+            _ccfg = None
         self.last_quote = {
             'route': route, 'loan_usd': loan_usdc, 'profit_usd': profit_usd,
             'gas_usd': gas_usd, 'net_usd': profit_usd - gas_usd,
@@ -1583,6 +1588,13 @@ class RealQuoteScanner:
             'clears_min_profit': clears, 'dry_run': is_dry, 'live_exec': is_live,
             'chain_id': self.chain_id, 'buy_pool': steps[0][1], 'sell_pool': steps[-1][1],
             'source': 'POOL_SPLIT_QUOTERS',
+            'asset': self.base_token, 'token_inter': self.inter_token,
+            'inter_out_raw': None,
+            'buy_fee': steps[0][4], 'sell_fee': steps[-1][4],
+            'aave_pool': _ccfg.aave_v3_pool if _ccfg else None,
+            'flash_premium_bps': self._premium_bps,
+            'pair_tag': getattr(self, 'pair_tag', ''),
+            'split_steps': len(steps),
         }
         try:
             from jdl_flash import learning_loop as _ll
@@ -1786,6 +1798,11 @@ class RealQuoteScanner:
         amount_in = int(loan_usdc * self._base_unit)
         aave_premium_usd = (amount_in * self._premium_bps // 10000) / self._base_unit
         usdc_out_usd = usdc_out / self._base_unit
+        try:
+            from jdl_flash import chain_configs as _cc
+            _ccfg = _cc.get_chain_config(self.chain_id)
+        except Exception:
+            _ccfg = None
         self.last_quote = {
             'route': route, 'loan_usd': loan_usdc, 'profit_usd': profit_usd,
             'gas_usd': gas_usd, 'net_usd': profit_usd - gas_usd,
@@ -1793,6 +1810,14 @@ class RealQuoteScanner:
             'clears_min_profit': clears, 'dry_run': is_dry, 'live_exec': is_live,
             'chain_id': self.chain_id, 'buy_pool': buy.address, 'sell_pool': sell.address,
             'source': 'POOL_QUOTERS',
+            # Real flash-loan + two-leg swap observability (no guesses).
+            'asset': self.base_token, 'token_inter': self.inter_token,
+            'inter_out_raw': weth_mid,
+            'buy_fee': getattr(buy, 'fee', None),
+            'sell_fee': getattr(sell, 'fee', None),
+            'aave_pool': _ccfg.aave_v3_pool if _ccfg else None,
+            'flash_premium_bps': self._premium_bps,
+            'pair_tag': getattr(self, 'pair_tag', ''),
         }
         try:
             from jdl_flash import learning_loop as _ll

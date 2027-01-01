@@ -211,6 +211,92 @@ def _prompt(text: str) -> Optional[str]:
 #  Valuation: one real cycle result -> its true value if run live
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _token_decimals(chain_id: Any, address: str) -> int:
+    """Decimals of a verified chain token; WETH/WPOL/WAVAX/WBNB default to 18."""
+    try:
+        from jdl_flash import chain_configs as cc
+        cfg = cc.get_chain_config(chain_id) if isinstance(chain_id, int) else None
+        if cfg is not None and address:
+            low = address.lower()
+            if low == cfg.usd_stable.lower():
+                return cfg.usd_stable_decimals
+            if low == cfg.wrapped_native.lower():
+                return 18
+            for pair in cfg.extra_pairs:
+                if low == pair.address.lower():
+                    return pair.decimals
+    except Exception:
+        pass
+    return 18
+
+
+def render_autocycle_summary(outcomes: Sequence[Dict[str, Any]]) -> str:
+    """Live FLASH LOAN / SWAP / HIGH-LOW strip for the automated dry-run loop.
+
+    Computed strictly from the real outcomes seen so far: flash-loan count,
+    size range and Aave premium; swap routes/pools; and the highest/lowest net
+    and profit. Never invents a quote when no real value exists.
+    """
+    if not outcomes:
+        return ""
+    loans: List[float] = []
+    premiums: List[float] = []
+    pools = set()
+    routes = set()
+    nets: List[Tuple[float, Dict[str, Any]]] = []
+    profits: List[Tuple[float, Dict[str, Any]]] = []
+    aave_pools = set()
+    for o in outcomes:
+        if not isinstance(o, dict):
+            continue
+        loan = _finite_opt(o.get("loan_usd"))
+        if loan is not None:
+            loans.append(loan)
+        prem = _finite_opt(o.get("aave_premium_usd"))
+        if prem is not None:
+            premiums.append(prem)
+        for k in ("buy_pool", "sell_pool"):
+            v = o.get(k)
+            if isinstance(v, str) and v:
+                pools.add(v.lower())
+        r = o.get("route")
+        if isinstance(r, str) and r:
+            routes.add(r)
+        ap = o.get("aave_pool")
+        if isinstance(ap, str) and ap:
+            aave_pools.add(ap.lower())
+        net = _finite_opt(o.get("net_if_filled_usd"))
+        if net is not None:
+            nets.append((net, o))
+        profit = _finite_opt(o.get("profit_usd"))
+        if profit is not None:
+            profits.append((profit, o))
+    parts: List[str] = []
+    if loans:
+        lo, hi = min(loans), max(loans)
+        prem_text = f"  premium ${sum(premiums):,.2f}" if premiums else ""
+        pool_text = (f"  aave={','.join(sorted(aave_pools))}" if len(aave_pools) <= 2
+                     else f"  aave={len(aave_pools)} pools")
+        parts.append(
+            f"FLASH LOANS: {len(loans)}  loan ${lo:,.2f}"
+            + (f"–${hi:,.2f}" if hi > lo else "")
+            + prem_text + pool_text)
+    if routes or pools:
+        parts.append(f"SWAPS: {len(routes)} route(s) · {len(pools)} pool(s)")
+    if nets or profits:
+        hi_n = max(nets, key=lambda pair: pair[0]) if nets else None
+        lo_n = min(nets, key=lambda pair: pair[0]) if nets else None
+        hi_p = max(profits, key=lambda pair: pair[0]) if profits else None
+        lo_p = min(profits, key=lambda pair: pair[0]) if profits else None
+        bits = []
+        if hi_n is not None and lo_n is not None:
+            bits.append(f"net {_signed_usd(hi_n[0])} / {_signed_usd(lo_n[0])}")
+        if hi_p is not None and lo_p is not None:
+            bits.append(f"profit {_signed_usd(hi_p[0])} / {_signed_usd(lo_p[0])}")
+        parts.append("HIGH/LOW: " + "  ".join(bits))
+    return "  " + "  ·  ".join(parts) if parts else ""
+
+
 def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
     """Map one dry-run cycle result to its win/loss and live-decision value.
 
@@ -375,6 +461,13 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
     chain_id = None
     value_basis = ""
     fees = None
+    aave_pool = ""
+    flash_premium_bps = None
+    inter_out = None
+    buy_fee = None
+    sell_fee = None
+    split_steps = None
+    pair_tag = ""
     for mapping in (paper, edge, quote, result):
         if not isinstance(mapping, dict):
             continue
@@ -396,6 +489,42 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
             value_basis = str(mapping.get("value_basis") or "")
         if fees is None and isinstance(mapping.get("fees"), list):
             fees = list(mapping.get("fees"))
+        if not aave_pool and mapping.get("aave_pool"):
+            aave_pool = str(mapping.get("aave_pool") or "")
+        if flash_premium_bps is None and mapping.get("flash_premium_bps") is not None:
+            bps = mapping.get("flash_premium_bps")
+            if isinstance(bps, (int, float)) and not isinstance(bps, bool):
+                flash_premium_bps = float(bps)
+        if buy_fee is None and mapping.get("buy_fee") is not None:
+            b = mapping.get("buy_fee")
+            if isinstance(b, (int, float)) and not isinstance(b, bool):
+                buy_fee = int(b)
+        if sell_fee is None and mapping.get("sell_fee") is not None:
+            s = mapping.get("sell_fee")
+            if isinstance(s, (int, float)) and not isinstance(s, bool):
+                sell_fee = int(s)
+        if split_steps is None and mapping.get("split_steps") is not None:
+            st = mapping.get("split_steps")
+            if isinstance(st, int) and not isinstance(st, bool):
+                split_steps = st
+        if not pair_tag and mapping.get("pair_tag"):
+            pair_tag = str(mapping.get("pair_tag") or "")
+        if inter_out is None and mapping.get("inter_out_raw") is not None:
+            raw = _finite_opt(mapping.get("inter_out_raw"))
+            tok = token_inter or str(mapping.get("token_inter") or "")
+            if raw is not None and tok:
+                inter_out = raw / (10 ** _token_decimals(chain_id, tok))
+    # Fall back to the verified Aave pool for this chain when a legacy quote omits it.
+    if not aave_pool and chain_id is not None:
+        try:
+            from jdl_flash import chain_configs as cc
+            cfg = cc.get_chain_config(chain_id)
+            if cfg is not None:
+                aave_pool = cfg.aave_v3_pool
+                if flash_premium_bps is None:
+                    flash_premium_bps = float(cfg.flash_premium_bps)
+        except Exception:
+            pass
     execution = paper.get("execution") if isinstance(paper, dict) and isinstance(paper.get("execution"), dict) else None
     cycle_raw = result.get("cycle")
     cycle = cycle_raw if isinstance(cycle_raw, int) and not isinstance(cycle_raw, bool) else 0
@@ -447,6 +576,13 @@ def outcome_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "chain_id": chain_id,
         "value_basis": value_basis or None,
         "fees": fees,
+        "aave_pool": aave_pool or None,
+        "flash_premium_bps": flash_premium_bps,
+        "inter_out": inter_out,
+        "buy_fee": buy_fee,
+        "sell_fee": sell_fee,
+        "split_steps": split_steps,
+        "pair_tag": pair_tag or None,
         "execution": execution,
         "tx_hash": result.get("tx_hash"),
     }
@@ -485,6 +621,11 @@ def summarize_outcomes(outcomes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     decision_codes: Counter[str] = Counter()
     paper_risk_denied = paper_insufficient = 0
     latest_account: Optional[Dict[str, Any]] = None
+    high_net: Optional[float] = None
+    low_net: Optional[float] = None
+    high_profit: Optional[float] = None
+    low_profit: Optional[float] = None
+    high_route = low_route = ""
 
     for raw in outcomes:
         if not isinstance(raw, dict):
@@ -492,6 +633,17 @@ def summarize_outcomes(outcomes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         cycles += 1
         modes[str(raw.get("mode") or "UNKNOWN")] += 1
         net = _finite_opt(raw.get("net_if_filled_usd"))
+        if net is not None:
+            if high_net is None or net > high_net:
+                high_net, high_route = net, str(raw.get("route") or "")
+            if low_net is None or net < low_net:
+                low_net = net
+        profit_raw = _finite_opt(raw.get("profit_usd"))
+        if profit_raw is not None:
+            if high_profit is None or profit_raw > high_profit:
+                high_profit = profit_raw
+            if low_profit is None or profit_raw < low_profit:
+                low_profit = profit_raw
         action = str(raw.get("live_action") or NO_DATA)
         expected = _finite_opt(raw.get("expected_value_usd"))
         if raw.get("gate_allowed") is True:
@@ -598,6 +750,11 @@ def summarize_outcomes(outcomes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "quote_net_usd": wins_usd + losses_usd,
         "best_win": best_win,
         "worst_loss": worst_loss,
+        "high_net_usd": high_net,
+        "low_net_usd": low_net,
+        "high_profit_usd": high_profit,
+        "low_profit_usd": low_profit,
+        "high_route": high_route,
         "executed": executed,
         "skipped": skipped,
         "no_data": no_data,
@@ -761,6 +918,29 @@ def render_outcome_detail(outcome: Dict[str, Any]) -> str:
                 bits.append(f"{k}={value}")
         if bits:
             parts.append("sim=" + ",".join(bits))
+    # Explicit flash-loan and two-leg swap breakdown (real quoted values only).
+    flash_bits = []
+    if outcome.get("flash_premium_bps") is not None:
+        flash_bits.append(f"premium_bps={outcome.get('flash_premium_bps'):g}")
+    if outcome.get("aave_pool"):
+        flash_bits.append(f"aave_pool={outcome.get('aave_pool')}")
+    if flash_bits:
+        parts.append("flash_loan=" + ",".join(flash_bits))
+    if outcome.get("pair_tag"):
+        parts.append(f"pair={outcome.get('pair_tag')}")
+    swap_bits = []
+    for label, key in (("buy_fee", "buy_fee"), ("sell_fee", "sell_fee"),
+                       ("split_steps", "split_steps")):
+        if outcome.get(key) is not None:
+            swap_bits.append(f"{label}={outcome.get(key)}")
+    inter_out = _finite_opt(outcome.get("inter_out"))
+    loan = _finite_opt(outcome.get("loan_usd"))
+    usdc_out = _finite_opt(outcome.get("usdc_out_usd"))
+    if inter_out is not None and inter_out > 0 and loan is not None and usdc_out is not None:
+        swap_bits.append(f"leg1={loan:,.2f}->{inter_out:.6f} ({loan / inter_out:.6g}/tok)")
+        swap_bits.append(f"leg2={inter_out:.6f}->{usdc_out:,.2f} ({usdc_out / inter_out:.6g}/tok)")
+    if swap_bits:
+        parts.append("swaps=" + ",".join(swap_bits))
     if outcome.get("tx_hash"):
         parts.append(f"tx={outcome.get('tx_hash')}")
     return "      " + "  ".join(parts)
@@ -896,6 +1076,14 @@ def render_summary(summary: Dict[str, Any], *, title: str = "THIS RUN",
             lines.append(
                 f"      worst loss: {_signed_usd(_finite_opt(worst.get('net_if_filled_usd')))}"
                 f"  {_clip(worst.get('route') or '-', 34)}  ({loan_text})"
+            )
+        if summary.get("high_net_usd") is not None and summary.get("low_net_usd") is not None:
+            lines.append(
+                f"      HIGH/LOW net: {_signed_usd(_finite_opt(summary.get('high_net_usd')))}"
+                f" / {_signed_usd(_finite_opt(summary.get('low_net_usd')))}"
+                f"   HIGH/LOW profit:"
+                f" {_signed_usd(_finite_opt(summary.get('high_profit_usd')))}"
+                f" / {_signed_usd(_finite_opt(summary.get('low_profit_usd')))}"
             )
     else:
         lines.append(
@@ -1344,6 +1532,9 @@ async def run_page_async(
                     "  " + render_outcome_row(outcome, run_start + index, color=use_color) + "\n"
                     + render_outcome_detail(outcome) + "\n"
                 )
+                strip = render_autocycle_summary(streamed)
+                if strip:
+                    stream.write(strip + "\n")
                 stream.flush()
                 printed += 1
 
