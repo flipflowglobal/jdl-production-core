@@ -47,6 +47,7 @@ _PACKAGED_TESTS = [
     # water-filling split routing) and split-step calldata encoding.
     "test_sizing_math.py",
     "test_convex_route.py",
+    "test_liquidation_eval.py",
     "test_split_routing.py",
     # Flash-loan / swap / HIGH-LOW visibility in multi-cycle autocycle display.
     "test_autocycle_display.py",
