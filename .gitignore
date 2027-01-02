@@ -46,3 +46,8 @@ contracts/artifacts/
 
 # Secrets
 .env.production
+
+# Local reference clone of aave/protocol-subgraphs (schema + deployment config
+# source for python/jdl_flash/borrower_discovery.py). Its own git history must
+# never be committed into this repo; keep/refresh it in place with git pull.
+protocol-subgraphs/

@@ -49,6 +49,8 @@ _PACKAGED_TESTS = [
     "test_convex_route.py",
     "test_liquidation_eval.py",
     "test_split_routing.py",
+    # Subgraph borrower-candidate discovery (The Graph, key-gated gateway).
+    "test_borrower_discovery.py",
     # Flash-loan / swap / HIGH-LOW visibility in multi-cycle autocycle display.
     "test_autocycle_display.py",
     "test_risk_limits.py",
