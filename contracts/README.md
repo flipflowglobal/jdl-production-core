@@ -10,7 +10,12 @@ Both **Foundry** and **Hardhat** are supported — use whichever fits your machi
 | `contracts/FlashZeroGas.sol` | Zero-upfront-gas (PEG) flash-loan variant |
 | `contracts/ProfitPaymaster.sol` | EIP-4337 paymaster — sponsors gas only when projected profit ≥ gas cost |
 
-Compiler: solc **0.8.20**, optimizer `runs=200`, `via_ir = true` (identical in both toolchains).
+Compiler: solc **0.8.20** for the deploy artifact (`scripts/build-deploy-artifact.js`,
+paris target, byte-identical to Hardhat output); Forge tests pin **0.8.28**
+(see `foundry.toml` — no Android-ARM build of exactly 0.8.20 exists), optimizer
+`runs=200`, `via_ir = true`. The `hardhat-analyzer` binary is **not** used in
+this workflow (Forge compile + tests are the verification path; see
+`test/Liquidation.t.sol`).
 
 ### Swap step protocols (`ArbitrageLib.SwapStep.protocol`)
 
@@ -62,6 +67,7 @@ forge install OpenZeppelin/openzeppelin-contracts@v5.0.2   # OR reuse npm (see n
 ### Build & test
 ```bash
 forge build
+forge test --match-path test/Liquidation.t.sol -vv            # offline: flash-loan liquidation, no RPC
 ARB_RPC_URL=https://arb1.arbitrum.io/rpc \
   forge test --match-path test/NexusFlashReceiver.t.sol -vv     # 9 example + 1 fuzz, mainnet-fork
 ARB_RPC_URL=https://arb1.arbitrum.io/rpc \

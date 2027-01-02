@@ -126,6 +126,44 @@ def main() -> int:
               "interior optimum beats boundary repayments",
               f"opt={opt_s:.4f} end={S(cand.max_debt_to_cover_raw / 10 ** 18):.4f}")
 
+    # ── Python calldata builders (manual ABI, no eth_abi needed to BUILD) ──
+    from jdl_flash import flash_loan_engine as engine
+    COL = "0x" + "22" * 20
+    DEBT = "0x" + "11" * 20
+    USER = "0x" + "33" * 20
+    POOL = "0x" + "44" * 20
+    steps = [(3, POOL, COL, DEBT, 500, 12345, 0, 0, b"\x00" * 32)]
+    params = engine.build_liquidation_params(COL, DEBT, USER, 1000_000000, 0, steps)
+    check(int.from_bytes(params[:32], "big") == 1
+          and int.from_bytes(params[32:64], "big") == 64,
+          "liquidation params start with LIQUIDATION_MODE=1 and request offset 64")
+    call = engine.build_initiate_liquidation_calldata(COL, DEBT, USER, 1000_000000, 0, steps)
+    if engine.WEB3_OK:
+        check(call is not None and call.startswith("0x"),
+              "initiateLiquidation calldata builds when web3 is available")
+        try:
+            from eth_abi import decode as abi_decode
+        except ImportError:
+            from eth_abi import decode_abi as abi_decode  # eth-abi 2.x fallback
+        _m, req = abi_decode(
+            ['uint256',
+             '(address,address,address,uint256,uint256,'
+             '(uint8,address,address,address,uint24,uint256,uint8,uint8,bytes32)[])'],
+            params)
+        check(_m == 1 and req[0].lower() == COL.lower()
+              and req[1].lower() == DEBT.lower() and req[2].lower() == USER.lower()
+              and req[3] == 1000_000000 and req[5][0][5] == 12345,
+              "liquidation params decode back to the exact request")
+        outer = abi_decode(
+            ['address', 'address', 'address', 'uint256', 'uint256',
+             '(uint8,address,address,address,uint24,uint256,uint8,uint8,bytes32)[]'],
+            bytes.fromhex(call[10:]))
+        check(outer[0].lower() == COL.lower() and outer[2].lower() == USER.lower()
+              and outer[3] == 1000_000000 and len(outer[5]) == 1,
+              "initiateLiquidation calldata decodes to the exact arguments")
+    else:
+        check(call is None, "calldata builder honestly returns None without web3")
+
     # Not profitable when the swap curve has no bonus edge.
     no_edge = le.evaluate_liquidation(
         w3=fake, chain_id=42161, user="0x" + "11" * 20,

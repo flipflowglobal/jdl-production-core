@@ -3,7 +3,10 @@ src = "contracts"
 out = "out"
 libs = ["lib", "node_modules"]
 test = "test"
-solc_version = "0.8.20"
+# 0.8.28 (not 0.8.20): Foundry's JVM/SVM artifact index has no Android-ARM
+# build of exactly 0.8.20 ("version not found in artifacts for this platform"),
+# while 0.8.28 is cached/available and satisfies every pragma ^0.8.20.
+solc_version = "0.8.28"
 optimizer = true
 optimizer_runs = 200
 via_ir = true
@@ -11,8 +14,8 @@ via_ir = true
 # implementation uses Cancun opcodes (Arbitrum has supported Cancun since ArbOS
 # 20). On an older EVM every flashLoanSimple reverts with NotActivated before the
 # receiver is even called — so a revert-expecting test would pass for the wrong
-# reason. Foundry builds are for tests only; the deploy artifact is built by
-# Hardhat (solc 0.8.20, its default `paris` target), unaffected by this.
+# reason. Foundry builds are for tests only; the deploy artifact is built with
+# solc 0.8.20 `paris` by scripts/build-deploy-artifact.js (no Hardhat), unaffected by this.
 evm_version = "cancun"
 # Allow tests to read ARB_RPC_URL from the environment for forking.
 fs_permissions = [{ access = "read", path = "./" }]

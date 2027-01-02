@@ -283,6 +283,7 @@ except ImportError:
 # on its grammar; these helpers are byte-identical to a correct eth-abi encode.
 _INIT_SELECTOR  = bytes.fromhex('e95437aa')  # initiateFlashLoan(address,uint256,bytes)
 _RELAY_SELECTOR = bytes.fromhex('d55c394c')  # initiateFlashLoanRelay(address,uint256,bytes,uint256)
+_LIQ_MODE       = 1  # NexusFlashReceiver.LIQUIDATION_MODE (first params word)
 _QUOTE_SELECTOR = bytes.fromhex('c6a5026a')  # quoteExactInputSingle((address,address,uint256,uint24,uint160))
 def _abi_w_uint(n) -> bytes: return int(n).to_bytes(32, 'big')
 def _abi_w_addr(a) -> bytes: return bytes(12) + bytes.fromhex(_w3_cs(a)[2:])
@@ -2194,16 +2195,63 @@ def build_swap_steps(opp: 'Opportunity') -> list:
         leg(opp.sell_pool, opp.sell_fee, opp.token_inter, opp.asset,       floor_out),
     ]
 
+def _enc_step(st) -> bytes:
+    p, pool, ti, to, fee, mo, ci, co, bp = st
+    return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
+            _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
+
+
+def _encode_steps_tail(steps: list) -> bytes:
+    """Raw SwapStep[] tail: length word + concatenated step tuples (no offset)."""
+    return _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
+
+
 def _encode_steps_param(steps: list) -> bytes:
     """The `bytes params` argument both entry points take — abi.encode(SwapStep[])
     as a length-prefixed, 32-byte padded dynamic `bytes` value. Hand-rolled (pure
     python) so it works under web3 5's eth-abi 2.x on Python 3.11+."""
-    def _enc_step(st):
-        p, pool, ti, to, fee, mo, ci, co, bp = st
-        return (_abi_w_uint(p) + _abi_w_addr(pool) + _abi_w_addr(ti) + _abi_w_addr(to) +
-                _abi_w_uint(fee) + _abi_w_uint(mo) + _abi_w_uint(ci) + _abi_w_uint(co) + _abi_w_b32(bp))
-    enc_steps = _abi_w_uint(0x20) + _abi_w_uint(len(steps)) + b''.join(_enc_step(s) for s in steps)
+    enc_steps = _abi_w_uint(0x20) + _encode_steps_tail(steps)
     return _abi_w_uint(len(enc_steps)) + enc_steps + b'\x00' * ((-len(enc_steps)) % 32)
+
+
+def _liquidation_mode_init_selector() -> bytes:
+    return _selector(
+        'initiateLiquidation(address,address,address,uint256,uint256,'
+        '(uint8,address,address,address,uint24,uint256,uint8,uint8,bytes32)[])')
+
+
+def build_liquidation_params(collateral_asset: str, debt_asset: str, user: str,
+                             debt_to_cover: int, min_profit: int, steps: list) -> bytes:
+    """Flash-loan params for liquidation mode: abi.encode(uint256 mode, LiquidationRequest).
+
+    Layout: [mode=1][offset-to-request=64][collateral][debt][user][debtToCover]
+    [minProfit][steps-offset=192][steps length][step tuples...]. Hand-rolled
+    ABI encoding, matching NexusFlashReceiver._executeLiquidation's decode.
+    """
+    req_head = (_abi_w_addr(collateral_asset) + _abi_w_addr(debt_asset)
+                + _abi_w_addr(user) + _abi_w_uint(int(debt_to_cover))
+                + _abi_w_uint(int(min_profit)) + _abi_w_uint(6 * 32))
+    return _abi_w_uint(_LIQ_MODE) + _abi_w_uint(64) + req_head + _encode_steps_tail(list(steps))
+
+
+def build_initiate_liquidation_calldata(collateral_asset: str, debt_asset: str, user: str,
+                                        debt_to_cover: int, min_profit: int,
+                                        steps: list) -> Optional[str]:
+    """ABI-encode NexusFlashReceiver.initiateLiquidation(...) (owner entry point)."""
+    if not WEB3_OK:
+        return None
+    try:
+        steps = list(steps)
+        if not (1 <= len(steps) <= _MAX_STEPS):
+            return None
+        args = (_abi_w_addr(collateral_asset) + _abi_w_addr(debt_asset)
+                + _abi_w_addr(user) + _abi_w_uint(int(debt_to_cover))
+                + _abi_w_uint(int(min_profit)) + _abi_w_uint(6 * 32)
+                + _encode_steps_tail(steps))
+        return '0x' + (_liquidation_mode_init_selector() + args).hex()
+    except Exception as e:
+        logging.warning(f'liquidation calldata: {e}')
+        return None
 
 
 def build_initiate_calldata(opp: 'Opportunity') -> Optional[str]:

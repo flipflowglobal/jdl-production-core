@@ -11,11 +11,12 @@
 #     CI) + mainnet-fork tests (advisory: they fork from an RPC that can rate-limit)
 #
 # Ideal on UserLAnd / Ubuntu / WSL / macOS (glibc), where the whole polyglot
-# stack runs. On Termux/Android (Bionic libc) the Python engine is the supported
-# path: Hardhat's EDR + solidity-analyzer native addons have no android-arm64
-# build, so the Solidity suite is reported as SKIP (CI still gates it on
-# ubuntu-latest). Rust and Node still run when their toolchains are installed
-# (see POLYGLOT.md).
+# stack runs. On Termux/Android (Bionic libc) Hardhat and the solidity-analyzer
+# have no android-arm64 build and are abandoned there: Forge (contracts/
+# foundry.toml) compiles and runs the offline contract tests instead, and the
+# deploy artifact is rebuilt with soljson via
+# contracts/scripts/build-deploy-artifact.js. Rust and Node still run when
+# their toolchains are installed (see POLYGLOT.md).
 #
 # Usage:
 #   bash scripts/run-all-tests.sh            # run everything, print a summary
@@ -142,11 +143,32 @@ fi
 if [ "$QUICK" = "1" ]; then
     hdr "solidity — SKIPPED (--quick)"
     record "solidity (compile)" SKIP 0
-elif is_termux; then
-    hdr "solidity — SKIPPED on Termux/Android (no Hardhat native EDR/solidity-analyzer build)"
+elif is_termux && command -v forge >/dev/null 2>&1; then
+    hdr "solidity — Forge compile + offline tests (Termux; Hardhat/analyzer abandoned)"
     echo -e "  ${YELLOW}Hardhat 2.x's EDR + solidity-analyzer addons ship no android-arm64 binary,${RESET}"
-    echo -e "  ${YELLOW}so compile/test cannot run on Bionic libc. CI gates both on ubuntu-latest${RESET}"
-    echo -e "  ${YELLOW}(.github/workflows/ci.yml); use --strict to make this SKIP fail locally.${RESET}"
+    echo -e "  ${YELLOW}so Forge (solc pinned in contracts/foundry.toml) is the compile/test path here.${RESET}"
+    if ( cd "$REPO_DIR/contracts" && forge build ); then
+        record "solidity (compile)" PASS 1
+    else
+        record "solidity (compile)" FAIL 1
+    fi
+    if ( cd "$REPO_DIR/contracts" && forge test --match-path test/Liquidation.t.sol && forge test --match-path test/ProfitPaymaster.t.sol ); then
+        record "solidity (unit)" PASS 1
+    else
+        record "solidity (unit)" FAIL 1
+    fi
+    if [ -n "${ARB_RPC_URL:-}" ]; then
+        hdr "solidity — Forge mainnet-fork tests (ARB_RPC_URL set)"
+        if ( cd "$REPO_DIR/contracts" && forge test --match-path test/NexusFlashReceiver.t.sol ); then
+            record "solidity (forge fork)" PASS 0
+        else
+            record "solidity (forge fork)" FAIL 0
+        fi
+    fi
+elif is_termux; then
+    hdr "solidity — SKIPPED on Termux/Android (no Forge, no Hardhat native build)"
+    echo -e "  ${YELLOW}Install Foundry (forge) to run the Solidity suite on Termux,${RESET}"
+    echo -e "  ${YELLOW}or rely on CI gating both on ubuntu-latest (.github/workflows/ci.yml).${RESET}"
     record "solidity (compile)" SKIP 1
     record "solidity (unit)" SKIP 1
 elif command -v npm >/dev/null 2>&1 && [ -f "$REPO_DIR/contracts/package.json" ]; then

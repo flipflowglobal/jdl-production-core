@@ -100,6 +100,11 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
     error SlippageExceeded(uint256 received, uint256 minimum);
     error UnexpectedSwapCallback(address caller);
     error SwapCallbackOverpay(uint256 owed, uint256 maxIn);
+    error InvalidLiquidationParams();
+    error InvalidLiquidationSteps();
+    error SelfLiquidation();
+    error PositionHealthy(uint256 healthFactor);
+    error ZeroSeizedCollateral();
 
     // ─── Events ───────────────────────────────────────────────────────────────
     event ArbitrageExecuted(
@@ -112,6 +117,14 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
     );
     event OwnerUpdated(address indexed oldOwner, address indexed newOwner);
     event TokensRescued(address indexed token, uint256 amount, address indexed to);
+    event LiquidationExecuted(
+        address indexed collateralAsset,
+        address indexed debtAsset,
+        address indexed user,
+        uint256 debtToCover,
+        uint256 seizedCollateral,
+        uint256 profit
+    );
 
     // ─── Immutables ───────────────────────────────────────────────────────────
     address public immutable AAVE_POOL;
@@ -125,6 +138,26 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
     uint8 private constant PROTOCOL_V3_POOL    = 3;
     uint256 private constant MAX_STEPS         = 8;
     uint256 private constant AAVE_PREMIUM_BPS  = 5; // 0.05% = 5 basis points
+
+    /// @dev First word of liquidation flash-loan params. Arbitrage params are
+    ///      abi.encode(SwapStep[]), whose first word is the array offset (32);
+    ///      liquidation params are abi.encode(uint256 mode, LiquidationRequest),
+    ///      whose first word is this tag — unambiguous for the callback peek.
+    uint256 private constant LIQUIDATION_MODE = 1;
+    uint256 private constant HEALTH_FACTOR_SCALE = 1e18;
+
+    /// @notice One atomic liquidation: flash-borrow `debtAsset`, repay the
+    ///         borrower's debt via Pool.liquidationCall, sell the seized
+    ///         collateral along `steps` (collateral → … → debtAsset), repay the
+    ///         flash loan + premium, and keep at least `minProfit` surplus.
+    struct LiquidationRequest {
+        address collateralAsset;
+        address debtAsset;
+        address user;
+        uint256 debtToCover;
+        uint256 minProfit;
+        ArbitrageLib.SwapStep[] steps;
+    }
 
     // TickMath price bounds (the same in Uniswap V3, PancakeSwap V3 and Algebra),
     // one step inside: no price limit, the swap fills as far as liquidity allows.
@@ -181,6 +214,16 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
         require(initiator == address(this), "invalid initiator");
         if (amount == 0) revert ZeroLoanAmount();
 
+        // Liquidation mode: params = abi.encode(uint256 LIQUIDATION_MODE, request).
+        // Arbitrage params start with the SwapStep[] offset (32), never 1.
+        if (params.length >= 32) {
+            uint256 mode;
+            assembly { mode := calldataload(params.offset) }
+            if (mode == LIQUIDATION_MODE) {
+                return _executeLiquidation(asset, amount, premium, params);
+            }
+        }
+
         uint256 gasStart = gasleft();
 
         // Captured before the swap loop runs. Aave has already transferred
@@ -233,6 +276,90 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
 
         uint256 gasUsed = gasStart - gasleft();
         emit ArbitrageExecuted(asset, amount, premium, profit, gasUsed, steps.length);
+        return true;
+    }
+
+    // ─── Liquidation Execution ────────────────────────────────────────────────
+    /**
+     * @notice Flash-loan-funded Aave liquidation, atomically:
+     *         borrowed debt asset → Pool.liquidationCall → seized collateral
+     *         sold along `steps` → repay flash loan + premium → keep surplus.
+     *
+     * @dev Safety invariants (each reverting the whole transaction, so only
+     *      gas is ever lost):
+     *      - the borrowed asset IS the debt asset and debtToCover == amount;
+     *      - the borrower is not this contract and is actually liquidatable
+     *        (health factor < 1, read live from the Pool);
+     *      - steps form a continuous token chain collateral → … → debtAsset;
+     *      - seized collateral is measured as a balance delta, never assumed;
+     *      - the debt-asset gain over the pre-liquidation balance covers the
+     *        flash premium plus the caller-specified `minProfit`.
+     *      Approval to the Pool is granted for exactly the flash amount and
+     *      reset to zero immediately after the call, so no standing allowance
+     *      survives the trade. `receiveAToken == address(0)` seizes underlying.
+     */
+    function _executeLiquidation(
+        address asset,
+        uint256 amount,
+        uint256 premium,
+        bytes calldata params
+    ) internal returns (bool) {
+        (, LiquidationRequest memory req) = abi.decode(params, (uint256, LiquidationRequest));
+
+        if (req.collateralAsset == address(0) || req.debtAsset == address(0)
+            || req.user == address(0) || req.debtToCover == 0
+            || req.collateralAsset == req.debtAsset) {
+            revert InvalidLiquidationParams();
+        }
+        if (req.user == address(this)) revert SelfLiquidation();
+        if (req.debtAsset != asset) revert InvalidLiquidationParams();
+        if (req.debtToCover != amount) revert InvalidLiquidationParams();
+        if (req.steps.length == 0 || req.steps.length > MAX_STEPS) {
+            revert InvalidLiquidationSteps();
+        }
+        if (req.steps[0].tokenIn != req.collateralAsset) revert InvalidLiquidationSteps();
+        for (uint256 i = 1; i < req.steps.length; i++) {
+            if (req.steps[i].tokenIn != req.steps[i - 1].tokenOut) {
+                revert InvalidLiquidationSteps();
+            }
+        }
+        if (req.steps[req.steps.length - 1].tokenOut != asset) {
+            revert InvalidLiquidationSteps();
+        }
+
+        (,,,,, uint256 healthFactor) = IAaveV3Pool(AAVE_POOL).getUserAccountData(req.user);
+        if (healthFactor >= HEALTH_FACTOR_SCALE) revert PositionHealthy(healthFactor);
+
+        uint256 gasStart = gasleft();
+        uint256 balanceBefore = IERC20(asset).balanceOf(address(this));
+        uint256 collateralBefore = IERC20(req.collateralAsset).balanceOf(address(this));
+
+        IERC20(asset).forceApprove(AAVE_POOL, amount);
+        IAaveV3Pool(AAVE_POOL).liquidationCall(
+            req.collateralAsset, asset, req.user, amount, address(0)
+        );
+        IERC20(asset).forceApprove(AAVE_POOL, 0);
+
+        uint256 seized = IERC20(req.collateralAsset).balanceOf(address(this)) - collateralBefore;
+        if (seized == 0) revert ZeroSeizedCollateral();
+
+        uint256 runningAmount = seized;
+        for (uint256 i = 0; i < req.steps.length; i++) {
+            runningAmount = _executeStep(req.steps[i], runningAmount);
+        }
+
+        uint256 finalBalance = IERC20(asset).balanceOf(address(this));
+        uint256 gained = finalBalance > balanceBefore ? finalBalance - balanceBefore : 0;
+        uint256 required = premium + req.minProfit;
+        if (gained < required) revert InsufficientProfit(gained, required);
+
+        uint256 totalOwed = amount + premium;
+        uint256 profit = finalBalance - totalOwed;
+        IERC20(asset).forceApprove(AAVE_POOL, totalOwed);
+
+        uint256 gasUsed = gasStart - gasleft();
+        emit ArbitrageExecuted(asset, amount, premium, profit, gasUsed, req.steps.length);
+        emit LiquidationExecuted(req.collateralAsset, asset, req.user, amount, seized, profit);
         return true;
     }
 
@@ -390,6 +517,12 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
         return true;
     }
 
+    /// @notice Lets off-chain code tell this build (flash-loan liquidations)
+    ///         from earlier deployments, which revert on this call.
+    function supportsLiquidation() external pure returns (bool) {
+        return true;
+    }
+
     // ─── Owner Functions ──────────────────────────────────────────────────────
     /**
      * @notice Rescue stuck ERC20 tokens (not mid-trade assets).
@@ -432,6 +565,52 @@ contract NexusFlashReceiver is ReentrancyGuard, Pausable, Ownable, GelatoRelayER
             0 // referralCode
         );
         _sweep(asset, owner());
+    }
+
+    /**
+     * @notice Atomically liquidate an underwater Aave borrower with a flash loan.
+     *         Borrows `debtToCover` of `debtAsset`, repays the borrower's debt via
+     *         Pool.liquidationCall, sells the seized `collateralAsset` along
+     *         `steps` (which must end in `debtAsset`), repays the flash loan +
+     *         premium, and sweeps the surplus (at least `minProfit`) to the owner.
+     *         Any failure reverts the whole transaction — only gas is lost.
+     * @dev Owner-only and direct (no relayer variant): liquidation calldata is
+     *      evaluated off-chain against live quotes/HF, and the owner signature
+     *      cost is the L2 gas the owner pays anyway. Quote the steps with
+     *      `liquidation_eval.evaluate_liquidation` semantics: the final step's
+     *      `minAmountOut` should encode the required repayment floor.
+     */
+    function initiateLiquidation(
+        address collateralAsset,
+        address debtAsset,
+        address user,
+        uint256 debtToCover,
+        uint256 minProfit,
+        ArbitrageLib.SwapStep[] calldata steps
+    ) external onlyOwner whenNotPaused {
+        if (collateralAsset == address(0) || debtAsset == address(0) || user == address(0)
+            || debtToCover == 0 || collateralAsset == debtAsset) {
+            revert InvalidLiquidationParams();
+        }
+        if (user == address(this)) revert SelfLiquidation();
+        if (steps.length == 0 || steps.length > MAX_STEPS) revert InvalidLiquidationSteps();
+
+        LiquidationRequest memory req = LiquidationRequest({
+            collateralAsset: collateralAsset,
+            debtAsset: debtAsset,
+            user: user,
+            debtToCover: debtToCover,
+            minProfit: minProfit,
+            steps: steps
+        });
+        IAaveV3Pool(AAVE_POOL).flashLoanSimple(
+            address(this),
+            debtAsset,
+            debtToCover,
+            abi.encode(LIQUIDATION_MODE, req),
+            0 // referralCode
+        );
+        _sweep(debtAsset, owner());
     }
 
     /// @notice Gasless flash loan via Gelato Relay (ERC-2771). Gelato pays the L2 gas

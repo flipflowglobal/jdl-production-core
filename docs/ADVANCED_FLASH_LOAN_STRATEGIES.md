@@ -94,3 +94,16 @@ From §3 of `docs/FLASH_LOAN_STRATEGY_RESEARCH.md`: `N(L) = R*(L) − (1+φ)L �
 5. **Full dual decomposition (L-BFGS-B)** — for very large pool networks, upgrade the per-leg KKT split to Angeris et al. 2302.04938 dual decomposition over the whole token graph (including multi-hop).
 
 *Research only — not financial advice. Flash-loan and liquidation bots risk gas loss on reverted transactions, smart-contract risk, oracle risk and MEV competition.*
+
+### Liquidation receiver implementation (2027-01-02, Forge only)
+
+`NexusFlashReceiver.initiateLiquidation` + `_executeLiquidation` and
+`supportsLiquidation()` are implemented and verified **without Hardhat and
+without the analyzer binary**: Forge unit tests (`contracts/test/Liquidation.t.sol`, 9/9, offline
+against the extended `MockAavePool`), deploy artifact rebuilt with soljson
+0.8.20 via `scripts/build-deploy-artifact.js` (10,927 bytes < EIP-170), and
+Python ABI builders (`build_liquidation_params`,
+`build_initiate_liquidation_calldata`) round-trip-verified with eth_abi.
+`scripts/run-all-tests.sh` now runs Forge compile + offline tests on Termux
+instead of skipping Solidity. A professional audit is still required before
+broadcasting real funds through this entry point.

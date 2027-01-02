@@ -38,6 +38,84 @@ contract MockAavePool {
 
     error InvalidFlashLoanExecutorReturn();
     error InsufficientLiquidity(uint256 available, uint256 requested);
+    error LiquidationScenarioMismatch();
+    error PositionHealthy(uint256 healthFactor);
+
+    // ─── Liquidation scenario (test-only) ───────────────────────────────────
+    // One configured borrower whose debt can be liquidated against collateral
+    // held by this mock (fund it with fund(collateral, amount)). The mock
+    // assumes a 1:1 oracle price between debt and collateral raw units, so
+    // seized = actualDebt * bonusBps / 10000, capped by collateral held —
+    // the same shape as Aave's _calculateAvailableCollateralToLiquidate.
+    address public liqCollateralAsset;
+    address public liqDebtAsset;
+    address public liqUser;
+    uint256 public liqBonusBps = 10500; // 105% multiplier = 5% bonus
+    uint256 public userHealthFactor = type(uint256).max; // healthy until set
+
+    event LiquidationScenarioSet(
+        address indexed collateralAsset, address indexed debtAsset,
+        address indexed user, uint256 healthFactor, uint256 bonusBps
+    );
+    event LiquidationExecutedMock(
+        address indexed collateralAsset, address indexed debtAsset,
+        address indexed user, uint256 actualDebt, uint256 seizedCollateral
+    );
+
+    /// @notice Configure the single liquidatable test position.
+    function setLiquidationScenario(
+        address collateralAsset,
+        address debtAsset,
+        address user,
+        uint256 healthFactor,
+        uint256 bonusBps
+    ) external {
+        liqCollateralAsset = collateralAsset;
+        liqDebtAsset = debtAsset;
+        liqUser = user;
+        userHealthFactor = healthFactor;
+        liqBonusBps = bonusBps;
+        emit LiquidationScenarioSet(collateralAsset, debtAsset, user, healthFactor, bonusBps);
+    }
+
+    /// @notice Minimal getUserAccountData for the configured borrower.
+    function getUserAccountData(address user)
+        external
+        view
+        returns (uint256, uint256, uint256, uint256, uint256, uint256)
+    {
+        if (user == liqUser) {
+            return (0, 0, 0, 8000, 7500, userHealthFactor);
+        }
+        return (0, 0, 0, 0, 0, type(uint256).max);
+    }
+
+    /// @notice Mock liquidationCall: pulls the repaid debt from msg.sender and
+    ///         transfers seized collateral underlying to msg.sender.
+    function liquidationCall(
+        address collateralAsset,
+        address debtAsset,
+        address user,
+        uint256 debtToCover,
+        address receiveAToken
+    ) external payable {
+        require(receiveAToken == address(0), "mock: receiveAToken must be 0 (underlying)");
+        if (collateralAsset != liqCollateralAsset || debtAsset != liqDebtAsset || user != liqUser) {
+            revert LiquidationScenarioMismatch();
+        }
+        if (userHealthFactor >= 1e18) revert PositionHealthy(userHealthFactor);
+
+        uint256 seized = (debtToCover * liqBonusBps) / PERCENTAGE_FACTOR;
+        uint256 available = IERC20(collateralAsset).balanceOf(address(this));
+        uint256 actualDebt = debtToCover;
+        if (seized > available) {
+            seized = available;
+            actualDebt = (seized * PERCENTAGE_FACTOR) / liqBonusBps;
+        }
+        if (actualDebt > 0) IERC20(debtAsset).safeTransferFrom(msg.sender, address(this), actualDebt);
+        if (seized > 0) IERC20(collateralAsset).safeTransfer(msg.sender, seized);
+        emit LiquidationExecutedMock(collateralAsset, debtAsset, user, actualDebt, seized);
+    }
 
     /// @notice Supplies lendable liquidity to this mock pool.
     function fund(address asset, uint256 amount) external {
